@@ -23,11 +23,7 @@ cargo build --locked --message-format=json-render-diagnostics --manifest-path "$
 cargo fmt --check --manifest-path crates/host-bootstrap-tests/Cargo.toml
 cargo test --locked --manifest-path crates/host-bootstrap-tests/Cargo.toml
 # Select the candidate from this Cargo invocation, including nondefault target directories.
-bootstrap=$(jq -ers --arg manifest "$(pwd -P)/$product" '
-    [.[] | select(.reason == "compiler-artifact" and .manifest_path == $manifest and
-                  .target.kind == ["bin"]) | .executable]
-    | if length == 1 then .[0] else error("expected one bootstrap artifact") end
-  ' "$scratch/cargo.jsonl")
+bootstrap=$(chrono-harness compiler-output-v1 select-cargo-bin "$(pwd -P)/$product" < "$scratch/cargo.jsonl")
 "$bootstrap" ci-install-table-v1 manager > "$scratch/manager.expected"
 sed -n '/^ci_install_choice() {$/,/^}$/p' .chrono-harness/ci/install.sh > "$scratch/manager.actual"
 cmp "$scratch/manager.expected" "$scratch/manager.actual"
