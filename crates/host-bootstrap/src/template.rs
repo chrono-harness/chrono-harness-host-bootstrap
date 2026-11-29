@@ -44,8 +44,8 @@ impl AnswerFields {
             let dev = !repo && starts(bytes, vstd::utf8::encode_utf8("dev_branch:"@));
             let duplicate = (repo && old(self).repository) || (dev && old(self).branch);
             &&& fragments.is_none() == duplicate
-            &&& self.repository == (old(self).repository || repo)
-            &&& self.branch == (old(self).branch || dev)
+            &&& final(self).repository == (old(self).repository || repo)
+            &&& final(self).branch == (old(self).branch || dev)
             &&& match fragments {
                 Some((text, suffix)) =>
                     text@ == (if repo { repository@ } else if dev { branch@ } else { line@ })

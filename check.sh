@@ -43,7 +43,7 @@ collect() {
   local operation=$1
   shift
   "$bootstrap" collect-compiler-proof "$scratch" "$operation" "${VERUS:-verus}" \
-    0.2026.04.24.f8e1704 f8e17045c4ac17a02e566b8997070f2eecc255be "$@" || {
+    0.2026.11.22.1ce6a59 1ce6a59bd72713cf486a7660097fe5ac57519617 "$@" || {
       echo "E_VERUS_COVERAGE: $operation" >&2
       return 1
     }

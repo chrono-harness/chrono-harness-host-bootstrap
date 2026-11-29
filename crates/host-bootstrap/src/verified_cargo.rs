@@ -128,7 +128,7 @@ spec fn all_metadata(files: Seq<String>) -> bool {
 
 fn append_metadata(files: &Vec<String>, found: &mut Vec<String>)
     requires all_metadata(old(found)@),
-    ensures found@ == old(found)@ + metadata_files(files@), all_metadata(found@),
+    ensures final(found)@ == old(found)@ + metadata_files(files@), all_metadata(final(found)@),
 {
     let mut i = 0;
     while i < files.len()
@@ -650,7 +650,7 @@ pub open spec fn library_shape(directory: Seq<u8>, name: Seq<u8>, filenames: Seq
 pub struct LibraryPaths { pub dependency: Vec<u8>, pub outputs: Vec<Vec<u8>> }
 
 fn extend(bytes: &mut Vec<u8>, suffix: &[u8])
-    ensures bytes@ == old(bytes)@ + suffix@,
+    ensures final(bytes)@ == old(bytes)@ + suffix@,
 {
     bytes.extend_from_slice(suffix);
     assert(bytes@ =~= old(bytes)@ + suffix@);
@@ -744,12 +744,12 @@ impl SerialProofs {
     pub fn accept(&mut self, event: SerialEvent) -> (ok: bool)
         ensures
             ok == serial_accepts(old(self).bound(), old(self).waiting(), old(self).ended(), event),
-            self.bound() == match event {
+            final(self).bound() == match event {
                 SerialEvent::Artifact { selected: Some(i), .. } if ok => old(self).bound().update(i as int, true),
                 _ => old(self).bound(),
             },
-            self.waiting() == if !ok { old(self).waiting() } else { event is Proof },
-            self.ended() == (old(self).ended() || (ok && event is Finished)),
+            final(self).waiting() == if !ok { old(self).waiting() } else { event is Proof },
+            final(self).ended() == (old(self).ended() || (ok && event is Finished)),
     {
         if self.finished { return false; }
         match event {

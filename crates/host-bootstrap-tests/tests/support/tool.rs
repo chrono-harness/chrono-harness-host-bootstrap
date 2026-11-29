@@ -3,7 +3,6 @@
 #[cfg(not(verus_keep_ghost))]
 use std::{env, path::Path, process::ExitCode};
 
-use vstd::contrib::exec_spec::ExecSpecEq;
 use vstd::prelude::*;
 
 verus! {
@@ -14,9 +13,9 @@ fn proof_row_reply(case: &str) -> (reply: Option<&'static str>)
         else if case@ == "mixed"@ { Some("[null,false,false,true]"@) }
         else { None }),
 {
-    if <&str>::exec_eq(case, "short") { Some("[null,false,true]") }
-    else if <&str>::exec_eq(case, "long") { Some("[null,false,true,null,true]") }
-    else if <&str>::exec_eq(case, "mixed") { Some("[null,false,false,true]") }
+    if case == "short" { Some("[null,false,true]") }
+    else if case == "long" { Some("[null,false,true,null,true]") }
+    else if case == "mixed" { Some("[null,false,false,true]") }
     else { None }
 }
 }
