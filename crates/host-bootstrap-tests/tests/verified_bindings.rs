@@ -7,9 +7,13 @@ mod policy;
 
 #[cfg(not(verus_keep_ghost))]
 use chrono_host_bootstrap::bindings::native_platform_names;
+#[cfg(not(verus_keep_ghost))]
+use chrono_host_bootstrap::download as archive_policy;
 use policy::Executable;
 #[cfg(verus_keep_ghost)]
 use policy::bindings::native_platform_names;
+#[cfg(verus_keep_ghost)]
+use policy::download as archive_policy;
 
 use vstd::prelude::*;
 #[path = "support/expect.rs"]
@@ -31,6 +35,32 @@ mod bindings_boundaries;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+#[cfg(verus_keep_ghost)]
+fn preserve_read_failure_and_original_bytes<E>(err: E, stored: &[u8], wanted: &[u8]) {
+    let failure = policy::shared::original_matches(Err(err), wanted);
+    let missing = policy::shared::original_matches::<E>(Ok(None), wanted);
+    let observed = policy::shared::original_matches::<E>(Ok(Some(stored)), wanted);
+    assert(match failure { Err(v) => v == err, _ => false });
+    assert(match missing { Ok(v) => v, _ => false });
+    assert(match observed { Ok(v) => v == (stored@ == wanted@), _ => false });
+}
+
+#[cfg(verus_keep_ghost)]
+fn transfer_cache_overlap_rejects_any_descendant(path: &[u8])
+    requires policy::shared::overlaps(path@, vstd::utf8::encode_utf8(".chrono-harness/cache"@))
+{
+    let valid = policy::shared::isolated_transfer(path);
+    assert(!valid);
+}
+
+#[cfg(verus_keep_ghost)]
+fn selection_requires_all_registered_profiles(selected: &Vec<String>, declared: &Vec<String>) {
+    let valid = policy::shared::declared_profiles(selected, declared);
+    assert(valid ==> selected.len() > 0);
+    assert(valid ==> forall|i: int| 0 <= i < selected.len()
+        ==> policy::name_member(declared@, (#[trigger] selected@[i])@));
+}
+
 
     fn cargo_root_collection_and_replay_have_distinct_entry_points() {
         use policy::cargo_commands::cargo_command;
@@ -61,10 +91,6 @@ mod release_observation {
     use vstd::prelude::*;
 
     verus! {
-    pub fn version_text() -> (value: &'static str)
-        ensures value@ == "chrono-host-bootstrap 0.1.9"@,
-    { "chrono-host-bootstrap 0.1.9" }
-
     pub fn diagnostic() -> (value: &'static str)
         ensures value@ == "unknown native bootstrap command or arguments"@,
     { "unknown native bootstrap command or arguments" }
@@ -89,11 +115,13 @@ mod release_observation {
     #[cfg(not(verus_keep_ghost))]
     pub(super) fn evaluate_observations() -> Result<(), String> {
         let arguments: Vec<_> = std::env::args().skip(1).collect();
-        let [exit, version, error_file] = arguments.as_slice() else {
-            return Err("usage: release_observation EXIT VERSION ERROR_FILE".into());
+        let [exit, version, expected_version, error_file] = arguments.as_slice() else {
+            return Err(
+                "usage: release_observation EXIT VERSION EXPECTED_VERSION ERROR_FILE".into(),
+            );
         };
         let exit = exit.parse::<i32>().map_err(|e| e.to_string())?;
-        let version_ok = version == version_text();
+        let version_ok = super::policy::artifact_identity::equal_text(version, expected_version);
         let error_matches = grep("-F", diagnostic(), error_file)?;
         let admitted = accepts(exit, version_ok, error_matches);
         if admitted {
@@ -253,6 +281,34 @@ fn install_selects_exact_platforms_and_preserves_declared_link_behavior() {
     let create = policy::ci_link(false, false);
     assert(darwin.unwrap()@ == "macos-arm64"@ && linux.unwrap()@ == "linux-x64"@ && other.is_none());
     assert(keep@ == "keep"@ && create@ == "create"@ && replace@ == "replace"@);
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn archive_selection_retains_errors_and_rechecks_both_digests() {
+    broadcast use vstd::array::group_array_axioms;
+    let expected = [48u8; 64];
+    let mut other = [48u8; 64];
+    other[63] = 49;
+    proof {
+        assert forall|i: int| 0 <= i < expected@.len()
+            implies policy::hash_byte(expected@[i]) by { assert(expected@[i] == 48); }
+        assert(expected@[63] != other@[63]);
+    }
+    let hit = archive_policy::cached_archive::<u8>(Ok(Some(&expected)), &expected);
+    let stale = archive_policy::cached_archive::<u8>(Ok(Some(&other)), &expected);
+    let absent = archive_policy::cached_archive::<u8>(Ok(None), &expected);
+    let unreadable = archive_policy::cached_archive::<u8>(Err(19), &expected);
+    let valid = archive_policy::check_download(&expected, &expected);
+    let invalid = archive_policy::check_download(&other, &expected);
+    expect(matches!(hit, Ok(true)) && matches!(stale, Ok(false))
+        && matches!(absent, Ok(false)) && matches!(unreadable, Err(19)));
+    expect(valid.is_ok() && invalid.is_err());
+    let https = [104u8, 116, 116, 112, 115, 58, 47, 47];
+    let http = [104u8, 116, 116, 112, 58, 47, 47];
+    let secure = archive_policy::valid_declaration(&expected, &https, &https);
+    let plain = archive_policy::valid_declaration(&expected, &http, &https);
+    let bad_sum = archive_policy::valid_declaration(&http, &https, &https);
+    expect(secure && !plain && !bad_sum);
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

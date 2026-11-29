@@ -17,12 +17,20 @@ pub mod compiler;
 pub mod bindings;
 
 #[cfg(verus_keep_ghost)]
+#[path = "download.rs"]
+pub mod download;
+
+#[cfg(verus_keep_ghost)]
 #[path = "codec.rs"]
 pub mod codec;
 
 #[cfg(verus_keep_ghost)]
 #[path = "descriptors.rs"]
 pub mod descriptors;
+
+#[cfg(verus_keep_ghost)]
+#[path = "shared.rs"]
+pub mod shared;
 
 #[cfg(verus_keep_ghost)]
 #[path = "retention.rs"]

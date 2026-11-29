@@ -23,27 +23,16 @@ cargo build --locked --message-format=json-render-diagnostics --manifest-path "$
 cargo fmt --check --manifest-path crates/host-bootstrap-tests/Cargo.toml
 cargo test --locked --manifest-path crates/host-bootstrap-tests/Cargo.toml
 # Select the candidate from this Cargo invocation, including nondefault target directories.
-artifact() {
-  jq -ers --arg manifest "$(pwd -P)/$product" --arg kind "$1" '
-    [.[] | select(.reason == "compiler-artifact" and .manifest_path == $manifest and
-                  .target.kind == [$kind]) |
-     if $kind == "bin" then .executable else .filenames[] | select(endswith(".rmeta")) end]
-    | if length == 1 then .[0] else error("expected one bootstrap artifact") end
-  ' "$scratch/cargo.jsonl"
-}
-bootstrap=$(artifact bin)
+bootstrap=$(chrono-harness compiler-output-v1 select-cargo-bin "$(pwd -P)/$product" < "$scratch/cargo.jsonl")
 "$bootstrap" ci-install-table-v1 manager > "$scratch/manager.expected"
 sed -n '/^ci_install_choice() {$/,/^}$/p' .chrono-harness/ci/install.sh > "$scratch/manager.actual"
 cmp "$scratch/manager.expected" "$scratch/manager.actual"
 python3 -B .chrono-harness/ci/test_install.py
-metadata=$(artifact lib)
-filename=${metadata##*/}
-stem=${filename#lib}
-library=${metadata%/*}/${stem%.rmeta}
+library=$("$bootstrap" select-native-cargo-library "$(pwd -P)/$product" "$scratch/cargo.jsonl")
 
 src=crates/host-bootstrap/src
 tests=crates/host-bootstrap-tests/tests
-binding_modules=(compiler.rs bindings.rs codec.rs descriptors.rs retention.rs native_policy.rs verified_cargo.rs proved_build.rs artifact_identity.rs construction.rs lifecycle.rs owner.rs profile.rs environment.rs cargo_proofs.rs execution.rs files.rs original.rs owner_proof.rs registered_methods.rs report_query.rs source.rs template.rs)
+binding_modules=(compiler.rs bindings.rs download.rs codec.rs descriptors.rs shared.rs retention.rs native_policy.rs verified_cargo.rs proved_build.rs artifact_identity.rs construction.rs lifecycle.rs owner.rs profile.rs environment.rs cargo_proofs.rs execution.rs files.rs original.rs owner_proof.rs registered_methods.rs report_query.rs source.rs template.rs)
 native_sources=(src/native_scratch.rs src/lib.rs src/verified_bindings.rs)
 "$bootstrap" check-compiler-sources native "$library" "${native_sources[@]}" "${binding_modules[@]/#/src/}"
 
