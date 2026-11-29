@@ -1,6 +1,5 @@
 //! 本宿主原生 bootstrap 入口；原操作、两流和所有者阶段均由实际生产者发布。
 #![allow(unexpected_cfgs)]
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
@@ -24,9 +23,9 @@ pub fn cargo_command(name: &str) -> (command: CargoCommand)
         reveal_strlit("collect-cargo-proof-original");
         reveal_strlit("validate-cargo-proof-originals");
     }
-    if <&str>::exec_eq(name, "collect-cargo-proof") { CargoCommand::Report }
-    else if <&str>::exec_eq(name, "collect-cargo-proof-original") { CargoCommand::Original }
-    else if <&str>::exec_eq(name, "validate-cargo-proof-originals") { CargoCommand::Replay }
+    if name == "collect-cargo-proof" { CargoCommand::Report }
+    else if name == "collect-cargo-proof-original" { CargoCommand::Original }
+    else if name == "validate-cargo-proof-originals" { CargoCommand::Replay }
     else { CargoCommand::Other }
 }
 }

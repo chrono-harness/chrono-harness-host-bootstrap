@@ -1,21 +1,28 @@
 //! Compare the producer's artifact bindings and admit their recorded digests and Git IDs.
-use vstd::contrib::exec_spec::ExecSpecEq;
 use vstd::prelude::*;
 
 verus! {
 
 pub fn equal_text(a: &str, b: &str) -> (equal: bool)
     ensures equal == (a@ == b@),
-{ <&str>::exec_eq(a, b) }
+{ a == b }
 
 pub fn equal_bytes(a: &[u8], b: &[u8]) -> (equal: bool)
     ensures equal == (a@ == b@),
 {
-    proof {
-        assert(a.deep_view() =~= a@);
-        assert(b.deep_view() =~= b@);
+    if a.len() != b.len() { return false; }
+    let mut i = 0;
+    while i < a.len()
+        invariant
+            i <= a.len() == b.len(),
+            forall|j: int| 0 <= j < i ==> a@[j] == b@[j],
+        decreases a.len() - i,
+    {
+        if a[i] != b[i] { return false; }
+        i += 1;
     }
-    <&[u8]>::exec_eq(a, b)
+    assert(a@ =~= b@);
+    true
 }
 
 pub open spec fn hash_byte(b: u8) -> bool {
