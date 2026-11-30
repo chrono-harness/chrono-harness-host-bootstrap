@@ -17,7 +17,7 @@ bench = false
 [dependencies]
 hex = "0.4"
 serde_yaml_ng = "=0.10.0"
-litrs = "=1.0.1"
+litrs = "=1.1.0"
 sha2 = "0.11"
 rustix = {version = "1", features = ["fs", "net"]}
 vstd = "=0.0.0-2026-11-22-0344"
