@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "repository": "chrono-harness/chrono-harness-host-bootstrap",
+  "requirements": [
+    {
+      "id": "host-bootstrap/section-12",
+      "title": "12. 初始根提交与自取自举",
+      "requires": [],
+      "text": "## 12. 初始根提交与自取自举\n\n空仓库没有 base，允许一次明确标记的根提交存储 spec/scaffold/草案登记。初始根提交不是一次通过的 DELTA，也不生成“所有历史已合规”的报告。随后修改都有真实 base；初次启用仍按 §6 由候选判官检查 activation DELTA 和迁移证据，并通过 integration。base.status 为 proposed 时记录 previous_enforcement:none，不能回填之前的成功；根提交之外不得伪造空 base。\n\n草案与 active 的迁移都不执行旧判官；启用必须补齐宿主声明的治理／输入范围并满足 registration 要求，input_closure 为 declared-complete 且无 unresolved。此工程声明不要求普遍隐藏输入证明；现役判官仍可报告 completeness_proven:false。\n\n宿主可显式登记 `chrono-initial-check/v1` 初始化配置，包含完整登记的 `host_config`、具名 `judges` 及进程上限。schema4 的 `canonical_check.initial_profile` 将它与 DELTA `profile` 分别绑定候选字节，standalone v4 provider 显式保留同一 `initial_inventory`，本地和 CI 均使用登记的 bare check。\n\n生产者先核真实 Git 拓扑／事件：真正无父提交进入单候选清单，非根仍须真实 base 并检查 DELTA；缺绑定或 base 失败。空业务清单保留为空，不转入 unit/collection；已有非空 scoped v3 unit 初始化仍保留原显式合同。旧登记保留其 `check --config P --candidate OID --initial` 合同。\n\n普通完整配置不自动降级到该模式；初始化配置拒绝 `--base` 与 `--context`，读取真实 commit header 排除非根提交，包括浅历史及 Git replace 覆盖造成的伪根。\n\n初始化绑定采用 `every-initial` / `inventory`，通过 `chrono-initial-judge/v1` 只传候选端点、配置与登记摘要、实际 checkout／runner／环境观察和显式前驱结果。没有 base、DELTA 或猜测的判官，复用已有进程调用、摘要、严格 JSON 与退出码校验。默认 registration 初始化判官要求草案状态，复用登记引用检查并检查整个初始文件清单；它不执行项目测试、不证明输入及其依赖的完整性，也不启用治理。扩展判官和脚本通过该配置的显式 DAG 登记。\n\n`chrono-initial-report/v1` 的 scope 为 `initial-inventory`，成功状态为 `complete`，base 和 delta 为 null，governance 恒为 `not-evaluated`；实际判官响应和进程回执另行保留。初始化检查成功不会修改草案登记或补写历史合规。配置、请求、报告及已验边界见 [执行合同](docs/execution.md#initial-inventory)。\n\n当前 scoped CI 源使用 `chrono-github-ci/v4`，明确登记必需的 `facts_config`，并可声明 `initial_inventory: {path, profile}`。同一 init/generate 生成初始配置与 workflow，verify 核对二者；本地与 CI 使用登记的短命令，初始事件选择初始配置，普通 DELTA 选择 check_config。v1/v2/v3 长命令 provider 已退役，必须在发布任何生成物前拒绝。不推断判官、语言、路径或摘要。来源与输出均由宿主明确登记，采用时保留定制；生成不认证登记语义，也不启用治理。固定旧发布包及其宿主登记保留原有事实，不产生当前源码的兼容义务。\n\n具体所有权与失败边界见 [CI 合同](docs/ci.md#owned-github-projection)。完整自举来源、工具链输入完整性、当前候选的原生初始事件采用与启用仍是独立义务。\n\n产品自举按登记方式从指定产品提交构建，将结果放宿主 `.chrono-harness/bin/`，\n写入具体版本、产品源提交、二进制摘要和工具链证据后，再调用唯一 check 指令。\n源提交记录在 state 构建证据中，由绑定摘要连接；产品源码与宿主政策始终分别归类。\n更新已生效二进制绑定是规则变化，须 integration；AI 可自行完成，无人审批。\n构建失败、缺组件或 draft 配置不得生成成功报告；从本机取包也不得默默解析 latest。\n\n",
+      "origin": [
+        1065,
+        1090
+      ]
+    },
+    {
+      "id": "host-bootstrap/scenario-034",
+      "title": "初始根",
+      "requires": [
+        "host-bootstrap/issue-13"
+      ],
+      "text": "| 首个根提交 | bootstrap/no prior base，无绿色 DELTA 报告 |\n",
+      "origin": [
+        1149,
+        1149
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/13",
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/13#issuecomment-7162448011"
+      ]
+    },
+    {
+      "id": "host-bootstrap/issue-13",
+      "title": "在真实根提交、后继提交及首次启用核对自举结果",
+      "requires": [
+        "judge-registration/issue-45",
+        "ci/issue-11",
+        "main/section-2",
+        "host-bootstrap/section-12",
+        "main/section-14"
+      ],
+      "text": "在真实根提交、后继提交及首次启用核对自举结果",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/13",
+        "https://github.com/chrono-harness/chrono-harness-main/issues/15#issuecomment-7216802916"
+      ]
+    }
+  ],
+  "deliveries": []
+}
