@@ -19,6 +19,12 @@ path = "tests/support/tool.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "chrono-test-bootstrap-cli"
+path = "../host-bootstrap/src/main.rs"
+test = false
+bench = false
+
 [[test]]
 name = "bindings"
 path = "tests/bindings.rs"

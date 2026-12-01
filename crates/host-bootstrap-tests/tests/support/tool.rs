@@ -30,6 +30,25 @@ fn main() -> ExitCode {
 
     match (name, args.as_slice()) {
         (
+            Some("chrono-diagnostics"),
+            [
+                "cli-events-v1",
+                ".",
+                "chrono-host-bootstrap",
+                "--version",
+                _,
+            ],
+        ) => {
+            use std::io::{Read, Write};
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(b"{\"ready\":true}\n").unwrap();
+            stdout.flush().unwrap();
+            let mut events = String::new();
+            std::io::stdin().read_to_string(&mut events).unwrap();
+            std::fs::write("completed", &events).unwrap();
+            return ExitCode::from(1);
+        }
+        (
             Some("git"),
             [
                 "ls-files",

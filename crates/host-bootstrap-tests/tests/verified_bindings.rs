@@ -139,6 +139,77 @@ fn main() -> Result<(), String> {
 
 #[cfg(all(test, not(verus_keep_ghost)))]
 #[test]
+fn version_query_handles_open_and_closed_stdout() {
+    use std::process::{Command, Stdio};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"));
+    command
+        .arg("--version")
+        .current_dir(root.path())
+        .env_clear();
+    let normal = command.output().unwrap();
+    assert_eq!(normal.status.code(), Some(0), "{:?}", normal.stderr);
+    assert_eq!(
+        normal.stdout,
+        concat!("chrono-host-bootstrap ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+    );
+    assert!(normal.stderr.is_empty());
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let closed = command.stdout(Stdio::from(writer)).output().unwrap();
+    let diagnostic = String::from_utf8(closed.stderr).unwrap();
+    assert_eq!(closed.status.code(), Some(1), "{diagnostic}");
+    assert_eq!(
+        diagnostic,
+        format!("E_BOOTSTRAP: {}\n", std::io::Error::from_raw_os_error(32))
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn version_query_joins_diagnostics_after_stdout_failure() {
+    use std::{
+        fs,
+        os::unix::fs::symlink,
+        process::{Command, Stdio},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join(".chrono-harness")).unwrap();
+    fs::write(root.path().join(".chrono-harness/logging.json"), b"{}").unwrap();
+    symlink(
+        env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+        root.path().join("chrono-diagnostics"),
+    )
+    .unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let closed = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"))
+        .arg("--version")
+        .current_dir(root.path())
+        .env_clear()
+        .env("PATH", root.path())
+        .stdout(Stdio::from(writer))
+        .output()
+        .unwrap();
+    let diagnostic = format!("E_BOOTSTRAP: {}", std::io::Error::from_raw_os_error(32));
+    let actual = String::from_utf8(closed.stderr).unwrap();
+    assert_eq!(closed.status.code(), Some(1), "{actual}");
+    assert_eq!(actual, format!("{diagnostic}\n"));
+    assert_eq!(
+        fs::read_to_string(root.path().join("completed")).unwrap(),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"diagnostic": diagnostic}),
+            serde_json::json!({"exit_code": 1})
+        )
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
 fn registration_failures_keep_the_first_diagnostic_and_strip_one_lf() {
     use chrono_host_bootstrap::execution::read_methods;
     use std::os::unix::process::ExitStatusExt;

@@ -148,8 +148,14 @@ fn run() -> Result<(), BuildFailure> {
     }
     match arguments.as_slice() {
         [command] if command == "--version" => {
-            println!("chrono-host-bootstrap {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
+            let mut stdout = std::io::stdout().lock();
+            writeln!(
+                stdout,
+                "chrono-host-bootstrap {}",
+                env!("CARGO_PKG_VERSION")
+            )
+            .and_then(|()| stdout.flush())
+            .map_err(|error| BuildFailure::from(error.to_string()))
         }
         [
             command,
