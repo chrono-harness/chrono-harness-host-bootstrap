@@ -6,6 +6,10 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn deployed_ci_installer_test() -> (source: &'static str) {
+    include_str!("test_install.py")
+}
+
 pub fn deployed_ci_installer() -> (source: &'static str) {
     include_str!("../../.chrono-harness/ci/install.sh")
 }
