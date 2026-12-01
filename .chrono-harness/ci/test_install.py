@@ -9,6 +9,18 @@ import unittest
 
 
 INSTALL = Path(__file__).with_name("install.sh").resolve()
+COMPONENT_OUTPUTS = {
+    "chrono-ci": "CHRONO_CI_EXECUTABLE",
+    "chrono-diagnostics": "CHRONO_CI_DIAGNOSTICS_EXECUTABLE",
+    "chrono-harness": "CHRONO_CI_HARNESS_EXECUTABLE",
+    "chrono-host-bootstrap": "CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE",
+    "chrono-judge-ci": "CHRONO_CI_JUDGE_CI_EXECUTABLE",
+    "chrono-judge-filemap": "CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE",
+    "chrono-judge-projects": "CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE",
+    "chrono-judge-registration": "CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE",
+    "chrono-judge-routes": "CHRONO_CI_JUDGE_ROUTES_EXECUTABLE",
+    "chrono-worktree": "CHRONO_CI_WORKTREE_EXECUTABLE",
+}
 
 
 def mock(name, args):
@@ -79,12 +91,22 @@ class FirstInstall(unittest.TestCase):
             env = dict(PATH=str(commands), STORE=str(store), CALLS=str(log), MANAGER=str(manager),
                        GITHUB_ACTIONS="true" if hosted else "", RUNNER_TEMP=str(root),
                        SYSTEM=system, MACHINE=machine, DIGEST_EXIT="0" if digest_ok else "1")
+            verified = {}
+            if hosted:
+                for name, variable in COMPONENT_OUTPUTS.items():
+                    directory = root / f"chrono-component.{name}"
+                    directory.mkdir()
+                    binary = directory / name
+                    binary.touch(mode=0o700)
+                    verified[name] = binary
+                    env[variable] = str(binary)
             result = subprocess.run(["/bin/sh", INSTALL], cwd=root, env=env, capture_output=True, text=True)
             links = root / ".chrono-harness/bin"
             if result.returncode == 0:
                 expected = INSTALL.read_text().split("set -- ",1)[1].splitlines()[0].split()
                 self.assertEqual(sorted(p.name for p in links.iterdir()), sorted(expected))
-                self.assertTrue(all(p.resolve().parent == store for p in links.iterdir()))
+                for link in links.iterdir():
+                    self.assertEqual(link.resolve(), verified.get(link.name, store / link.name))
                 first = (links / expected[0]).resolve()
                 again = subprocess.run(["/bin/sh", INSTALL], cwd=root, env=env, capture_output=True, text=True)
                 self.assertEqual(again.returncode, 0, again.stderr)
@@ -111,6 +133,9 @@ class FirstInstall(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("mise-v2026.11.12-" + asset, calls)
             self.assertIn("checksum " + digest + "  mise", calls)
+            self.assertIn("mise install http:verus", calls)
+            for name in COMPONENT_OUTPUTS:
+                self.assertNotIn("mise which " + name + "\n", calls)
         result, calls = self.check_case(hosted=True, digest_ok=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("mise which", calls)
