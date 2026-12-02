@@ -6,6 +6,13 @@ use crate::verified_bindings::byte_prefix;
 use vstd::prelude::*;
 
 verus! {
+/// Select the tracked outputs this invocation may update.
+pub fn source_updates(ci: bool, instructions: bool) -> (writes: (bool, bool))
+    ensures writes.0 == !ci, writes.1 == (!ci && instructions),
+{
+    (!ci, !ci && instructions)
+}
+
 pub struct AnswerFields {
     pub repository: bool,
     pub branch: bool,
@@ -220,11 +227,13 @@ pub fn prepare_host(
     } else {
         None
     };
-    if ci {
+    let (update_answers_file, sync_rules) =
+        source_updates(ci, tools.contains_key("http:chrono-instructions"));
+    if !update_answers_file {
         write_changed(&pr, old_pr.as_deref(), new_pr.as_deref())?;
         return Ok(format!("Configured {repo} on {branch}"));
     }
-    if tools.contains_key("http:chrono-instructions") {
+    if sync_rules {
         run(
             "mise",
             &[

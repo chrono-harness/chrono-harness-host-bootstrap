@@ -1,9 +1,42 @@
-use chrono_host_bootstrap::template::prepare;
+#![allow(unexpected_cfgs)]
+#[cfg(verus_keep_ghost)]
+use super::{expect, policy::template::source_updates};
+#[cfg(not(verus_keep_ghost))]
+use chrono_host_bootstrap::template::{prepare, source_updates};
+use vstd::prelude::*;
+
+verus! {
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn ci_uses_committed_sources_and_local_setup_honors_selection() {
+    let ci_with_rules = source_updates(true, true);
+    let ci_without_rules = source_updates(true, false);
+    let local_with_rules = source_updates(false, true);
+    let local_without_rules = source_updates(false, false);
+    #[cfg(verus_keep_ghost)]
+    {
+        expect(!ci_with_rules.0 && !ci_with_rules.1);
+        expect(!ci_without_rules.0 && !ci_without_rules.1);
+        expect(local_with_rules.0 && local_with_rules.1);
+        expect(local_without_rules.0 && !local_without_rules.1);
+    }
+    #[cfg(not(verus_keep_ghost))]
+    {
+        assert_eq!(ci_with_rules, (false, false));
+        assert_eq!(ci_without_rules, (false, false));
+        assert_eq!(local_with_rules, (true, true));
+        assert_eq!(local_without_rules, (true, false));
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::{fs, path::Path};
 
+#[cfg(not(verus_keep_ghost))]
 const ANSWERS: &str = "# comments survive\r\nrepository: ''\r\nlocal: 'keep: me'\ndev_branch: ''";
 
+#[cfg(not(verus_keep_ghost))]
 fn host() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
     let settings = temp.path().join(".chrono-harness");
@@ -18,6 +51,7 @@ fn host() -> tempfile::TempDir {
     temp
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn run(
     root: &Path,
     event: Option<&Path>,
@@ -33,9 +67,13 @@ fn run(
     assert!(calls.next().is_none());
     result
 }
+#[cfg(not(verus_keep_ghost))]
 const ORIGIN: &[&str] = &["git", "config", "--get", "remote.origin.url"];
+#[cfg(not(verus_keep_ghost))]
 const DEFAULT: &[&str] = &["git", "ls-remote", "--symref", "origin", "HEAD"];
+#[cfg(not(verus_keep_ghost))]
 const SELECTION: &[&str] = &["mise", "ls", "--current", "--json"];
+#[cfg(not(verus_keep_ghost))]
 const SYNC: &[&str] = &[
     "mise",
     "exec",
@@ -46,6 +84,7 @@ const SYNC: &[&str] = &[
     ".",
 ];
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn event_for_origin_selects_pr_and_rules_and_preserves_other_answers() {
     let host = host();
@@ -81,6 +120,7 @@ fn event_for_origin_selects_pr_and_rules_and_preserves_other_answers() {
     );
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn ci_prepares_pr_binding_without_updating_tracked_template_sources() {
     let host = host();
@@ -118,6 +158,7 @@ fn ci_prepares_pr_binding_without_updating_tracked_template_sources() {
     );
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn foreign_event_uses_remote_head_and_disabling_products_clears_old_pr_settings() {
     let host = host();
@@ -148,6 +189,7 @@ fn foreign_event_uses_remote_head_and_disabling_products_clears_old_pr_settings(
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn invalid_origin_default_and_sync_failure_preserve_preexisting_files() {
     let host = host();
