@@ -34,6 +34,10 @@ mod original_tests;
 mod bindings_boundaries;
 
 #[cfg(verus_keep_ghost)]
+#[path = "template.rs"]
+mod template_boundaries;
+
+#[cfg(verus_keep_ghost)]
 verus! {
 #[cfg(verus_keep_ghost)]
 fn preserve_read_failure_and_original_bytes<E>(err: E, stored: &[u8], wanted: &[u8]) {

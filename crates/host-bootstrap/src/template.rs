@@ -6,6 +6,13 @@ use crate::verified_bindings::byte_prefix;
 use vstd::prelude::*;
 
 verus! {
+/// Select the tracked outputs this invocation may update.
+pub fn source_updates(ci: bool, instructions: bool) -> (writes: (bool, bool))
+    ensures writes.0 == !ci, writes.1 == (!ci && instructions),
+{
+    (!ci, !ci && instructions)
+}
+
 pub struct AnswerFields {
     pub repository: bool,
     pub branch: bool,
@@ -165,6 +172,16 @@ fn write_changed(path: &Path, previous: Option<&[u8]>, next: Option<&[u8]>) -> R
 pub fn prepare(
     root: &Path,
     event: Option<&Path>,
+    run: impl FnMut(&str, &[&str]) -> Result<String, String>,
+) -> Result<String, String> {
+    prepare_host(root, event, false, run)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn prepare_host(
+    root: &Path,
+    event: Option<&Path>,
+    ci: bool,
     mut run: impl FnMut(&str, &[&str]) -> Result<String, String>,
 ) -> Result<String, String> {
     let origin = run("git", &["config", "--get", "remote.origin.url"])?;
@@ -210,7 +227,13 @@ pub fn prepare(
     } else {
         None
     };
-    if tools.contains_key("http:chrono-instructions") {
+    let (update_answers_file, sync_rules) =
+        source_updates(ci, tools.contains_key("http:chrono-instructions"));
+    if !update_answers_file {
+        write_changed(&pr, old_pr.as_deref(), new_pr.as_deref())?;
+        return Ok(format!("Configured {repo} on {branch}"));
+    }
+    if sync_rules {
         run(
             "mise",
             &[
@@ -238,12 +261,12 @@ pub fn prepare(
 
 #[cfg(not(verus_keep_ghost))]
 pub fn run() -> Result<String, String> {
-    let event = (std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true"))
-        .then(|| std::env::var_os("GITHUB_EVENT_PATH"))
-        .flatten();
-    prepare(
+    let ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true");
+    let event = ci.then(|| std::env::var_os("GITHUB_EVENT_PATH")).flatten();
+    prepare_host(
         Path::new("."),
         event.as_deref().map(Path::new),
+        ci,
         |program, args| {
             let output = Command::new(program)
                 .args(args)
