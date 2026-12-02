@@ -165,6 +165,16 @@ fn write_changed(path: &Path, previous: Option<&[u8]>, next: Option<&[u8]>) -> R
 pub fn prepare(
     root: &Path,
     event: Option<&Path>,
+    run: impl FnMut(&str, &[&str]) -> Result<String, String>,
+) -> Result<String, String> {
+    prepare_host(root, event, false, run)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn prepare_host(
+    root: &Path,
+    event: Option<&Path>,
+    ci: bool,
     mut run: impl FnMut(&str, &[&str]) -> Result<String, String>,
 ) -> Result<String, String> {
     let origin = run("git", &["config", "--get", "remote.origin.url"])?;
@@ -210,6 +220,10 @@ pub fn prepare(
     } else {
         None
     };
+    if ci {
+        write_changed(&pr, old_pr.as_deref(), new_pr.as_deref())?;
+        return Ok(format!("Configured {repo} on {branch}"));
+    }
     if tools.contains_key("http:chrono-instructions") {
         run(
             "mise",
@@ -238,12 +252,12 @@ pub fn prepare(
 
 #[cfg(not(verus_keep_ghost))]
 pub fn run() -> Result<String, String> {
-    let event = (std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true"))
-        .then(|| std::env::var_os("GITHUB_EVENT_PATH"))
-        .flatten();
-    prepare(
+    let ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true");
+    let event = ci.then(|| std::env::var_os("GITHUB_EVENT_PATH")).flatten();
+    prepare_host(
         Path::new("."),
         event.as_deref().map(Path::new),
+        ci,
         |program, args| {
             let output = Command::new(program)
                 .args(args)

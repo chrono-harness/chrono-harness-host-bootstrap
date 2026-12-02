@@ -82,6 +82,43 @@ fn event_for_origin_selects_pr_and_rules_and_preserves_other_answers() {
 }
 
 #[test]
+fn ci_prepares_pr_binding_without_updating_tracked_template_sources() {
+    let host = host();
+    let root = host.path();
+    let instructions = root.join("CLAUDE.md");
+    fs::write(&instructions, "committed rules").unwrap();
+    chrono_host_bootstrap::template::prepare_host(root, None, true, |program, args| {
+        match (program, args) {
+            ("git", ["config", "--get", "remote.origin.url"]) => {
+                Ok("https://github.com/Owner/A".into())
+            }
+            ("git", ["ls-remote", "--symref", "origin", "HEAD"]) => {
+                Ok("ref: refs/heads/main\tHEAD".into())
+            }
+            ("mise", ["ls", "--current", "--json"]) => {
+                Ok(r#"{"http:chrono-pr":[],"http:chrono-instructions":[]}"#.into())
+            }
+            _ => panic!("unexpected CI command: {program} {args:?}"),
+        }
+    })
+    .unwrap();
+    let pr: Value =
+        serde_json::from_slice(&fs::read(root.join(".chrono-harness/pr.json")).unwrap()).unwrap();
+    assert_eq!(
+        pr,
+        json!({"base":"main","repository":"Owner/A","required_checks":["CI"]})
+    );
+    assert_eq!(
+        fs::read_to_string(&instructions).unwrap(),
+        "committed rules"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".chrono-harness/template-answers.yml")).unwrap(),
+        ANSWERS
+    );
+}
+
+#[test]
 fn foreign_event_uses_remote_head_and_disabling_products_clears_old_pr_settings() {
     let host = host();
     let root = host.path();
