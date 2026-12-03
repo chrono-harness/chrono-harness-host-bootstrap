@@ -6,6 +6,7 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Record a terminating signal as its negative number in the native process receipt.
 pub fn process_exit(code: Option<i32>, signal: Option<i32>) -> (out: Option<i32>)
     ensures
         code is Some ==> out == code,

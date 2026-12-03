@@ -43,7 +43,8 @@ collect() {
   local operation=$1
   shift
   "$bootstrap" collect-compiler-proof "$scratch" "$operation" "${VERUS:-verus}" \
-    0.2026.11.22.1ce6a59 1ce6a59bd72713cf486a7660097fe5ac57519617 "$@" || {
+    0.2026.11.22.1ce6a59 1ce6a59bd72713cf486a7660097fe5ac57519617 "$@" |
+    python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["verification-results"]))' || {
       echo "E_VERUS_COVERAGE: $operation" >&2
       return 1
     }
