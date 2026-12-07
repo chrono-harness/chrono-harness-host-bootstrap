@@ -46,6 +46,20 @@
       ],
       "details": "宿主显式登记初始清单和投影，CI 和本地均使用同一短入口。根清单给出本次盘点结果，独立于后续每次 DELTA 验收。",
       "requires": []
+    },
+    {
+      "id": "host-bootstrap/template-pr-checks",
+      "title": "按实际仓库绑定模板 PR 检查",
+      "behavior": "prepare-template 从 GitHub origin 确定本仓身份，再从模板 PR 策略生成当前检出的 required_checks。",
+      "acceptance": [
+        "相同模板在源仓生成共用检查和为该仓登记的额外检查，题仓与 fork 只取得各自适用的检查。",
+        "未声明额外检查的策略沿用原有绑定。声明的结构或仓库标识无效时保留原 PR 配置并报告错误。"
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/125",
+        "https://github.com/the-omega-institute/lean4human-prover-template/issues/82"
+      ]
     }
   ],
   "deliveries": []

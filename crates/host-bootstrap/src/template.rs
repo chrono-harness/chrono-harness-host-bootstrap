@@ -149,6 +149,43 @@ fn update_answers(text: &str, repo: &str, branch: &str) -> Result<String, String
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn bind_repository_checks(settings: &mut Map<String, Value>, repo: &str) -> Result<(), String> {
+    let Some(scoped) = settings.remove("additional_required_checks_by_repository") else {
+        return Ok(());
+    };
+    let scoped: std::collections::BTreeMap<String, Vec<String>> =
+        serde_json::from_value(scoped).map_err(|e| format!("pr-policy.json: {e}"))?;
+    let base = settings
+        .get_mut("required_checks")
+        .and_then(Value::as_array_mut)
+        .ok_or("pr-policy.json: expected a required_checks array")?;
+    let mut repositories = std::collections::BTreeSet::new();
+    for (name, checks) in scoped {
+        let valid = name.split_once('/').is_some_and(|(owner, project)| {
+            crate::verified_bindings::github_repository(
+                b"github.com",
+                owner.as_bytes(),
+                project.as_bytes(),
+            )
+        });
+        if !valid || !repositories.insert(name.to_ascii_lowercase()) {
+            return Err(format!(
+                "pr-policy.json: invalid or duplicate repository {name}"
+            ));
+        }
+        for check in checks {
+            if check.trim().is_empty() {
+                return Err(format!("pr-policy.json: empty check for {name}"));
+            }
+            if name.eq_ignore_ascii_case(repo) && !base.iter().any(|existing| existing == &check) {
+                base.push(Value::String(check));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -219,6 +256,7 @@ pub fn prepare_host(
             fs::read(policy.join("pr-policy.json")).map_err(|e| format!("pr-policy.json: {e}"))?;
         let mut settings: Map<String, Value> =
             serde_json::from_slice(&bytes).map_err(|e| format!("pr-policy.json: {e}"))?;
+        bind_repository_checks(&mut settings, repo)?;
         settings.insert("repository".into(), repo.into());
         settings.insert("base".into(), branch.as_str().into());
         let mut output = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
