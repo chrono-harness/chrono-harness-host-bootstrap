@@ -122,6 +122,61 @@ fn event_for_origin_selects_pr_and_rules_and_preserves_other_answers() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn tracked_policy_adds_checks_only_for_the_declared_origin() {
+    let host = host();
+    let root = host.path();
+    let settings = root.join(".chrono-harness");
+    let policy = settings.join("pr-policy.json");
+    fs::write(&policy, r#"{"required_checks":["CI"],"additional_required_checks_by_repository":{"Owner/Template":["CI","Harness setup"]}}"#).unwrap();
+    for (origin, expected) in [
+        (
+            "https://github.com/owner/template",
+            json!(["CI", "Harness setup"]),
+        ),
+        ("https://github.com/owner/topic", json!(["CI"])),
+        ("https://github.com/fork/template", json!(["CI"])),
+    ] {
+        run(
+            root,
+            None,
+            &[
+                (ORIGIN, Ok(origin)),
+                (DEFAULT, Ok("ref: refs/heads/main\tHEAD")),
+                (SELECTION, Ok(r#"{"http:chrono-pr":[]}"#)),
+            ],
+        )
+        .unwrap();
+        let pr: Value =
+            serde_json::from_slice(&fs::read(settings.join("pr.json")).unwrap()).unwrap();
+        assert_eq!(pr["required_checks"], expected);
+        assert!(pr.get("additional_required_checks_by_repository").is_none());
+    }
+    let old = fs::read(settings.join("pr.json")).unwrap();
+    for invalid in [
+        r#"{"Owner/Template":[" " ]}"#,
+        r#"{"Owner/Template":["a"],"owner/template":["b"]}"#,
+        r#"{"owner/too/many":["a"]}"#,
+        r#"{"owner/template":"a"}"#,
+    ] {
+        fs::write(&policy, format!(r#"{{"required_checks":["CI"],"additional_required_checks_by_repository":{invalid}}}"#)).unwrap();
+        assert!(
+            run(
+                root,
+                None,
+                &[
+                    (ORIGIN, Ok("https://github.com/owner/template")),
+                    (DEFAULT, Ok("ref: refs/heads/main\tHEAD")),
+                    (SELECTION, Ok(r#"{"http:chrono-pr":[]}"#))
+                ]
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(settings.join("pr.json")).unwrap(), old);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn ci_prepares_pr_binding_without_updating_tracked_template_sources() {
     let host = host();
     let root = host.path();
