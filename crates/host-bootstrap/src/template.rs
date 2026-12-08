@@ -13,6 +13,13 @@ pub fn source_updates(ci: bool, instructions: bool) -> (writes: (bool, bool))
     (!ci, !ci && instructions)
 }
 
+/// The empty development-branch answer renders the Copier default target, main.
+pub fn inherited_target<'a>(answer: &'a str) -> (target: &'a str)
+    ensures target@ == (if answer@.len() == 0 { "main"@ } else { answer@ }),
+{
+    if answer.is_empty() { "main" } else { answer }
+}
+
 pub struct AnswerFields {
     pub repository: bool,
     pub branch: bool,
@@ -80,7 +87,7 @@ use serde_json::{Map, Value};
 #[cfg(not(verus_keep_ghost))]
 use std::{
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -195,12 +202,190 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn write_changed(path: &Path, previous: Option<&[u8]>, next: Option<&[u8]>) -> Result<(), String> {
+#[derive(serde::Deserialize)]
+struct TemplateIdentity {
+    repository: String,
+    dev_branch: String,
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn add_workflow(
+    policy: &Value,
+    paths: &mut std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    if !policy.is_object() {
+        return Err("host configuration must be an object".into());
+    }
+    if let Some(registries) = policy.get("registries") {
+        let registries = registries.as_object().ok_or("invalid registries object")?;
+        if let Some(path) = registries.get("workflow") {
+            paths.insert(
+                path.as_str()
+                    .ok_or("invalid workflow registry path")?
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn registered_workflows(root: &Path) -> Result<std::collections::BTreeSet<String>, String> {
+    use std::collections::BTreeSet;
+    let mut workflows = BTreeSet::new();
+    let entry = crate::files::checked_path(root, ".chrono-harness/config.json")?;
+    let Some(bytes) = read_optional(&entry)? else {
+        return Ok(workflows);
+    };
+    let config: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", entry.display()))?;
+    let Some(schema) = config["schema"]
+        .as_str()
+        .filter(|s| s.starts_with("chrono-git-configs/"))
+    else {
+        add_workflow(&config, &mut workflows)?;
+        return Ok(workflows);
+    };
+    let platforms = config["platforms"]
+        .as_object()
+        .filter(|rows| !rows.is_empty())
+        .ok_or("missing platform configurations")?;
+    let mut configs = BTreeSet::new();
+    for platform in platforms.values() {
+        match schema {
+            "chrono-git-configs/v1" => {
+                configs.insert(platform.as_str().ok_or("missing platform policy path")?);
+            }
+            "chrono-git-configs/v2" | "chrono-git-configs/v3" => {
+                let rows = platform["configurations"]
+                    .as_array()
+                    .filter(|rows| !rows.is_empty())
+                    .ok_or("missing platform configurations")?;
+                for row in rows {
+                    configs.insert(row["path"].as_str().ok_or("missing platform policy path")?);
+                }
+            }
+            _ => return Err(format!("unsupported Git config selector {schema}")),
+        }
+    }
+    for registered in configs {
+        let path = crate::files::checked_path(root, registered)?;
+        let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let policy: Value =
+            serde_json::from_slice(&bytes).map_err(|e| format!("{registered}: {e}"))?;
+        if policy.get("platforms").is_some() {
+            return Err(format!(
+                "{registered}: expected a direct host configuration"
+            ));
+        }
+        add_workflow(&policy, &mut workflows).map_err(|e| format!("{registered}: {e}"))?;
+    }
+    Ok(workflows)
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct FileChange {
+    path: PathBuf,
+    previous: Option<Vec<u8>>,
+    next: Option<Vec<u8>>,
+    mode: u32,
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn workflow_changes(
+    root: &Path,
+    answers: &str,
+    repo: &str,
+    branch: &str,
+) -> Result<Vec<FileChange>, String> {
+    use std::os::unix::fs::PermissionsExt;
+    #[derive(serde::Deserialize)]
+    struct Workflow<'a> {
+        #[serde(borrow)]
+        target_branch: &'a serde_json::value::RawValue,
+    }
+    let source: TemplateIdentity =
+        serde_yaml_ng::from_str(answers).map_err(|e| format!("template-answers.yml: {e}"))?;
+    let old_branch = inherited_target(&source.dev_branch);
+    let mut changes = Vec::new();
+    if source.repository.eq_ignore_ascii_case(repo) || old_branch == branch {
+        return Ok(changes);
+    }
+    for registered in registered_workflows(root)? {
+        let path = crate::files::checked_path(root, &registered)?;
+        if path == root.join(".chrono-harness/pr.json")
+            || path == root.join(".chrono-harness/template-answers.yml")
+        {
+            return Err(format!(
+                "{registered}: workflow registry overlaps another setup output"
+            ));
+        }
+        let bytes = fs::read(&path).map_err(|e| format!("{registered}: {e}"))?;
+        let workflow: Workflow =
+            serde_json::from_slice(&bytes).map_err(|e| format!("{registered}: {e}"))?;
+        let raw = workflow.target_branch.get();
+        let target: String =
+            serde_json::from_str(raw).map_err(|e| format!("{registered}: target_branch: {e}"))?;
+        if target == old_branch {
+            // RawValue borrows this exact top-level token from the input, preserving all other bytes.
+            let start = raw.as_ptr().addr() - bytes.as_ptr().addr();
+            let mut next = bytes.clone();
+            next.splice(
+                start..start + raw.len(),
+                serde_json::to_vec(branch).map_err(|e| e.to_string())?,
+            );
+            let mode = fs::metadata(&path)
+                .map_err(|e| format!("{registered}: {e}"))?
+                .permissions()
+                .mode();
+            changes.push(FileChange {
+                path,
+                previous: Some(bytes),
+                next: Some(next),
+                mode,
+            });
+        }
+    }
+    Ok(changes)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn apply_changes(changes: &[FileChange]) -> Result<(), String> {
+    for (index, change) in changes.iter().enumerate() {
+        if let Err(mut error) = write_changed(
+            &change.path,
+            change.previous.as_deref(),
+            change.next.as_deref(),
+            change.mode,
+        ) {
+            for done in changes[..index].iter().rev() {
+                if let Err(rollback) = write_changed(
+                    &done.path,
+                    done.next.as_deref(),
+                    done.previous.as_deref(),
+                    done.mode,
+                ) {
+                    error.push_str(&format!("; restoring {}: {rollback}", done.path.display()));
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn write_changed(
+    path: &Path,
+    previous: Option<&[u8]>,
+    next: Option<&[u8]>,
+    mode: u32,
+) -> Result<(), String> {
     if previous == next {
         return Ok(());
     }
     match next {
-        Some(bytes) => crate::shared::replace(path, bytes, 0o600),
+        Some(bytes) => crate::shared::replace(path, bytes, mode),
         None => fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display())),
     }
 }
@@ -245,6 +430,11 @@ pub fn prepare_host(
         serde_json::from_str(&run("mise", &["ls", "--current", "--json"])?)
             .map_err(|e| format!("mise selection: {e}"))?;
     let policy = root.join(".chrono-harness");
+    // Serialize setup snapshots and replacements without leaving a lock file in the host.
+    let directory = fs::File::open(&policy).map_err(|e| format!("{}: {e}", policy.display()))?;
+    directory
+        .lock()
+        .map_err(|e| format!("{}: {e}", policy.display()))?;
     let answers = policy.join("template-answers.yml");
     let old_answers =
         fs::read_to_string(&answers).map_err(|e| format!("{}: {e}", answers.display()))?;
@@ -267,10 +457,17 @@ pub fn prepare_host(
     };
     let (update_answers_file, sync_rules) =
         source_updates(ci, tools.contains_key("http:chrono-instructions"));
+    let pr_change = FileChange {
+        path: pr,
+        previous: old_pr,
+        next: new_pr,
+        mode: 0o600,
+    };
     if !update_answers_file {
-        write_changed(&pr, old_pr.as_deref(), new_pr.as_deref())?;
+        apply_changes(&[pr_change])?;
         return Ok(format!("Configured {repo} on {branch}"));
     }
+    let mut changes = workflow_changes(root, &old_answers, repo, &branch)?;
     if sync_rules {
         run(
             "mise",
@@ -284,16 +481,15 @@ pub fn prepare_host(
             ],
         )?;
     }
-    write_changed(&pr, old_pr.as_deref(), new_pr.as_deref())?;
-    if let Err(error) = write_changed(
-        &answers,
-        Some(old_answers.as_bytes()),
-        Some(new_answers.as_bytes()),
-    ) {
-        write_changed(&pr, new_pr.as_deref(), old_pr.as_deref())
-            .map_err(|rollback| format!("{error}; restoring pr.json: {rollback}"))?;
-        return Err(error);
-    }
+    changes.push(pr_change);
+    // The answers identify a completed binding. Apply them last so interrupted writes can be retried.
+    changes.push(FileChange {
+        path: answers,
+        previous: Some(old_answers.into_bytes()),
+        next: Some(new_answers.into_bytes()),
+        mode: 0o600,
+    });
+    apply_changes(&changes)?;
     Ok(format!("Configured {repo} on {branch}"))
 }
 
