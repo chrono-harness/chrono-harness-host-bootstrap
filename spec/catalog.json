@@ -64,7 +64,7 @@
     {
       "id": "host-bootstrap/template-workflow-branch",
       "title": "首次绑定派生仓登记的工作流目标",
-      "behavior": "新建派生仓后，本地设置从旧模板答案识别继承的工作流目标，并把它绑定到 origin 的默认分支。",
+      "behavior": "新建派生仓后，本地设置从旧模板答案识别继承的工作流目标，并把它绑定到 origin 的默认分支。源模板以当前检出的登记工作流选择其发行线。",
       "acceptance": [
         "直接配置及各平台配置的工作流使用同一宿主身份，真实 worktree 与 PR 目标据此选择分支。",
         "独立目标保留，重复运行保持幂等，CI 验证已提交的工作流。",
@@ -72,7 +72,8 @@
       ],
       "requires": [],
       "evidence": [
-        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/128"
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/128",
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/130"
       ]
     }
   ],

@@ -292,6 +292,44 @@ struct FileChange {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn workflow_target<'a>(registered: &str, bytes: &'a [u8]) -> Result<(&'a str, String), String> {
+    #[derive(serde::Deserialize)]
+    struct Workflow<'a> {
+        #[serde(borrow)]
+        target_branch: &'a serde_json::value::RawValue,
+    }
+    let workflow: Workflow =
+        serde_json::from_slice(bytes).map_err(|e| format!("{registered}: {e}"))?;
+    let raw = workflow.target_branch.get();
+    let branch =
+        serde_json::from_str(raw).map_err(|e| format!("{registered}: target_branch: {e}"))?;
+    Ok((raw, branch))
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn source_target(root: &Path) -> Result<String, String> {
+    let mut target = None;
+    for registered in registered_workflows(root)? {
+        let path = crate::files::checked_path(root, &registered)?;
+        let bytes = fs::read(path).map_err(|e| format!("{registered}: {e}"))?;
+        let (_, branch) = workflow_target(&registered, &bytes)?;
+        if branch.trim().is_empty() {
+            return Err(format!("{registered}: missing template target branch"));
+        }
+        if let Some(previous) = &target {
+            if previous != &branch {
+                return Err(format!(
+                    "{registered}: template target {branch:?} differs from {previous:?}"
+                ));
+            }
+        } else {
+            target = Some(branch);
+        }
+    }
+    target.ok_or_else(|| "source template requires a registered workflow target".into())
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn workflow_changes(
     root: &Path,
     answers: &str,
@@ -299,11 +337,6 @@ fn workflow_changes(
     branch: &str,
 ) -> Result<Vec<FileChange>, String> {
     use std::os::unix::fs::PermissionsExt;
-    #[derive(serde::Deserialize)]
-    struct Workflow<'a> {
-        #[serde(borrow)]
-        target_branch: &'a serde_json::value::RawValue,
-    }
     let source: TemplateIdentity =
         serde_yaml_ng::from_str(answers).map_err(|e| format!("template-answers.yml: {e}"))?;
     let old_branch = inherited_target(&source.dev_branch);
@@ -321,11 +354,7 @@ fn workflow_changes(
             ));
         }
         let bytes = fs::read(&path).map_err(|e| format!("{registered}: {e}"))?;
-        let workflow: Workflow =
-            serde_json::from_slice(&bytes).map_err(|e| format!("{registered}: {e}"))?;
-        let raw = workflow.target_branch.get();
-        let target: String =
-            serde_json::from_str(raw).map_err(|e| format!("{registered}: target_branch: {e}"))?;
+        let (raw, target) = workflow_target(&registered, &bytes)?;
         if target == old_branch {
             // RawValue borrows this exact top-level token from the input, preserving all other bytes.
             let start = raw.as_ptr().addr() - bytes.as_ptr().addr();
@@ -396,7 +425,7 @@ pub fn prepare(
     event: Option<&Path>,
     run: impl FnMut(&str, &[&str]) -> Result<String, String>,
 ) -> Result<String, String> {
-    prepare_host(root, event, false, run)
+    prepare_host(root, event, false, None, run)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -404,28 +433,48 @@ pub fn prepare_host(
     root: &Path,
     event: Option<&Path>,
     ci: bool,
+    template_repository: Option<&str>,
     mut run: impl FnMut(&str, &[&str]) -> Result<String, String>,
 ) -> Result<String, String> {
     let origin = run("git", &["config", "--get", "remote.origin.url"])?;
     let repo = repository(origin.trim())?;
-    let branch = match event
-        .map(|path| event_branch(path, repo))
-        .transpose()?
-        .flatten()
-    {
-        Some(branch) => branch,
-        None => run("git", &["ls-remote", "--symref", "origin", "HEAD"])?
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .find_map(|(target, name)| {
-                (name == "HEAD")
-                    .then(|| target.strip_prefix("ref: refs/heads/"))
+    if let Some(name) = template_repository {
+        let valid = name.split_once('/').is_some_and(|(owner, project)| {
+            crate::verified_bindings::github_repository(
+                b"github.com",
+                owner.as_bytes(),
+                project.as_bytes(),
+            )
+        });
+        if !valid {
+            return Err("expected --template-repository OWNER/REPO".into());
+        }
+    }
+    let origin_branch =
+        if template_repository.is_some_and(|source| source.eq_ignore_ascii_case(repo)) {
+            None
+        } else {
+            Some(
+                match event
+                    .map(|path| event_branch(path, repo))
+                    .transpose()?
                     .flatten()
-            })
-            .filter(|s| !s.is_empty())
-            .ok_or("origin does not advertise its default branch")?
-            .to_owned(),
-    };
+                {
+                    Some(branch) => branch,
+                    None => run("git", &["ls-remote", "--symref", "origin", "HEAD"])?
+                        .lines()
+                        .filter_map(|line| line.split_once('\t'))
+                        .find_map(|(target, name)| {
+                            (name == "HEAD")
+                                .then(|| target.strip_prefix("ref: refs/heads/"))
+                                .flatten()
+                        })
+                        .filter(|s| !s.is_empty())
+                        .ok_or("origin does not advertise its default branch")?
+                        .to_owned(),
+                },
+            )
+        };
     let tools: Map<String, Value> =
         serde_json::from_str(&run("mise", &["ls", "--current", "--json"])?)
             .map_err(|e| format!("mise selection: {e}"))?;
@@ -435,6 +484,10 @@ pub fn prepare_host(
     directory
         .lock()
         .map_err(|e| format!("{}: {e}", policy.display()))?;
+    let branch = match origin_branch {
+        Some(branch) => branch,
+        None => source_target(root)?,
+    };
     let answers = policy.join("template-answers.yml");
     let old_answers =
         fs::read_to_string(&answers).map_err(|e| format!("{}: {e}", answers.display()))?;
@@ -494,13 +547,14 @@ pub fn prepare_host(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub fn run() -> Result<String, String> {
+pub fn run(template_repository: Option<&str>) -> Result<String, String> {
     let ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true");
     let event = ci.then(|| std::env::var_os("GITHUB_EVENT_PATH")).flatten();
     prepare_host(
         Path::new("."),
         event.as_deref().map(Path::new),
         ci,
+        template_repository,
         |program, args| {
             let output = Command::new(program)
                 .args(args)
