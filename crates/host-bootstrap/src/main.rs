@@ -451,8 +451,21 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
-    if matches!(arguments.as_slice(), [arg] if arg == "prepare-template") {
-        return match chrono_host_bootstrap::template::run() {
+    if arguments
+        .first()
+        .is_some_and(|arg| arg == "prepare-template")
+    {
+        let repository = match arguments.as_slice() {
+            [_] => None,
+            [_, flag, name] if flag == "--template-repository" && name.to_str().is_some() => {
+                name.to_str()
+            }
+            _ => {
+                eprintln!("usage: prepare-template [--template-repository OWNER/REPO]");
+                return ExitCode::from(2);
+            }
+        };
+        return match chrono_host_bootstrap::template::run(repository) {
             Ok(message) => {
                 println!("{message}");
                 ExitCode::SUCCESS
