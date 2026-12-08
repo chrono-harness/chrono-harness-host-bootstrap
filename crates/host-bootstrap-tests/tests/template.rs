@@ -1,11 +1,31 @@
 #![allow(unexpected_cfgs)]
 #[cfg(verus_keep_ghost)]
-use super::{expect, policy::template::source_updates};
+use super::{
+    expect,
+    policy::template::{inherited_target, source_updates},
+};
 #[cfg(not(verus_keep_ghost))]
-use chrono_host_bootstrap::template::{prepare, source_updates};
+use chrono_host_bootstrap::template::{inherited_target, prepare, source_updates};
 use vstd::prelude::*;
 
 verus! {
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn empty_and_explicit_branch_answers_select_the_template_target() {
+    let default = inherited_target("");
+    let explicit = inherited_target("release/next");
+    #[cfg(verus_keep_ghost)]
+    {
+        proof { reveal_strlit(""); reveal_strlit("main"); reveal_strlit("release/next"); }
+        assert(default@ == "main"@);
+        assert(explicit@ == "release/next"@);
+    }
+    #[cfg(not(verus_keep_ghost))]
+    {
+        assert_eq!(default, "main");
+        assert_eq!(explicit, "release/next");
+    }
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn ci_uses_committed_sources_and_local_setup_honors_selection() {
     let ci_with_rules = source_updates(true, true);
@@ -304,5 +324,160 @@ fn invalid_origin_default_and_sync_failure_preserve_preexisting_files() {
     assert_eq!(
         fs::read_to_string(root.join(".chrono-harness/pr.json")).unwrap(),
         "previous PR settings"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+const NEW_HOST: &[(&[&str], Result<&str, &str>)] = &[
+    (ORIGIN, Ok("https://github.com/Example/Derived.git")),
+    (DEFAULT, Ok("ref: refs/heads/trunk\tHEAD")),
+    (SELECTION, Ok(r#"{"http:chrono-pr":[]}"#)),
+];
+#[cfg(not(verus_keep_ghost))]
+const TEMPLATE: &str = "repository: Example/Template\ndev_branch: main\n";
+#[cfg(not(verus_keep_ghost))]
+const WORKFLOW: &str =
+    "{\r\n  \"nested\": {\"target_branch\":\"main\"},\r\n  \"target_branch\" : \"ma\\u0069n\"\r\n}";
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn derived_host_rebinds_registered_workflows_once_and_preserves_custom_policy() {
+    let inherited = ".chrono-harness/common-workflow.json";
+    let direct = json!({"registries":{"workflow":inherited}});
+    let a = ".chrono-harness/a.json";
+    let b = ".chrono-harness/b.json";
+    for config in [
+        direct.clone(),
+        json!({"schema":"chrono-git-configs/v1", "platforms":{"linux":a,"macos":b}}),
+        json!({"schema":"chrono-git-configs/v2", "platforms":{"macos":{"configurations":[{"path":a},{"path":b}]}}}),
+        json!({"schema":"chrono-git-configs/v3", "platforms":{"macos":{"configurations":[{"path":a,"registry_path":b},{"path":b,"registry_path":b}]}}}),
+    ] {
+        let host = host();
+        let root = host.path();
+        let settings = root.join(".chrono-harness");
+        fs::write(settings.join("template-answers.yml"), TEMPLATE).unwrap();
+        fs::write(settings.join("config.json"), config.to_string()).unwrap();
+        for path in [a, b] {
+            fs::write(root.join(path), direct.to_string()).unwrap();
+        }
+        fs::write(root.join(inherited), WORKFLOW).unwrap();
+        run(root, None, NEW_HOST).unwrap();
+        let expected = WORKFLOW.replace("ma\\u0069n", "trunk");
+        assert_eq!(fs::read_to_string(root.join(inherited)).unwrap(), expected);
+        run(root, None, NEW_HOST).unwrap();
+        assert_eq!(fs::read_to_string(root.join(inherited)).unwrap(), expected);
+        let custom = WORKFLOW.replace("ma\\u0069n", "integration");
+        fs::write(root.join(inherited), &custom).unwrap();
+        fs::write(settings.join("template-answers.yml"), TEMPLATE).unwrap();
+        run(root, None, NEW_HOST).unwrap();
+        assert_eq!(fs::read_to_string(root.join(inherited)).unwrap(), custom);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn invalid_second_workflow_preserves_all_outputs_and_ci_reads_committed_source() {
+    let host = host();
+    let root = host.path();
+    let settings = root.join(".chrono-harness");
+    let answers = settings.join("template-answers.yml");
+    fs::write(&answers, TEMPLATE).unwrap();
+    fs::write(settings.join("config.json"), r#"{"schema":"chrono-git-configs/v1","platforms":{"one":".chrono-harness/a.json","two":".chrono-harness/b.json"}}"#).unwrap();
+    for name in ["a", "b"] {
+        fs::write(
+            settings.join(format!("{name}.json")),
+            json!({"registries":{"workflow":format!(".chrono-harness/work-{name}.json")}})
+                .to_string(),
+        )
+        .unwrap();
+    }
+    let workflow = settings.join("work-a.json");
+    fs::write(&workflow, WORKFLOW).unwrap();
+    let missing = settings.join("work-b.json");
+    assert!(
+        run(root, None, NEW_HOST)
+            .unwrap_err()
+            .contains("work-b.json")
+    );
+    assert_eq!(fs::read_to_string(&workflow).unwrap(), WORKFLOW);
+    assert_eq!(fs::read_to_string(&answers).unwrap(), TEMPLATE);
+    assert_eq!(
+        fs::read_to_string(settings.join("pr.json")).unwrap(),
+        "previous PR settings"
+    );
+
+    let mut calls = NEW_HOST.iter();
+    chrono_host_bootstrap::template::prepare_host(root, None, true, |program, args| {
+        let (expected, response) = calls.next().unwrap();
+        assert_eq!(program, expected[0]);
+        assert_eq!(args, &expected[1..]);
+        response.map(str::to_owned).map_err(str::to_owned)
+    })
+    .unwrap();
+    assert!(calls.next().is_none());
+    assert_eq!(fs::read_to_string(&workflow).unwrap(), WORKFLOW);
+    assert_eq!(fs::read_to_string(&answers).unwrap(), TEMPLATE);
+    fs::write(&missing, WORKFLOW).unwrap();
+    run(root, None, NEW_HOST).unwrap();
+    for path in [&workflow, &missing] {
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            WORKFLOW.replace("ma\\u0069n", "trunk")
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rollback_reverses_workflow_write_if_pr_replacement_fails() {
+    let host = host();
+    let root = host.path();
+    let settings = root.join(".chrono-harness");
+    let workflow = settings.join("policy.json");
+    let pr = settings.join("pr.json");
+    let answers = settings.join("template-answers.yml");
+    fs::write(&answers, TEMPLATE).unwrap();
+    fs::write(&workflow, WORKFLOW).unwrap();
+    fs::write(
+        settings.join("config.json"),
+        r#"{"registries":{"workflow":".chrono-harness/policy.json"}}"#,
+    )
+    .unwrap();
+    let failure = prepare(root, None, |program, args| match (program, args) {
+        ("git", ["config", "--get", "remote.origin.url"]) => {
+            Ok("https://github.com/Example/Derived".into())
+        }
+        ("git", ["ls-remote", "--symref", "origin", "HEAD"]) => {
+            Ok("ref: refs/heads/trunk\tHEAD".into())
+        }
+        ("mise", ["ls", "--current", "--json"]) => {
+            Ok(r#"{"http:chrono-pr":[],"http:chrono-instructions":[]}"#.into())
+        }
+        (
+            "mise",
+            [
+                "exec",
+                "--",
+                "chrono-instructions",
+                "sync-rules",
+                "--host-root",
+                ".",
+            ],
+        ) => {
+            fs::rename(&pr, settings.join("saved-pr")).unwrap();
+            fs::create_dir(&pr).unwrap();
+            Ok("synced".into())
+        }
+        _ => panic!("unexpected command {program} {args:?}"),
+    });
+    assert!(failure.is_err());
+    assert!(pr.is_dir());
+    assert_eq!(fs::read_to_string(&workflow).unwrap(), WORKFLOW);
+    assert_eq!(fs::read_to_string(&answers).unwrap(), TEMPLATE);
+    fs::remove_dir(&pr).unwrap();
+    fs::rename(settings.join("saved-pr"), &pr).unwrap();
+    run(root, None, NEW_HOST).unwrap();
+    assert_eq!(
+        fs::read_to_string(&workflow).unwrap(),
+        WORKFLOW.replace("ma\\u0069n", "trunk")
     );
 }
