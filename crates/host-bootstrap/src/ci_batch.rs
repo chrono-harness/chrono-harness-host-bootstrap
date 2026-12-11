@@ -73,7 +73,8 @@ mod native {
         storage_override: String,
         stage_prefix: String,
         recipe: PathBuf,
-        tools: Vec<(String, Option<String>)>,
+        tools: Vec<String>,
+        components: Vec<(String, String)>,
     }
 
     fn variable_name(name: &str) -> bool {
@@ -245,19 +246,24 @@ mod native {
     ) -> ResultStep<()> {
         let mut tools = Vec::new();
         let mut fallback = Vec::new();
-        for (name, variable) in &request.tools {
-            let fixed = variable.as_deref().and_then(nonempty);
-            if hosted && variable.is_some() && fixed.is_none() {
+        let mut selected = std::collections::BTreeMap::new();
+        for (name, variable) in &request.components {
+            let fixed = nonempty(variable);
+            if hosted && fixed.is_none() {
                 return Err(Failure::Error(format!(
-                    "{}: missing fixed {name} from the installation Action",
-                    variable.as_deref().unwrap()
+                    "{variable}: missing fixed {name} from the installation Action"
                 )));
             }
-            tools.push((name.as_str(), fixed));
+            if let Some(path) = fixed {
+                selected.insert(name, path);
+            }
+        }
+        for name in &request.tools {
+            tools.push((name.as_str(), selected.remove(name)));
         }
         for (name, fixed) in &tools {
             if let Some(path) = fixed {
-                let mut prefix = env::var_os("RUNNER_TEMP")
+                let mut prefix = nonempty("RUNNER_TEMP")
                     .ok_or_else(|| Failure::Error("RUNNER_TEMP: missing runner temp".into()))?;
                 prefix.push("/chrono-component.");
                 if !component_path(
@@ -370,12 +376,15 @@ mod native {
         if !variable_name(&request.storage_override)
             || request.stage_prefix.is_empty()
             || request.stage_prefix.contains('/')
-            || request.tools.iter().any(|(n, variable)| {
-                variable.as_deref().is_some_and(|name| !variable_name(name))
-                    || n.is_empty()
-                    || n.starts_with('-')
-                    || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || request.tools.iter().any(|name| {
+                name.is_empty()
+                    || name.starts_with('-')
+                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
             })
+            || request
+                .components
+                .iter()
+                .any(|(name, variable)| !request.tools.contains(name) || !variable_name(variable))
         {
             return Err("invalid batch installer declaration".into());
         }

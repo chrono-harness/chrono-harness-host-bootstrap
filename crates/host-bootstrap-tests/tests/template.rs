@@ -812,7 +812,7 @@ fn batch_storage_and_links_follow_the_host_install_contract() {
     )
     .unwrap();
     let request = work.join("request.json");
-    fs::write(&request,br#"{"storage_override":"HOST_STORE","stage_prefix":"example-mise.","recipe":"recipe.toml","tools":[["fixed","FIXED"],["other",null]]}"#).unwrap();
+    fs::write(&request,br#"{"storage_override":"HOST_STORE","stage_prefix":"example-mise.","recipe":"recipe.toml","tools":["fixed","other"],"components":[["fixed","FIXED"]]}"#).unwrap();
     let url = "https://github.com/chrono-harness/tool/releases/download/v1.2.3/tool";
     fs::write(
         host.join("recipe.toml"),
@@ -903,6 +903,17 @@ fn batch_storage_and_links_follow_the_host_install_contract() {
     assert_eq!(missing.status.code(), Some(1));
     assert!(missing.stderr.starts_with(b"FIXED: missing fixed"));
     assert_eq!(fs::read(work.join("calls")).unwrap(), b"");
+    let original = fs::read(&request).unwrap();
+    let mut declaration: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    declaration["components"] = serde_json::json!([["other", "SECOND"], ["fixed", "FIXED"]]);
+    fs::write(&request, serde_json::to_vec(&declaration).unwrap()).unwrap();
+    let ordered = invoke(&[], &[("GITHUB_ACTIONS", hosted)]);
+    assert_eq!(ordered.status.code(), Some(1));
+    assert_eq!(
+        ordered.stderr,
+        b"SECOND: missing fixed other from the installation Action\n"
+    );
+    fs::write(&request, original).unwrap();
     let invalid_path = invoke(
         &[],
         &[("GITHUB_ACTIONS", hosted), ("FIXED", tools.as_os_str())],
