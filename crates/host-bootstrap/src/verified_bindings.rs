@@ -85,6 +85,8 @@ pub mod execution;
 #[cfg(verus_keep_ghost)]
 #[path = "files.rs"]
 pub mod files;
+#[path = "hosted_setup.rs"]
+pub mod hosted_setup;
 #[cfg(verus_keep_ghost)]
 #[path = "original.rs"]
 pub mod original;

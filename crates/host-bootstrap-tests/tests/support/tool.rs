@@ -28,6 +28,10 @@ fn main() -> ExitCode {
     let arguments: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = arguments.iter().map(String::as_str).collect();
 
+    if let Some(root) = env::var_os("HOSTED_SETUP_MODEL") {
+        return mock_hosted_setup(Path::new(&root), name.unwrap(), &args);
+    }
+
     if let Some(root) = env::var_os("CI_BATCH_MODEL") {
         use std::{fs, io::Write, os::unix::fs::symlink};
         let root = Path::new(&root);
@@ -247,6 +251,207 @@ fn mock_ci_link(root: &Path, program: &str, args: &[&str]) -> ExitCode {
             fs::write(store.join("missing"), "").unwrap();
         }
         _ => panic!("unexpected {program} {args:?}"),
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn mock_hosted_setup(root: &Path, program: &str, args: &[&str]) -> ExitCode {
+    use std::{
+        fs,
+        io::{Read, Write},
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+    let call = format!("{program} {}", args.join(" "));
+    writeln!(
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("calls"))
+            .unwrap(),
+        "{call}"
+    )
+    .unwrap();
+    if env::var("HOSTED_FAIL").as_deref() == Ok(&call) {
+        eprintln!("fixture rejected {call}");
+        return 42.into();
+    }
+    let darwin = env::var("HOSTED_PLATFORM").as_deref() == Ok("macos");
+    match (program, args) {
+        ("mkdir", ["-p", "-m", "700", dir]) | ("mkdir", ["-p", dir]) => {
+            fs::create_dir_all(dir).unwrap()
+        }
+        ("uname", ["-s"]) => println!("{}", if darwin { "Darwin" } else { "Linux" }),
+        ("uname", ["-m"]) => println!("{}", if darwin { "arm64" } else { "x86_64" }),
+        (
+            "jq",
+            [
+                "-er",
+                "--arg",
+                "platform",
+                platform,
+                ".platforms[$platform]",
+                ".chrono-harness/config.json",
+            ],
+        ) => {
+            assert_eq!(
+                *platform,
+                if darwin {
+                    "macos-aarch64"
+                } else {
+                    "linux-x86_64"
+                }
+            );
+            println!("host-config.json");
+        }
+        (
+            "jq",
+            [
+                "-r",
+                r#".tools[] | select(.id == "uv") | .expected_version | split(" ")[1]"#,
+                "host-config.json",
+            ],
+        ) => {
+            if env::var_os("HOSTED_NO_UV").is_none() {
+                println!("1.2.3");
+            }
+        }
+        ("pipx", ["install", "--force", "uv==1.2.3"]) => println!("uv installed"),
+        ("pipx", ["environment", "--value", "PIPX_BIN_DIR"]) => println!("/pipx/tools"),
+        ("dpkg-query", ["-W", "-f=${Version}", "local-query"]) => {
+            println!("{}", env::var("HOSTED_PACKAGE").as_deref().unwrap_or("9.1"));
+        }
+        (
+            "sudo",
+            [
+                "apt-get",
+                "-o",
+                list,
+                "-o",
+                "Dir::Etc::sourceparts=-",
+                "-o",
+                "APT::Get::List-Cleanup=false",
+                "-o",
+                "Acquire::Retries=2",
+                tail @ ..,
+            ],
+        ) => {
+            let file = list.strip_prefix("Dir::Etc::sourcelist=").unwrap();
+            assert_eq!(
+                fs::read(file).unwrap(),
+                b"first apt source\nsecond apt source\n"
+            );
+            assert!(
+                tail == ["update"]
+                    || tail
+                        == [
+                            "install",
+                            "--yes",
+                            "--no-remove",
+                            "--no-install-recommends",
+                            "local-install=9.1"
+                        ]
+            );
+        }
+        (
+            "curl",
+            [
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                url,
+                "--output",
+                target,
+            ],
+        ) => {
+            let asset = if darwin { "macos-arm64" } else { "linux-x64" };
+            assert_eq!(
+                *url,
+                format!(
+                    "https://github.com/jdx/mise/releases/download/v2026.11.12/mise-v2026.11.12-{asset}"
+                )
+            );
+            fs::copy(env::current_exe().unwrap(), target).unwrap();
+        }
+        ("shasum", ["-a", "256", "-c", "-"]) => {
+            let mut line = String::new();
+            std::io::stdin().read_to_string(&mut line).unwrap();
+            let digest = if darwin {
+                "87b2bd5a1b88a612ee8856df23499404b115870b5a8a8e008763c7cd51c8d412"
+            } else {
+                "9c12c24f5eac6b6357e5265e2629166cc3005459037f5d747680a99e375ff2ab"
+            };
+            assert_eq!(line, format!("{digest}  mise\n"));
+            println!("mise: OK");
+        }
+        ("chmod", ["700", path]) => {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap()
+        }
+        ("mise", ["trust"]) => {
+            assert!(
+                env::var("PATH")
+                    .unwrap()
+                    .starts_with(root.join("chrono-mise").to_str().unwrap())
+            );
+        }
+        (
+            "jq",
+            [
+                "-er",
+                r#".tools[].program | select(startswith(".chrono-harness/bin/"))"#,
+                "host-config.json",
+            ],
+        ) => println!(".chrono-harness/bin/mise\n.chrono-harness/bin/registered"),
+        (
+            "jq",
+            [
+                "-e",
+                r#".policy.execution_diagnostics == "chrono-log-stderr/v1""#,
+                ".chrono-harness/ci/check.json",
+            ],
+        ) => return 0.into(),
+        (
+            "mise",
+            [
+                "install",
+                "rust",
+                "http:registered",
+                "http:chrono-diagnostics",
+            ],
+        ) => (),
+        ("mise", ["which", tool @ ("registered" | "chrono-diagnostics")]) => {
+            println!("/tools/{tool}")
+        }
+        ("mise", ["bin-paths"]) => println!("/tools"),
+        ("ln", ["-sfn", from, to]) => {
+            if Path::new(to).is_symlink() {
+                fs::remove_file(to).unwrap();
+            }
+            symlink(from, to).unwrap();
+        }
+        ("readlink", [link]) => {
+            if let Ok(target) = fs::read_link(link) {
+                println!("{}", target.display());
+            } else {
+                return 1.into();
+            }
+        }
+        ("chrono-instructions", ["rules", "--host-root", "."]) => {
+            println!("discard this rules result")
+        }
+        ("chrono-pr", ["pr-reminders"]) => println!("reminders"),
+        (
+            "chrono-ci",
+            [
+                "verify",
+                "--host-root",
+                ".",
+                "--config",
+                ".chrono-harness/ci/github.json",
+            ],
+        ) => println!("verified"),
+        _ => panic!("unexpected external tool {call}"),
     }
     ExitCode::SUCCESS
 }

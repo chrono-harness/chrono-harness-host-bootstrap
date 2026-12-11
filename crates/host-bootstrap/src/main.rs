@@ -456,6 +456,18 @@ fn main() -> ExitCode {
                 }
             };
         }
+        [command, request]
+            if command == "ci-hosted-setup-v1" || command == "check-installation-v1" =>
+        {
+            use chrono_host_bootstrap::verified_bindings::hosted_setup;
+            let request = Path::new(request);
+            return if command == "ci-hosted-setup-v1" {
+                hosted_setup::bootstrap(request)
+            } else {
+                hosted_setup::check(request)
+            }
+            .into();
+        }
         [command, request, flags @ ..] if command == "ci-install-batch-v1" => {
             return match chrono_host_bootstrap::verified_bindings::ci_batch::install(
                 Path::new(request),
