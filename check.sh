@@ -11,7 +11,7 @@ if [[ $# -eq 0 ]]; then
     exit 1
   fi
   declaration=$(jq -er '.collection.bootstrap[1:][]' .chrono-harness/ci/units.json)
-  while IFS= read -r argument; do install_command+=("$argument"); done <<< "$declaration"
+  while IFS= read -r argument; do install_command+=("$argument"); done < <(printf '%s\n' "$declaration")
   "${install_command[@]}"
   export PATH="$PWD/.chrono-harness/bin:$PATH"
   export CHRONO_CHECK_SOURCE=${CHRONO_CHECK_SOURCE:-local}
@@ -38,7 +38,7 @@ library=$("$bootstrap" select-native-cargo-library "$(pwd -P)/$product" "$scratc
 
 src=crates/host-bootstrap/src
 tests=crates/host-bootstrap-tests/tests
-binding_modules=(compiler.rs bindings.rs download.rs codec.rs descriptors.rs shared.rs retention.rs native_policy.rs verified_cargo.rs proved_build.rs artifact_identity.rs construction.rs lifecycle.rs owner.rs profile.rs environment.rs cargo_proofs.rs development.rs execution.rs files.rs original.rs owner_proof.rs registered_methods.rs report_query.rs source.rs template.rs)
+binding_modules=(compiler.rs bindings.rs download.rs codec.rs descriptors.rs shared.rs retention.rs native_policy.rs verified_cargo.rs proved_build.rs artifact_identity.rs construction.rs lifecycle.rs owner.rs profile.rs environment.rs cargo_proofs.rs ci_batch.rs development.rs execution.rs files.rs original.rs owner_proof.rs registered_methods.rs report_query.rs source.rs template.rs)
 native_sources=(src/native_scratch.rs src/lib.rs src/verified_bindings.rs)
 "$bootstrap" check-compiler-sources native "$library" "${native_sources[@]}" "${binding_modules[@]/#/src/}"
 

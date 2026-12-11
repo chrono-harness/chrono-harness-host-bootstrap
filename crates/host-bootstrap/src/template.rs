@@ -663,6 +663,18 @@ pub fn ci_install_table(check_storage_and_links: bool) -> String {
 /// checksum-checked, short-lived manager from the hosted platform recipe.
 #[cfg(not(verus_keep_ghost))]
 pub fn ci_install_tools(tools: &[std::ffi::OsString]) -> Result<u8, String> {
+    with_ci_manager("bootstrap-mise.", None, |manager, _, hosted| {
+        ci_link_tools(manager, tools, hosted)
+    })
+}
+
+/// Resolve the manager and retain its temporary directory throughout the installation.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn with_ci_manager(
+    stage_prefix: &str,
+    data_directory: Option<&std::ffi::OsStr>,
+    install: impl FnOnce(&std::ffi::OsStr, Option<&Path>, bool) -> Result<u8, String>,
+) -> Result<u8, String> {
     use crate::verified_bindings::{ci_manager, ci_mise_asset, ci_mise_digest};
     use std::ffi::OsStr;
     use std::io::Write;
@@ -676,13 +688,20 @@ pub fn ci_install_tools(tools: &[std::ffi::OsString]) -> Result<u8, String> {
         path.is_file() && rustix::fs::access(&path, rustix::fs::Access::EXEC_OK).is_ok()
     });
     match ci_manager(available, hosted) {
-        "existing" => return ci_link_tools(OsStr::new("mise"), tools, hosted),
+        "existing" => return install(OsStr::new("mise"), None, hosted),
         "unavailable" => return Err("Install mise and run mise trust in the checkout".into()),
         _ => (),
     }
 
+    let configured = |tool: &str| {
+        let mut cmd = Command::new(tool);
+        if let Some(directory) = data_directory {
+            cmd.env("MISE_DATA_DIR", directory);
+        }
+        cmd
+    };
     let uname = |option| -> Result<String, String> {
-        let out = Command::new("uname")
+        let out = configured("uname")
             .arg(option)
             .stderr(Stdio::inherit())
             .output()
@@ -695,7 +714,7 @@ pub fn ci_install_tools(tools: &[std::ffi::OsString]) -> Result<u8, String> {
     let digest = ci_mise_digest(asset).ok_or("Unsupported runner platform")?;
     let temp = std::env::var_os("RUNNER_TEMP").ok_or("RUNNER_TEMP: parameter not set")?;
     let stage = tempfile::Builder::new()
-        .prefix("bootstrap-mise.")
+        .prefix(stage_prefix)
         .rand_bytes(8)
         .tempdir_in(temp)
         .map_err(|e| e.to_string())?;
@@ -703,24 +722,26 @@ pub fn ci_install_tools(tools: &[std::ffi::OsString]) -> Result<u8, String> {
     let url = format!(
         "https://github.com/jdx/mise/releases/download/v2026.11.12/mise-v2026.11.12-{asset}"
     );
-    let curl = Command::new("curl")
-        .args([
+    let mut download = configured("curl");
+    if data_directory.is_some() {
+        download.args(["-fsSL", &url, "-o"]);
+    } else {
+        download.args([
             "--fail",
             "--silent",
             "--show-error",
             "--location",
             &url,
             "--output",
-        ])
-        .arg(&manager)
-        .status()
-        .map_err(|e| e.to_string())?;
+        ]);
+    }
+    let curl = download.arg(&manager).status().map_err(|e| e.to_string())?;
     let code = crate::verified_bindings::native_policy::shell_exit(curl.code(), curl.signal());
     if code != 0 {
         return Ok(code);
     }
 
-    let mut checksum = Command::new("shasum")
+    let mut checksum = configured("shasum")
         .args(["-a", "256", "-c", "-"])
         .current_dir(stage.path())
         .stdin(Stdio::piped())
@@ -735,7 +756,7 @@ pub fn ci_install_tools(tools: &[std::ffi::OsString]) -> Result<u8, String> {
     }
     written.map_err(|e| e.to_string())?;
     fs::set_permissions(&manager, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
-    ci_link_tools(manager.as_os_str(), tools, hosted)
+    install(manager.as_os_str(), Some(stage.path()), hosted)
 }
 
 #[cfg(not(verus_keep_ghost))]

@@ -785,3 +785,270 @@ fn ci_install_manager_observes_platform_digest_and_external_failures() {
     let calls = fs::read_to_string(dir.join("calls")).unwrap();
     assert!(!calls.contains("curl") && !calls.contains("uname"));
 }
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn batch_storage_and_links_follow_the_host_install_contract() {
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+        process::Command,
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let work = temporary.path().canonicalize().unwrap();
+    let host = work.join("checkout");
+    let tools = work.join("external tools");
+    fs::create_dir_all(&host).unwrap();
+    fs::create_dir_all(&tools).unwrap();
+    symlink(&host, work.join("alias")).unwrap();
+    symlink(
+        env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+        work.join("mise"),
+    )
+    .unwrap();
+    symlink(
+        env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+        work.join("ln"),
+    )
+    .unwrap();
+    let request = work.join("request.json");
+    fs::write(&request,br#"{"storage_override":"HOST_STORE","stage_prefix":"example-mise.","recipe":"recipe.toml","tools":["fixed","other"],"components":[["fixed","FIXED"]]}"#).unwrap();
+    let url = "https://github.com/chrono-harness/tool/releases/download/v1.2.3/tool";
+    fs::write(
+        host.join("recipe.toml"),
+        format!("linux-x64 = {{ url = \"{url}\", checksum = \"sha256:aaa\" }}\nurl = \"{url}?q\" url = \"{url}#f\" url = \"{url}\" url = \"{url}\"\n"),
+    )
+    .unwrap();
+    let pinned = work.join("chrono-component.test/fixed");
+    fs::create_dir_all(pinned.parent().unwrap()).unwrap();
+    fs::write(&pinned, "fixed").unwrap();
+    fs::set_permissions(&pinned, fs::Permissions::from_mode(0o700)).unwrap();
+    let invoke = |args: &[&str], vars: &[(&str, &std::ffi::OsStr)]| {
+        let mut call = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"));
+        call.env_clear()
+            .current_dir(&host)
+            .env("PATH", &work)
+            .env("HOME", &work)
+            .env("RUNNER_TEMP", &work)
+            .env("CI_BATCH_MODEL", &work)
+            .env("HOST_STORE", &tools)
+            .arg("ci-install-batch-v1")
+            .arg(&request)
+            .args(args);
+        for &(k, v) in vars {
+            call.env(k, v);
+        }
+        call.output().unwrap()
+    };
+    for var in [
+        "HOST_STORE",
+        "MISE_DATA_DIR",
+        "XDG_DATA_HOME",
+        "MISE_INSTALLS_DIR",
+        "MISE_INSTALL_STORE_DIR",
+        "MISE_DOWNLOADS_DIR",
+    ] {
+        let destination = work.join("alias/missing");
+        let empty = std::ffi::OsStr::new("");
+        let output = invoke(
+            &["invalid"],
+            &[("HOST_STORE", empty), (var, destination.as_os_str())],
+        );
+        assert_eq!(output.status.code(), Some(2), "{var}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("outside the checkout"));
+        assert!(!work.join("calls").exists());
+        assert!(!host.join("missing").exists());
+    }
+    symlink("loop", work.join("loop")).unwrap();
+    let cycle = invoke(&[], &[("HOST_STORE", work.join("loop/store").as_os_str())]);
+    assert_eq!(cycle.status.code(), Some(1));
+    assert!(!work.join("calls").exists());
+    for i in 0..48 {
+        symlink(
+            if i == 47 {
+                "alias".to_owned()
+            } else {
+                format!("link{}", i + 1)
+            },
+            work.join(format!("link{i}")),
+        )
+        .unwrap();
+    }
+    let deep = invoke(&[], &[("HOST_STORE", work.join("link0/store").as_os_str())]);
+    assert_eq!(deep.status.code(), Some(2));
+    let invalid = invoke(&["wrong"], &[]);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stderr.starts_with(b"expected --with-rust"));
+    assert!(!work.join("calls").exists());
+    let output = invoke(&[], &[("MISE_DATA_DIR", host.join("inner").as_os_str())]);
+    assert!(output.status.success(), "{output:?}");
+    let calls = fs::read_to_string(work.join("calls")).unwrap();
+    assert!(
+        calls.starts_with(
+            "install rust\nexec -- rustup which cargo\ninstall http:fixed http:other\n"
+        ),
+        "{calls}"
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("data")).unwrap(),
+        tools.display().to_string()
+    );
+    let bin = host.join(".chrono-harness/bin");
+    let link = bin.join("other");
+    assert_eq!(fs::read_link(&link).unwrap(), tools.join("other"));
+    let inode = fs::symlink_metadata(&link).unwrap().ino();
+    fs::write(work.join("calls"), "").unwrap();
+    let hosted = std::ffi::OsStr::new("true");
+    let missing = invoke(&[], &[("GITHUB_ACTIONS", hosted)]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stderr.starts_with(b"FIXED: missing fixed"));
+    assert_eq!(fs::read(work.join("calls")).unwrap(), b"");
+    let original = fs::read(&request).unwrap();
+    let mut declaration: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    declaration["components"] = serde_json::json!([["other", "SECOND"], ["fixed", "FIXED"]]);
+    fs::write(&request, serde_json::to_vec(&declaration).unwrap()).unwrap();
+    let ordered = invoke(&[], &[("GITHUB_ACTIONS", hosted)]);
+    assert_eq!(ordered.status.code(), Some(1));
+    assert_eq!(
+        ordered.stderr,
+        b"SECOND: missing fixed other from the installation Action\n"
+    );
+    fs::write(&request, original).unwrap();
+    let invalid_path = invoke(
+        &[],
+        &[("GITHUB_ACTIONS", hosted), ("FIXED", tools.as_os_str())],
+    );
+    assert_eq!(invalid_path.status.code(), Some(1));
+    assert_eq!(invalid_path.stderr, b"Invalid verified fixed path\n");
+    assert_eq!(fs::read(work.join("calls")).unwrap(), b"");
+    fs::set_permissions(&pinned, fs::Permissions::from_mode(0o600)).unwrap();
+    let nonexecutable = invoke(
+        &[],
+        &[("GITHUB_ACTIONS", hosted), ("FIXED", pinned.as_os_str())],
+    );
+    assert_eq!(nonexecutable.status.code(), Some(1));
+    assert!(nonexecutable.stderr.is_empty());
+    fs::set_permissions(&pinned, fs::Permissions::from_mode(0o700)).unwrap();
+    for (flag, rust) in [
+        ("--with-rust", true),
+        ("--with-rust=true", true),
+        ("--with-rust=false", false),
+    ] {
+        fs::write(work.join("calls"), "").unwrap();
+        let output = invoke(
+            &[flag],
+            &[("GITHUB_ACTIONS", hosted), ("FIXED", pinned.as_os_str())],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let calls = fs::read_to_string(work.join("calls")).unwrap();
+        assert_eq!(calls.contains("install rust\n"), rust);
+        assert!(
+            calls.contains("install http:other\n") && !calls.contains("http:fixed"),
+            "{calls}"
+        );
+        assert_eq!(fs::symlink_metadata(&link).unwrap().ino(), inode);
+        assert_eq!(fs::read_link(bin.join("fixed")).unwrap(), pinned);
+        let observed = fs::read_to_string(work.join("used-recipe")).unwrap();
+        assert!(
+            observed.contains(&format!("{url}?request=example-mise."))
+                && observed.contains("sha256:aaa"),
+            "{observed}"
+        );
+        let request_id = observed
+            .split("?request=")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        assert_eq!(observed.lines().nth(1), Some(format!("url = \"{url}?q\" url = \"{url}#f\" url = \"{url}?request={request_id}\" url = \"{url}\"").as_str()));
+        assert!(!fs::read_dir(&work).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("example-mise.")
+        }));
+    }
+    fs::write(work.join("calls"), "").unwrap();
+    let refused = invoke(
+        &[],
+        &[
+            ("GITHUB_ACTIONS", hosted),
+            ("FIXED", pinned.as_os_str()),
+            ("FAIL_BATCH_COMMAND", "install http:other".as_ref()),
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(23));
+    assert_eq!(refused.stderr, b"batch failure\n");
+    assert_eq!(
+        fs::read(work.join("calls")).unwrap(),
+        b"install http:other\n"
+    );
+    assert_eq!(fs::symlink_metadata(&link).unwrap().ino(), inode);
+    fs::remove_file(bin.join("fixed")).unwrap();
+    fs::remove_file(&link).unwrap();
+    let refused = invoke(
+        &[],
+        &[
+            ("GITHUB_ACTIONS", hosted),
+            ("FIXED", pinned.as_os_str()),
+            ("FAIL_BATCH_COMMAND", "which other".as_ref()),
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(23));
+    assert_eq!(fs::read_link(bin.join("fixed")).unwrap(), pinned);
+    assert!(fs::symlink_metadata(&link).is_err());
+    symlink("prior", &link).unwrap();
+    fs::remove_file(&link).unwrap();
+    fs::write(&link, "prior").unwrap();
+    let output = invoke(&[], &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("already exists and is not a symlink")
+    );
+    assert_eq!(fs::read(&link).unwrap(), b"prior");
+    fs::remove_file(work.join("mise")).unwrap();
+    let missing = invoke(&[], &[]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(
+        missing.stderr,
+        b"Install mise and run mise trust in the checkout\n"
+    );
+    for program in ["uname", "curl", "shasum"] {
+        symlink(
+            env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+            work.join(program),
+        )
+        .unwrap();
+    }
+    for (curl, checksum, expected) in [("12", "0", 12), ("0", "19", 19), ("0", "0", 1)] {
+        fs::write(work.join("calls"), "").unwrap();
+        let fetched = invoke(
+            &[],
+            &[
+                ("GITHUB_ACTIONS", hosted),
+                ("FIXED", pinned.as_os_str()),
+                ("MOCK_SYSTEM", "Linux".as_ref()),
+                ("MOCK_MACHINE", "x86_64".as_ref()),
+                ("MOCK_CURL_STATUS", curl.as_ref()),
+                ("MOCK_DIGEST_STATUS", checksum.as_ref()),
+            ],
+        );
+        assert_eq!(fetched.status.code(), Some(expected), "{fetched:?}");
+        let calls = fs::read_to_string(work.join("calls")).unwrap();
+        assert!(calls.contains("curl -fsSL https://github.com/jdx/mise/releases/download/v2026.11.12/mise-v2026.11.12-linux-x64 -o "));
+        assert_eq!(
+            calls.contains(
+                "checksum 9c12c24f5eac6b6357e5265e2629166cc3005459037f5d747680a99e375ff2ab  mise\n"
+            ),
+            curl == "0"
+        );
+        assert_eq!(calls.contains("install http:other\n"), expected == 1);
+        assert!(!fs::read_dir(&work).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("example-mise.")
+        }));
+    }
+}
