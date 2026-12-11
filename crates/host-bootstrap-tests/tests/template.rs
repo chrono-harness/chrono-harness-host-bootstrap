@@ -1052,3 +1052,213 @@ fn batch_storage_and_links_follow_the_host_install_contract() {
         }));
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+struct HostedFixture {
+    temp: tempfile::TempDir,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl HostedFixture {
+    fn new() -> Self {
+        use std::{fs, os::unix::fs::symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("tools")).unwrap();
+        for program in [
+            "mkdir",
+            "uname",
+            "jq",
+            "pipx",
+            "dpkg-query",
+            "sudo",
+            "curl",
+            "shasum",
+            "chmod",
+            "ln",
+            "readlink",
+            "chrono-instructions",
+            "chrono-pr",
+            "chrono-ci",
+        ] {
+            symlink(
+                env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+                root.join("tools").join(program),
+            )
+            .unwrap();
+        }
+        fs::write(root.join("packages.json"), r#"{"query_package":"local-query","install_package":"local-install","version":"9.1","sources":["first apt source","second apt source"]}"#).unwrap();
+        fs::write(root.join("check.json"), r#"{"link":"AGENTS.md","target":"CLAUDE.md","commands":[{"program":"chrono-instructions","args":["rules","--host-root","."],"discard_stdout":true},{"program":"chrono-pr","args":["pr-reminders"],"discard_stdout":false},{"program":"chrono-ci","args":["verify","--host-root",".","--config",".chrono-harness/ci/github.json"],"discard_stdout":false}]}"#).unwrap();
+        Self { temp }
+    }
+
+    fn call(&self, mode: &str, request: &str) -> std::process::Command {
+        let root = self.temp.path();
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"));
+        cmd.current_dir(root)
+            .env_clear()
+            .env("PATH", root.join("tools"))
+            .env("HOSTED_SETUP_MODEL", root)
+            .env("RUNNER_TEMP", root)
+            .env("GITHUB_PATH", root.join("paths"))
+            .args([mode, request]);
+        cmd
+    }
+
+    fn bootstrap(&self) -> std::process::Command {
+        self.call("ci-hosted-setup-v1", "packages.json")
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.temp.path().join("calls")).unwrap()
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn hosted_setup_installs_the_declared_platform_and_rebinds_tools() {
+    use std::fs;
+    for (platform, installed, uv) in [
+        ("linux", "9.1", true),
+        ("linux", "older", false),
+        ("macos", "older", false),
+    ] {
+        let host = HostedFixture::new();
+        let root = host.temp.path();
+        let mut cmd = host.bootstrap();
+        cmd.env("HOSTED_PLATFORM", platform)
+            .env("HOSTED_PACKAGE", installed);
+        if !uv {
+            cmd.env("HOSTED_NO_UV", "true");
+        }
+        let expected_paths = format!(
+            "{}{}/chrono-mise\n/tools\n",
+            if uv { "/pipx/tools\n" } else { "" },
+            root.display()
+        );
+        for round in 1..=2 {
+            let output = cmd.output().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                output.stdout,
+                if uv {
+                    &b"uv installed\nmise: OK\n"[..]
+                } else {
+                    b"mise: OK\n"
+                }
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("paths")).unwrap(),
+                expected_paths.repeat(round)
+            );
+            assert_eq!(
+                fs::read_link(root.join(".chrono-harness/bin/mise")).unwrap(),
+                root.join("chrono-mise/mise")
+            );
+            assert_eq!(
+                fs::read_link(root.join(".chrono-harness/bin/registered")).unwrap(),
+                std::path::Path::new("/tools/registered")
+            );
+            let calls = host.calls();
+            assert_eq!(calls.contains("pipx install"), uv);
+            assert_eq!(
+                calls.contains("sudo apt-get"),
+                platform == "linux" && installed != "9.1"
+            );
+            assert_eq!(calls.contains("dpkg-query"), platform == "linux");
+            assert!(calls.ends_with("mise bin-paths\n"));
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn hosted_setup_fails_at_the_original_effect_and_preserves_prior_output() {
+    use std::fs;
+    let host = HostedFixture::new();
+    let root = host.temp.path();
+    let missing = host.bootstrap().env_remove("RUNNER_TEMP").output().unwrap();
+    assert_eq!(
+        missing.status.code(),
+        Some(if cfg!(target_os = "macos") { 1 } else { 2 })
+    );
+    let missing_error = if cfg!(target_os = "macos") {
+        ".chrono-harness/ci/bootstrap.sh: line 7: RUNNER_TEMP: missing Actions temporary directory\n"
+    } else {
+        ".chrono-harness/ci/bootstrap.sh: 7: RUNNER_TEMP: missing Actions temporary directory\n"
+    };
+    assert_eq!(missing.stderr, missing_error.as_bytes());
+    assert!(!root.join("calls").exists());
+
+    let digest = host
+        .bootstrap()
+        .env("HOSTED_FAIL", "shasum -a 256 -c -")
+        .output()
+        .unwrap();
+    assert_eq!(digest.status.code(), Some(42));
+    assert_eq!(digest.stderr, b"fixture rejected shasum -a 256 -c -\n");
+    assert_eq!(digest.stdout, b"uv installed\n");
+    assert_eq!(fs::read(root.join("paths")).unwrap(), b"/pipx/tools\n");
+    assert!(host.calls().ends_with("shasum -a 256 -c -\n"));
+
+    let output = host.bootstrap().env("GITHUB_PATH", root).output().unwrap();
+    assert!(!output.status.success());
+    assert!(host.calls().ends_with("pipx install --force uv==1.2.3\n"));
+    let output = host
+        .bootstrap()
+        .env("HOSTED_PLATFORM", "macos")
+        .env("GITHUB_PATH", root)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        host.calls().ends_with(
+            "ln -sfn /tools/chrono-diagnostics .chrono-harness/bin/chrono-diagnostics\n"
+        )
+    );
+
+    fs::remove_file(root.join("tools/jq")).unwrap();
+    let absent = host.bootstrap().output().unwrap();
+    assert_eq!(absent.status.code(), Some(127));
+    let command_error = if cfg!(target_os = "macos") {
+        ".chrono-harness/ci/bootstrap.sh: line 14: jq: command not found\n"
+    } else {
+        ".chrono-harness/ci/bootstrap.sh: 14: jq: not found\n"
+    };
+    assert_eq!(absent.stderr, command_error.as_bytes());
+    assert!(host.calls().ends_with("uname -m\n"));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn installation_check_stops_on_wrong_link_and_keeps_only_selected_stdout() {
+    use std::{fs, os::unix::fs::symlink};
+    let host = HostedFixture::new();
+    let mut cmd = host.call("check-installation-v1", "check.json");
+    let denied = cmd.output().unwrap();
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(denied.stdout.is_empty() && denied.stderr.is_empty());
+    assert_eq!(host.calls(), "readlink AGENTS.md\n");
+    symlink("CLAUDE.md", host.temp.path().join("AGENTS.md")).unwrap();
+    let ok = cmd.output().unwrap();
+    assert_eq!(ok.status.code(), Some(0));
+    assert_eq!(ok.stdout, b"reminders\nverified\n");
+    assert_eq!(
+        host.calls(),
+        "readlink AGENTS.md\nreadlink AGENTS.md\nchrono-instructions rules --host-root .\nchrono-pr pr-reminders\nchrono-ci verify --host-root . --config .chrono-harness/ci/github.json\n"
+    );
+    fs::remove_file(host.temp.path().join("calls")).unwrap();
+    let denied = cmd
+        .env("HOSTED_FAIL", "chrono-pr pr-reminders")
+        .output()
+        .unwrap();
+    assert_eq!(denied.status.code(), Some(42));
+    assert_eq!(denied.stderr, b"fixture rejected chrono-pr pr-reminders\n");
+    assert!(denied.stdout.is_empty());
+    assert!(host.calls().ends_with("chrono-pr pr-reminders\n"));
+}
