@@ -1067,6 +1067,8 @@ impl HostedFixture {
         fs::create_dir(root.join("tools")).unwrap();
         for program in [
             "mkdir",
+            "mktemp",
+            "sh",
             "uname",
             "jq",
             "pipx",
@@ -1261,4 +1263,55 @@ fn installation_check_stops_on_wrong_link_and_keeps_only_selected_stdout() {
     assert_eq!(denied.stderr, b"fixture rejected chrono-pr pr-reminders\n");
     assert!(denied.stdout.is_empty());
     assert!(host.calls().ends_with("chrono-pr pr-reminders\n"));
+}
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn delegated_host_uses_distinct_directories_and_publishes_only_after_setup() {
+    use std::fs;
+    let host = HostedFixture::new();
+    let root = host.temp.path();
+    let mut cmd = host.call("ci-hosted-delegate-v1", ".chrono-harness/install-tools.sh");
+    for _ in 0..2 {
+        let output = cmd.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"mise: OK\nhost installed\n");
+    }
+    let paths = fs::read_to_string(root.join("paths")).unwrap();
+    let lines: Vec<_> = paths.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!((lines[1], lines[3]), ("/tools", "/tools"));
+    assert_ne!(lines[0], lines[2]);
+    for entry in [lines[0], lines[2]] {
+        assert!(std::path::Path::new(entry).join("mise").is_file());
+    }
+    let calls = host.calls();
+    assert!(!calls.contains("jq ") && !calls.contains("pipx ") && !calls.contains("mise install"));
+    assert!(calls.contains("mise trust\nsh .chrono-harness/install-tools.sh\nmise bin-paths"));
+    let rejected = cmd
+        .env("HOSTED_FAIL", "sh .chrono-harness/install-tools.sh")
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(42));
+    assert_eq!(
+        rejected.stderr,
+        b"fixture rejected sh .chrono-harness/install-tools.sh\n"
+    );
+    assert_eq!(fs::read_to_string(root.join("paths")).unwrap(), paths);
+    let rejected = cmd
+        .env(
+            "HOSTED_FAIL",
+            format!("mktemp -d {}/chrono-mise.XXXXXXXX", root.display()),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(42));
+    assert!(host.calls().ends_with(&format!(
+        "mktemp -d {}/chrono-mise.XXXXXXXX\n",
+        root.display()
+    )));
 }

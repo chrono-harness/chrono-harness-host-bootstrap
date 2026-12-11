@@ -49,7 +49,7 @@ pub fn execute<S: Copy, T: Operations<S>>(steps: &[S], operations: &mut T) -> (s
 }
 
 #[derive(Clone, Copy)]
-pub enum Setup { Prepare, Platform, LinuxPackages, Download, Checksum, Mode, Trust, Select, Install, Bind, PublishDirectory, PublishBins }
+pub enum Setup { Prepare, PrepareUnique, Platform, LinuxPackages, Download, Checksum, Mode, Trust, Select, Install, Bind, Delegate, PublishDirectory, PublishBins }
 
 pub fn setup_steps() -> (steps: [Setup;12])
     ensures steps[0] is Prepare, steps[1] is Platform, steps[2] is LinuxPackages,
@@ -59,6 +59,17 @@ pub fn setup_steps() -> (steps: [Setup;12])
 {
     use self::Setup::*;
     [Prepare, Platform, LinuxPackages, Download, Checksum, Mode, Trust, Select, Install, Bind, PublishDirectory, PublishBins]
+}
+
+/// Hosts that own their installer keep the private mise directory alive for later steps.
+pub fn delegated_steps() -> (steps: [Setup;9])
+    ensures steps[0] is PrepareUnique, steps[1] is Platform, steps[2] is Download,
+        steps[3] is Checksum, steps[4] is Mode, steps[5] is Trust, steps[6] is Delegate,
+        steps[7] is PublishDirectory, steps[8] is PublishBins,
+        steps.len() == 9,
+{
+    use self::Setup::*;
+    [PrepareUnique, Platform, Download, Checksum, Mode, Trust, Delegate, PublishDirectory, PublishBins]
 }
 
 /// Registered link destinations must be direct children of the bin directory.
@@ -90,7 +101,9 @@ pub fn needs_package(expected: &[u8], installed: &[u8]) -> (needed: bool)
 #[cfg(not(verus_keep_ghost))]
 mod native {
     //! Process and filesystem observations for the verified hosted step sequence.
-    use super::{Operations, Setup, execute, needs_package, setup_steps, valid_name};
+    use super::{
+        Operations, Setup, delegated_steps, execute, needs_package, setup_steps, valid_name,
+    };
     use crate::{
         template::command_path_end,
         verified_bindings::{ci_mise_asset, ci_mise_digest, native_policy::shell_exit},
@@ -252,6 +265,7 @@ mod native {
     #[derive(Default)]
     struct Hosted {
         package_request: PathBuf,
+        installer: Option<PathBuf>,
         stage: PathBuf,
         asset: &'static str,
         config: OsString,
@@ -262,6 +276,25 @@ mod native {
     const BIN: &str = ".chrono-harness/bin";
 
     impl Hosted {
+        fn site(&self, registered: usize, delegated: usize) -> Site {
+            At(if self.installer.is_some() {
+                delegated
+            } else {
+                registered
+            })
+        }
+
+        fn runner_temp(&self) -> Result<OsString> {
+            env::var_os("RUNNER_TEMP")
+                .filter(|dir| !dir.is_empty())
+                .ok_or_else(|| {
+                    self.site(7, 5).error(
+                        if cfg!(target_os = "macos") { 1 } else { 2 },
+                        "RUNNER_TEMP: missing Actions temporary directory",
+                    )
+                })
+        }
+
         fn manager(&self, args: &[&str]) -> Command {
             let mut cmd = command("mise", args);
             cmd.env("PATH", &self.search_path);
@@ -431,15 +464,7 @@ mod native {
             let mise = self.stage.join("mise");
             match step {
                 Setup::Prepare => {
-                    let temp = env::var_os("RUNNER_TEMP")
-                        .filter(|dir| !dir.is_empty())
-                        .ok_or_else(|| {
-                            At(7).error(
-                                if cfg!(target_os = "macos") { 1 } else { 2 },
-                                "RUNNER_TEMP: missing Actions temporary directory",
-                            )
-                        })?;
-                    let mut directory = temp;
+                    let mut directory = self.runner_temp()?;
                     directory.push("/chrono-mise");
                     self.stage = directory.into();
                     run(
@@ -447,15 +472,25 @@ mod native {
                         command("mkdir", &["-p", "-m", "700"]).arg(&self.stage),
                     )
                 }
+                Setup::PrepareUnique => {
+                    let mut template = self.runner_temp()?;
+                    template.push("/chrono-mise.XXXXXXXX");
+                    self.stage =
+                        required(At(5), Command::new("mktemp").arg("-d").arg(template))?.into();
+                    Ok(())
+                }
                 Setup::Platform => {
-                    let (system, _) = capture(At(9), &mut command("uname", &["-s"]));
-                    let (arch, _) = capture(At(9), &mut command("uname", &["-m"]));
+                    let (system, _) = capture(self.site(9, 6), &mut command("uname", &["-s"]));
+                    let (arch, _) = capture(self.site(9, 6), &mut command("uname", &["-m"]));
                     self.asset = ci_mise_asset(&format!(
                         "{}/{}",
                         system.to_string_lossy(),
                         arch.to_string_lossy()
                     ))
                     .ok_or_else(|| message(1, "Unsupported hosted platform"))?;
+                    if self.installer.is_some() {
+                        return Ok(());
+                    }
                     let key = if self.asset == "linux-x64" {
                         "linux-x86_64"
                     } else {
@@ -484,7 +519,7 @@ mod native {
                         self.asset
                     );
                     run(
-                        At(34),
+                        self.site(34, 11),
                         command(
                             "curl",
                             &[
@@ -503,7 +538,9 @@ mod native {
                     let digest = ci_mise_digest(self.asset).expect("supported manager asset");
                     let mut cmd = command("shasum", &["-a", "256", "-c", "-"]);
                     cmd.current_dir(&self.stage).stdin(Stdio::piped());
-                    let mut child = cmd.spawn().map_err(|e| At(35).spawn_error(&cmd, e))?;
+                    let mut child = cmd
+                        .spawn()
+                        .map_err(|e| self.site(35, 12).spawn_error(&cmd, e))?;
                     // As in the pipeline, the checksum reader determines the exit status.
                     let _ = writeln!(
                         child.stdin.take().expect("piped checksum input"),
@@ -511,26 +548,37 @@ mod native {
                     );
                     success(code(child.wait().map_err(|e| message(1, e))?))
                 }
-                Setup::Mode => run(At(36), command("chmod", &["700"]).arg(mise)),
+                Setup::Mode => run(self.site(36, 13), command("chmod", &["700"]).arg(mise)),
                 Setup::Trust => {
-                    let path = env::var_os("PATH").ok_or_else(|| At(37).variable("PATH"))?;
+                    let path =
+                        env::var_os("PATH").ok_or_else(|| self.site(37, 14).variable("PATH"))?;
                     self.search_path = self.stage.as_os_str().to_owned();
                     self.search_path.push(":");
                     self.search_path.push(path);
-                    run(At(38), &mut self.manager(&["trust"]))
+                    run(self.site(38, 15), &mut self.manager(&["trust"]))
+                }
+                Setup::Delegate => {
+                    let script = self.installer.as_deref().expect("declared host installer");
+                    run(
+                        At(16),
+                        Command::new("sh")
+                            .arg(script)
+                            .env("PATH", &self.search_path),
+                    )
                 }
                 Setup::Select => self.select(),
                 Setup::Install => self.install(),
                 Setup::Bind => self.bind(),
                 Setup::PublishDirectory => {
-                    let mut file = append_paths(At(66))?;
+                    let mut file = append_paths(self.site(66, 17))?;
                     file.write_all(self.stage.as_os_str().as_bytes())
                         .and_then(|_| file.write_all(b"\n"))
                         .map_err(|e| message(1, e))
                 }
                 Setup::PublishBins => run(
-                    At(67),
-                    self.manager(&["bin-paths"]).stdout(append_paths(At(67))?),
+                    self.site(67, 18),
+                    self.manager(&["bin-paths"])
+                        .stdout(append_paths(self.site(67, 18))?),
                 ),
             }
         }
@@ -548,6 +596,14 @@ mod native {
             ..Hosted::default()
         };
         execute(&setup_steps(), &mut setup)
+    }
+
+    pub fn delegate(script: &Path) -> u8 {
+        let mut setup = Hosted {
+            installer: Some(script.to_owned()),
+            ..Hosted::default()
+        };
+        execute(&delegated_steps(), &mut setup)
     }
 
     #[derive(Deserialize)]
@@ -593,4 +649,4 @@ mod native {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use native::{bootstrap, check};
+pub use native::{bootstrap, check, delegate};
