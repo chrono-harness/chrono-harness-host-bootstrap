@@ -6,6 +6,46 @@ use crate::verified_bindings::byte_prefix;
 use vstd::prelude::*;
 
 verus! {
+pub fn use_component_output(hosted: bool, mapped: bool) -> (used: bool)
+    ensures used == (hosted && mapped),
+{ hosted && mapped }
+
+/// The hosted shell requires a literal prefix and suffix separated by a wildcard.
+/// Wildcard matching in a shell case also admits slashes and an empty middle.
+pub fn component_path(path: &[u8], prefix: &[u8], suffix: &[u8]) -> (ok: bool)
+    ensures ok == (prefix@.len() + suffix@.len() <= path@.len()
+        && path@.take(prefix@.len() as int) == prefix@
+        && path@.skip(path@.len() as int - suffix@.len() as int) == suffix@),
+{
+    if prefix.len() > path.len() || suffix.len() > path.len() - prefix.len() {
+        return false;
+    }
+    let start = path.len() - suffix.len();
+    let head = byte_prefix(path, prefix);
+    let tail = byte_prefix(&path[start..], suffix);
+    proof {
+        assert(head == (path@.take(prefix@.len() as int) =~= prefix@));
+        assert(tail == (path@.skip(start as int) =~= suffix@));
+    }
+    head && tail
+}
+
+/// Shell command substitution removes every trailing line feed and preserves other bytes.
+pub fn command_path_end(bytes: &[u8]) -> (end: usize)
+    ensures end <= bytes.len(),
+        end > 0 ==> bytes@[end - 1] != 10,
+        forall|i: int| end <= i < bytes.len() ==> bytes@[i] == 10,
+{
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == 10
+        invariant end <= bytes.len(), forall|i: int| end <= i < bytes.len() ==> bytes@[i] == 10,
+        decreases end,
+    {
+        end -= 1;
+    }
+    end
+}
+
 /// Select the tracked outputs this invocation may update.
 pub fn source_updates(ci: bool, instructions: bool) -> (writes: (bool, bool))
     ensures writes.0 == !ci, writes.1 == (!ci && instructions),
@@ -616,4 +656,114 @@ pub fn ci_install_table(check_storage_and_links: bool) -> String {
     }
     table.push_str("        *) choice=unsupported ;;\n    esac\n}\n");
     table
+}
+
+/// Publish the links after the caller has selected its local or hosted manager.
+#[cfg(not(verus_keep_ghost))]
+pub fn ci_link_tools(
+    manager: &std::ffi::OsStr,
+    tools: &[std::ffi::OsString],
+) -> Result<u8, String> {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::process::ExitStatusExt;
+
+    fn exit(status: std::process::ExitStatus) -> u8 {
+        crate::verified_bindings::native_policy::shell_exit(status.code(), status.signal())
+    }
+
+    fn run(command: &mut Command) -> Result<u8, String> {
+        command
+            .status()
+            .map(exit)
+            .map_err(|error| error.to_string())
+    }
+
+    let hosted = std::env::var_os("GITHUB_ACTIONS").as_deref() == Some(OsStr::new("true"));
+    let path_file = std::env::var_os("GITHUB_PATH").filter(|path| !path.is_empty());
+    let links = Path::new(".chrono-harness/bin");
+    let status = run(Command::new("mkdir").arg("-p").arg(links))?;
+    if status != 0 {
+        return Ok(status);
+    }
+
+    for declaration in tools {
+        let declaration = declaration.to_str().ok_or("invalid CI tool declaration")?;
+        let (name, variable) = declaration.split_once('=').unwrap_or((declaration, ""));
+        if name.is_empty()
+            || name.starts_with('-')
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !variable
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b == b'_')
+        {
+            return Err(format!("invalid CI tool declaration: {declaration}"));
+        }
+
+        let executable = if use_component_output(hosted, !variable.is_empty()) {
+            let value = std::env::var_os(variable)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    format!("{variable}: missing fixed {name} from the installation Action")
+                })?;
+            let mut prefix =
+                std::env::var_os("RUNNER_TEMP").ok_or("RUNNER_TEMP: parameter not set")?;
+            prefix.push("/chrono-component.");
+            if !component_path(
+                value.as_bytes(),
+                prefix.as_bytes(),
+                format!("/{name}").as_bytes(),
+            ) {
+                return Err(format!("Invalid verified executable path for {name}"));
+            }
+            if rustix::fs::access(Path::new(&value), rustix::fs::Access::EXEC_OK).is_err() {
+                return Ok(1);
+            }
+            value
+        } else {
+            let which = || {
+                let mut command = Command::new(manager);
+                command.args(["which", name]).stdout(Stdio::piped());
+                command
+            };
+            let mut found = which()
+                .stderr(Stdio::null())
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !found.status.success() {
+                let status = run(Command::new(manager).args(["install", &format!("http:{name}")]))?;
+                if status != 0 {
+                    return Ok(status);
+                }
+                found = which()
+                    .stderr(Stdio::inherit())
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if !found.status.success() {
+                    return Ok(exit(found.status));
+                }
+            }
+            found.stdout.truncate(command_path_end(&found.stdout));
+            OsString::from_vec(found.stdout)
+        };
+        let status = run(Command::new("ln")
+            .arg("-sfn")
+            .arg(&executable)
+            .arg(links.join(name)))?;
+        if status != 0 {
+            return Ok(status);
+        }
+        if let Some(path) = &path_file {
+            let output = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| e.to_string())?;
+            let status = run(Command::new("dirname").arg(executable).stdout(output))?;
+            if status != 0 {
+                return Ok(status);
+            }
+        }
+    }
+    Ok(0)
 }

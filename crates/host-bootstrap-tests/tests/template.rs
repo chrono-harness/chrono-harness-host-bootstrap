@@ -587,3 +587,89 @@ fn conflicting_source_targets_preserve_previous_binding() {
         "previous PR settings"
     );
 }
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn ci_links_follow_installer_order_and_stop_on_manager_failure() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    for tool in ["mise", "mkdir", "ln", "dirname"] {
+        symlink(
+            env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+            dir.join(tool),
+        )
+        .unwrap();
+    }
+    let fixed = dir.join("chrono-component.test").join("fixed");
+    fs::create_dir(fixed.parent().unwrap()).unwrap();
+    fs::write(&fixed, "").unwrap();
+    fs::set_permissions(&fixed, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let invoke = |args: &[&str], component: &std::path::Path, hosted: bool| {
+        Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"))
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", dir)
+            .env("GITHUB_ACTIONS", if hosted { "true" } else { "" })
+            .env("RUNNER_TEMP", dir)
+            .env("FIXED", component)
+            .env("GITHUB_PATH", dir.join("paths"))
+            .env("CI_LINK_TEST", dir)
+            .args(["ci-link-tools-v1", "mise"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let inputs = ["fixed=FIXED", "missing", "existing", "refused", "unreached"];
+    let result = invoke(&inputs, &fixed, true);
+    assert_eq!(result.status.code(), Some(23), "{:?}", result.stderr);
+    assert_eq!(result.stderr, b"install refused\n");
+    assert!(result.stdout.is_empty());
+    let record = fs::read_to_string(dir.join("calls")).unwrap();
+    let store = dir.join("manager store");
+    let expect = format!(
+        "mkdir -p .chrono-harness/bin\nln -sfn {} .chrono-harness/bin/fixed\ndirname {}\n\
+         mise which missing\nmise install http:missing\nmise which missing\nln -sfn {}/missing .chrono-harness/bin/missing\ndirname {}/missing\n\
+         mise which existing\nln -sfn {}/existing .chrono-harness/bin/existing\ndirname {}/existing\n\
+         mise which refused\nmise install http:refused\n",
+        fixed.display(),
+        fixed.display(),
+        store.display(),
+        store.display(),
+        store.display(),
+        store.display()
+    );
+    assert_eq!(record, expect);
+    assert_eq!(
+        fs::read_to_string(dir.join("paths")).unwrap(),
+        format!(
+            "{}\n{}\n{}\n",
+            fixed.parent().unwrap().display(),
+            store.display(),
+            store.display()
+        )
+    );
+    assert_eq!(
+        fs::read_link(dir.join(".chrono-harness/bin/fixed")).unwrap(),
+        fixed
+    );
+    assert_eq!(
+        fs::read_link(dir.join(".chrono-harness/bin/missing")).unwrap(),
+        store.join("missing")
+    );
+    assert!(!dir.join(".chrono-harness/bin/unreached").exists());
+
+    let outside = invoke(&["fixed=FIXED"], &store.join("fixed"), true);
+    assert_eq!(outside.status.code(), Some(1));
+    assert_eq!(
+        outside.stderr,
+        b"Invalid verified executable path for fixed\n"
+    );
+    let local = invoke(&["existing=FIXED"], &store.join("invalid"), false);
+    assert_eq!(local.status.code(), Some(0), "{:?}", local.stderr);
+}
