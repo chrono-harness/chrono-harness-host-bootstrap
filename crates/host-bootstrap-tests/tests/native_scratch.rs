@@ -210,3 +210,77 @@ fn runner_legacy_sweep_keeps_other_formats_tracked_paths_and_active_readers() {
     assert_eq!(output, format!("removed {}\n", locked.display()).as_bytes());
     assert!(!locked.exists());
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn legacy_retention_arguments_match_the_deployed_maintenance_entry() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::Command;
+    let host = TempDir::new().unwrap();
+    let run = |arg: &OsStr| {
+        Command::new(env!("CARGO_BIN_EXE_chrono-test-native-maintain"))
+            .current_dir(host.path())
+            .arg(arg)
+            .output()
+            .unwrap()
+    };
+    for value in ["1", "+5", " 2 ", "1_0", "００３", "18446744073709551616"] {
+        let out = run(OsStr::new(value));
+        assert_eq!(out.status.code(), Some(0), "{value} {:?}", out.stderr);
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    }
+    for (value, expected) in [
+        ("-1", "retention must be positive"),
+        ("0", "retention must be positive"),
+        ("invalid", "argument seconds: invalid int value: 'invalid'"),
+        ("1__0", "argument seconds: invalid int value: '1__0'"),
+        ("--unknown", "the following arguments are required: seconds"),
+    ] {
+        let out = run(OsStr::new(value));
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!("usage: native-check.py [-h] seconds\nnative-check.py: error: {expected}\n")
+        );
+    }
+    let invalid = run(OsStr::from_bytes(&[0xff]));
+    assert!(
+        String::from_utf8(invalid.stderr)
+            .unwrap()
+            .contains(r"'\udcff'")
+    );
+    let help = run(OsStr::new("--help"));
+    assert_eq!(help.status.code(), Some(0));
+    assert!(help.stderr.is_empty());
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text.starts_with(
+        "usage: native-check.py [-h] seconds\n\nCollect native-check Cargo originals"
+    ));
+    assert!(text.ends_with("  -h, --help  show this help message and exit\n"));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn huge_legacy_cutoff_requires_a_directory_and_successful_git_snapshot() {
+    use std::process::Command;
+    let host = Host::new();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_chrono-test-native-maintain"))
+            .current_dir(host.root.path())
+            .env("PATH", host.root.path())
+            .arg("9".repeat(309))
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run().status.code(), Some(0));
+    fs::create_dir_all(host.root.path().join("target/native-checks")).unwrap();
+    let result = run();
+    assert_eq!(result.status.code(), Some(1), "{:?}", result.stderr);
+    assert!(result.stdout.is_empty());
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .ends_with("OverflowError: int too large to convert to float\n")
+    );
+}

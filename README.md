@@ -72,4 +72,6 @@ chrono-host-bootstrap collect-cargo-proof "$scratch" verify-packages "$cargo_ver
 
 将 `chrono-host-bootstrap native-scratch maintain 86400` 登记为宿主的维护操作，可在最后写入或失败满 24 小时且最后一个持锁进程结束后清理。参数是正整数，以秒为单位。工具核对 Git 索引和 HEAD，保留跟踪路径，以及身份不符的目录。下一次成功处理该目录的维护轮次会回收符合条件的材料。
 
+发行文件 `chrono-native-maintain-<platform>` 供 runner 的旧工作树在未安装工具的定时环境内直接启动。它接受原维护入口的保留秒数，调用与 `native-scratch maintain-legacy` 相同的旧目录维护实现。宿主在调用这一步成功后，再用已有的分配器链接维护新格式目录。
+
 在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `mise exec -- chrono-spec list host-bootstrap` 浏览本仓条款。[本产品规范](spec/catalog.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)

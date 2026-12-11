@@ -91,7 +91,7 @@ pub fn revisions(
 
 /// Match the argument list emitted by the deployed development command on Git errors.
 #[cfg(not(verus_keep_ghost))]
-fn quoted_arg(arg: &OsStr) -> String {
+pub(crate) fn quoted_arg(arg: &OsStr) -> String {
     use std::fmt::Write;
     let bytes = arg.as_bytes();
     let quote = if bytes.contains(&39) && !bytes.contains(&34) {
