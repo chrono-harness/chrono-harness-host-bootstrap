@@ -1,6 +1,6 @@
 [package]
 name = "chrono-host-bootstrap"
-version = "0.1.17"
+version = "0.1.18"
 edition = "2024"
 publish = false
 
@@ -15,6 +15,7 @@ test = false
 bench = false
 
 [dependencies]
+unicode-general-category = "=1.1.0"
 hex = "0.4"
 serde_yaml_ng = "=0.10.0"
 litrs = "=1.1.0"
