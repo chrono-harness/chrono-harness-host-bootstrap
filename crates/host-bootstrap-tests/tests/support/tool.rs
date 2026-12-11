@@ -278,6 +278,22 @@ fn mock_hosted_setup(root: &Path, program: &str, args: &[&str]) -> ExitCode {
     }
     let darwin = env::var("HOSTED_PLATFORM").as_deref() == Ok("macos");
     match (program, args) {
+        ("mktemp", ["-d", template]) => {
+            assert_eq!(Path::new(template), root.join("chrono-mise.XXXXXXXX"));
+            let directory = tempfile::Builder::new()
+                .prefix("chrono-mise.")
+                .tempdir_in(root)
+                .unwrap()
+                .keep();
+            println!("{}", directory.display());
+        }
+        ("sh", [".chrono-harness/install-tools.sh"]) => {
+            let path = env::var_os("PATH").unwrap();
+            let staged = env::split_paths(&path).next().unwrap();
+            assert_eq!(staged.parent(), Some(root));
+            assert!(staged.join("mise").is_file());
+            println!("host installed");
+        }
         ("mkdir", ["-p", "-m", "700", dir]) | ("mkdir", ["-p", dir]) => {
             fs::create_dir_all(dir).unwrap()
         }

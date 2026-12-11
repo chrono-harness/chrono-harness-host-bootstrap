@@ -456,6 +456,12 @@ fn main() -> ExitCode {
                 }
             };
         }
+        [command, script] if command == "ci-hosted-delegate-v1" => {
+            return chrono_host_bootstrap::verified_bindings::hosted_setup::delegate(Path::new(
+                script,
+            ))
+            .into();
+        }
         [command, request]
             if command == "ci-hosted-setup-v1" || command == "check-installation-v1" =>
         {
