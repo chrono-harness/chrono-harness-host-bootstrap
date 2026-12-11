@@ -246,7 +246,7 @@
         "id": "chrono-host-bootstrap",
         "location": ".chrono-harness/bin/chrono-host-bootstrap",
         "presence": "present",
-        "sha256": "30476240053b372f5c35fdc780b0ee589430ed3a81f2df4a429734b75c0746f3"
+        "sha256": "278f1c69703f5a598bcdee510960b138ada4fe3b9f2bf30f1dc9e5380818f0b9"
       },
       {
         "id": "rust-cargo",
@@ -1186,7 +1186,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-host-bootstrap 0.1.14"
+      "expected_version": "chrono-host-bootstrap 0.1.18"
     },
     {
       "id": "cargo",
