@@ -75,8 +75,6 @@ pub mod environment;
 #[cfg(verus_keep_ghost)]
 #[path = "cargo_proofs.rs"]
 pub mod cargo_proofs;
-#[path = "ci_batch.rs"]
-pub mod ci_batch;
 #[path = "development.rs"]
 pub mod development;
 #[cfg(verus_keep_ghost)]
@@ -103,6 +101,8 @@ pub mod source;
 #[cfg(verus_keep_ghost)]
 #[path = "template.rs"]
 pub mod template;
+#[path = "ci_batch.rs"]
+pub mod ci_batch;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::files::add_stream_bytes;
 #[cfg(not(verus_keep_ghost))]
