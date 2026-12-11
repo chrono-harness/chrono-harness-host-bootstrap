@@ -1,4 +1,34 @@
+#![allow(unexpected_cfgs)]
+#[cfg(verus_keep_ghost)]
+use super::{expect, policy::artifact_identity::legacy_run_name};
+#[cfg(not(verus_keep_ghost))]
+use chrono_host_bootstrap::verified_bindings::artifact_identity::legacy_run_name;
+#[cfg(not(verus_keep_ghost))]
+#[path = "support/expect.rs"]
+mod expectation;
+#[cfg(not(verus_keep_ghost))]
+use expectation::expect;
+use vstd::prelude::*;
+
+verus! {
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn legacy_names_reject_other_allocators_and_non_hexadecimal_suffixes() {
+    expect(!legacy_run_name(b"check-0123456789abcdef"));
+    let mut uppercase = [b'0'; 38];
+    uppercase[37] = b'F';
+    let bytes = uppercase.as_slice();
+    let accepted = legacy_run_name(bytes);
+    proof {
+        assert(bytes@[37] == 70);
+        assert(!super::policy::artifact_identity::hash_byte(bytes@[37]));
+    }
+    expect(!accepted);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use chrono_host_bootstrap::native_scratch::{maintain, maintain_legacy, run};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
@@ -6,13 +36,16 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
+#[cfg(not(verus_keep_ghost))]
 use tempfile::TempDir;
 
+#[cfg(not(verus_keep_ghost))]
 struct Host {
     root: TempDir,
     git: PathBuf,
     child: PathBuf,
 }
+#[cfg(not(verus_keep_ghost))]
 impl Host {
     fn new() -> Self {
         let root = TempDir::new().unwrap();
@@ -45,12 +78,14 @@ impl Host {
         maintain(self.root.path(), 2, self.git.as_os_str()).unwrap()
     }
 }
+#[cfg(not(verus_keep_ghost))]
 fn expire(p: &Path) {
     File::open(p)
         .unwrap()
         .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10))
         .unwrap();
 }
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn success_releases_and_failure_preserves_until_expired_without_readers() {
     let h = Host::new();
@@ -69,6 +104,7 @@ fn success_releases_and_failure_preserves_until_expired_without_readers() {
     assert_eq!(h.maintain(), 1);
     assert!(!p.exists());
 }
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn tracked_replaced_and_linked_paths_are_preserved() {
     let h = Host::new();
@@ -98,6 +134,7 @@ fn tracked_replaced_and_linked_paths_are_preserved() {
     assert_eq!(h.maintain(), 0);
     assert!(p.join("unexpected").exists());
 }
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn missing_git_and_symlinked_business_fail_before_removal() {
     let h = Host::new();
@@ -113,6 +150,7 @@ fn missing_git_and_symlinked_business_fail_before_removal() {
     assert!(maintain(h.root.path(), 0, h.git.as_os_str()).is_err());
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn runner_legacy_sweep_keeps_other_formats_tracked_paths_and_active_readers() {
     let h = Host::new();
