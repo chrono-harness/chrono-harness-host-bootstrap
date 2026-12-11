@@ -1,4 +1,4 @@
-use chrono_host_bootstrap::native_scratch::{maintain, run};
+use chrono_host_bootstrap::native_scratch::{maintain, maintain_legacy, run};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
@@ -111,4 +111,64 @@ fn missing_git_and_symlinked_business_fail_before_removal() {
     symlink(old, h.business()).unwrap();
     assert!(maintain(h.root.path(), 1, h.git.as_os_str()).is_err());
     assert!(maintain(h.root.path(), 0, h.git.as_os_str()).is_err());
+}
+
+#[test]
+fn runner_legacy_sweep_keeps_other_formats_tracked_paths_and_active_readers() {
+    let h = Host::new();
+    let business = h.business();
+    fs::create_dir_all(&business).unwrap();
+    let make = |suffix: &str| {
+        let path = business.join(format!("check-{suffix}"));
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("original"), b"retained").unwrap();
+        expire(&path);
+        path
+    };
+    let expired = make(&"0".repeat(32));
+    let locked = make(&"a".repeat(32));
+    let tracked = make(&"f".repeat(32));
+    let young = make(&"9".repeat(32));
+    let modern = make(&"c".repeat(16));
+    let uppercase = make(&"A".repeat(32));
+    let alias = business.join(format!("check-{}", "3".repeat(32)));
+    symlink(&uppercase, &alias).unwrap();
+    symlink(uppercase.join("original"), expired.join("link")).unwrap();
+    expire(&expired);
+    File::open(&young)
+        .unwrap()
+        .set_modified(SystemTime::now())
+        .unwrap();
+    fs::write(
+        h.root.path().join("tracked"),
+        [
+            tracked
+                .strip_prefix(h.root.path())
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes(),
+            b"/original\0",
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let lease = File::open(&locked).unwrap();
+    lease.lock_shared().unwrap();
+    // Existing hosts select only the generated, marked 16-byte layout.
+    assert_eq!(h.maintain(), 0);
+    let mut output = Vec::new();
+    maintain_legacy(h.root.path(), 2, &h.git, &mut output).unwrap();
+    assert_eq!(
+        output,
+        format!("removed {}\n", expired.display()).as_bytes()
+    );
+    assert!(!expired.exists());
+    for retained in [&locked, &tracked, &young, &modern, &uppercase, &alias] {
+        assert_eq!(fs::read(retained.join("original")).unwrap(), b"retained");
+    }
+    drop(lease);
+    output.clear();
+    maintain_legacy(h.root.path(), 2, &h.git, &mut output).unwrap();
+    assert_eq!(output, format!("removed {}\n", locked.display()).as_bytes());
+    assert!(!locked.exists());
 }

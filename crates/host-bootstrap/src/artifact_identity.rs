@@ -66,6 +66,22 @@ pub fn valid_sha256(bytes: &[u8]) -> (valid: bool)
     ensures valid == digest_format(bytes@),
 { bytes.len() == 64 && hexadecimal(bytes, false) }
 
+/// Runner's first native scratch allocator used a 32-digit lowercase hexadecimal ID.
+pub fn legacy_run_name(bytes: &[u8]) -> (valid: bool)
+    ensures valid == (bytes.len() == 38 && bytes@.take(6) == b"check-"@
+        && forall|i: int| 6 <= i < bytes.len() ==> hash_byte(#[trigger] bytes@[i])),
+{
+    if bytes.len() != 38 { return false; }
+    let (prefix, suffix) = bytes.split_at(6);
+    let format = hexadecimal(suffix, false);
+    proof {
+        assert(prefix@ =~= bytes@.take(6));
+        assert forall|i: int| 6 <= i < bytes.len() implies bytes@[i] == suffix@[i - 6] by {};
+        assert forall|i: int| 0 <= i < suffix.len() implies suffix@[i] == bytes@[i + 6] by {};
+    }
+    equal_bytes(prefix, b"check-") && format
+}
+
 pub fn valid_oid(bytes: &[u8]) -> (valid: bool)
     ensures valid == oid(bytes@),
 { (bytes.len() == 40 || bytes.len() == 64) && hexadecimal(bytes, true) }
