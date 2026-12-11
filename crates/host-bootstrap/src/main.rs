@@ -434,6 +434,15 @@ fn main() -> ExitCode {
                 }
             };
         }
+        [command, manager, tools @ ..] if command == "ci-link-tools-v1" => {
+            return match chrono_host_bootstrap::template::ci_link_tools(manager, tools) {
+                Ok(code) => code.into(),
+                Err(message) => {
+                    eprintln!("{message}");
+                    1.into()
+                }
+            };
+        }
         [command, selection] if command == "ci-install-table-v1" => {
             let check_storage_and_links = match selection.to_str() {
                 Some("manager") => false,

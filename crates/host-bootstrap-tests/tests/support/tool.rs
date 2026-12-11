@@ -28,6 +28,9 @@ fn main() -> ExitCode {
     let arguments: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = arguments.iter().map(String::as_str).collect();
 
+    if let Some(root) = env::var_os("CI_LINK_TEST") {
+        return mock_ci_link(Path::new(&root), name.unwrap(), &args);
+    }
     match (name, args.as_slice()) {
         (
             Some("chrono-diagnostics"),
@@ -121,6 +124,45 @@ fn main() -> ExitCode {
             println!("{tool} 1.95.0 (fixture)");
         }
         _ => return ExitCode::from(99),
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn mock_ci_link(root: &Path, program: &str, args: &[&str]) -> ExitCode {
+    use std::{fs, io::Write, os::unix::fs::symlink};
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(root.join("calls"))
+        .unwrap();
+    writeln!(log, "{} {}", program, args.join(" ")).unwrap();
+    let store = root.join("manager store");
+    match (program, args) {
+        ("mkdir", ["-p", path]) => fs::create_dir_all(path).unwrap(),
+        ("ln", ["-sfn", target, path]) => {
+            if Path::new(path).is_symlink() {
+                fs::remove_file(path).unwrap();
+            }
+            symlink(target, path).unwrap();
+        }
+        ("dirname", [path]) => println!("{}", Path::new(path).parent().unwrap().display()),
+        ("mise", ["which", tool]) if *tool == "existing" || store.join(tool).exists() => {
+            println!("{}\n", store.join(tool).display());
+        }
+        ("mise", ["which", _]) => {
+            eprintln!("cache miss");
+            return 1.into();
+        }
+        ("mise", ["install", "http:refused"]) => {
+            eprintln!("install refused");
+            return 23.into();
+        }
+        ("mise", ["install", "http:missing"]) => {
+            fs::create_dir_all(&store).unwrap();
+            fs::write(store.join("missing"), "").unwrap();
+        }
+        _ => panic!("unexpected {program} {args:?}"),
     }
     ExitCode::SUCCESS
 }
