@@ -411,18 +411,28 @@ fn main() -> ExitCode {
                     [action, program, args @ ..] if action == "run" => {
                         chrono_host_bootstrap::native_scratch::run(&root, program, args, git)
                     }
-                    [action, seconds] if action == "maintain" => {
+                    [action, seconds] if action == "maintain" || action == "maintain-legacy" => {
                         let seconds = seconds
                             .to_str()
                             .and_then(|v| v.parse().ok())
                             .ok_or_else(|| std::io::Error::other("invalid retention seconds"))?;
-                        let removed =
-                            chrono_host_bootstrap::native_scratch::maintain(&root, seconds, git)?;
-                        println!("native check directories removed: {removed}");
+                        if action == "maintain-legacy" {
+                            chrono_host_bootstrap::native_scratch::maintain_legacy(
+                                &root,
+                                seconds,
+                                git,
+                                &mut std::io::stdout().lock(),
+                            )?;
+                        } else {
+                            let removed = chrono_host_bootstrap::native_scratch::maintain(
+                                &root, seconds, git,
+                            )?;
+                            println!("native check directories removed: {removed}");
+                        }
                         Ok(0)
                     }
                     _ => Err(std::io::Error::other(
-                        "usage: native-scratch run PROGRAM [ARG ...] | maintain SECONDS",
+                        "usage: native-scratch run PROGRAM [ARG ...] | maintain SECONDS | maintain-legacy SECONDS",
                     )),
                 }
             })();

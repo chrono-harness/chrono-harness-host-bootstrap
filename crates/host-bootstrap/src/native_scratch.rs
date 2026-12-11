@@ -121,6 +121,61 @@ fn tracked(root: &Path, git: &OsStr) -> io::Result<HashSet<OsString>> {
     Ok(protected)
 }
 
+/// Sweep only the layout used by runner's former allocator, under its directory locks.
+#[cfg(not(verus_keep_ghost))]
+pub fn maintain_legacy(
+    root: &Path,
+    seconds: u64,
+    git: &OsStr,
+    output: &mut impl io::Write,
+) -> io::Result<()> {
+    if seconds == 0 {
+        return Err(io::Error::other("retention must be positive"));
+    }
+    let (business, _gate) = match directory(root, false) {
+        Ok(value) => value,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let protected = tracked(root, git)?;
+    let now = SystemTime::now();
+    for entry in fs::read_dir(business)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let generated =
+            crate::verified_bindings::artifact_identity::legacy_run_name(name.as_bytes());
+        if !native_policy::candidate(generated, protected.contains(&name))
+            || !entry.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let path = entry.path();
+        let lease = physical_directory(&path)?;
+        match lease.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            Ok(()) => {}
+        }
+        let held = lease.metadata()?;
+        let elapsed = now
+            .duration_since(held.modified()?)
+            .ok()
+            .map(|age| age.as_secs());
+        if !native_policy::time_ready(Some(seconds), elapsed) {
+            continue;
+        }
+        let actual = path.symlink_metadata()?;
+        if held.dev() == actual.dev() && held.ino() == actual.ino() {
+            fs::remove_dir_all(&path)?;
+            output.write_all(b"removed ")?;
+            output.write_all(path.as_os_str().as_bytes())?;
+            output.write_all(b"\n")?;
+            output.flush()?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn dispose(path: &Path, protected: &HashSet<OsString>, age: Option<Duration>) -> io::Result<bool> {
     let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();

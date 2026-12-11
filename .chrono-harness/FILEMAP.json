@@ -752,7 +752,16 @@
           "kind": "test-execution",
           "to": "test:host-bootstrap-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/host-bootstrap-tests/tests/verified_bindings.rs",
+            "operation": "verify.bootstrap-bindings-tests"
+          }
+        ]
+      }
     },
     {
       "path": "crates/host-bootstrap-tests/tests/proof_support/host-bootstrap/construction.rs",

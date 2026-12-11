@@ -34,6 +34,10 @@ mod original_tests;
 mod bindings_boundaries;
 
 #[cfg(verus_keep_ghost)]
+#[path = "native_scratch.rs"]
+mod scratch_boundaries;
+
+#[cfg(verus_keep_ghost)]
 #[path = "template.rs"]
 mod template_boundaries;
 
