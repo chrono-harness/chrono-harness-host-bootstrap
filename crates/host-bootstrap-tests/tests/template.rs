@@ -664,6 +664,29 @@ fn ci_links_follow_installer_order_and_stop_on_manager_failure() {
     );
     assert!(!dir.join(".chrono-harness/bin/unreached").exists());
 
+    let replacement = dir.join("chrono-component.new").join("fixed");
+    fs::create_dir(replacement.parent().unwrap()).unwrap();
+    fs::copy(&fixed, &replacement).unwrap();
+    let repeated = invoke(&["fixed=FIXED", "missing"], &replacement, true);
+    assert_eq!(repeated.status.code(), Some(0), "{:?}", repeated.stderr);
+    assert_eq!(
+        fs::read_link(dir.join(".chrono-harness/bin/fixed")).unwrap(),
+        replacement
+    );
+    assert_eq!(
+        fs::read_link(dir.join(".chrono-harness/bin/missing")).unwrap(),
+        store.join("missing")
+    );
+    assert!(
+        fs::read_to_string(dir.join("paths"))
+            .unwrap()
+            .ends_with(&format!(
+                "{}\n{}\n",
+                replacement.parent().unwrap().display(),
+                store.display()
+            ))
+    );
+
     let outside = invoke(&["fixed=FIXED"], &store.join("fixed"), true);
     assert_eq!(outside.status.code(), Some(1));
     assert_eq!(
