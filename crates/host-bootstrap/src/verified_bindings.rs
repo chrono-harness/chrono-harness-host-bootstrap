@@ -9,6 +9,10 @@ use vstd::prelude::*;
 pub mod cargo_commands;
 
 #[cfg(verus_keep_ghost)]
+#[path = "bin/chrono-native-maintain.rs"]
+pub mod native_maintain;
+
+#[cfg(verus_keep_ghost)]
 #[path = "compiler.rs"]
 pub mod compiler;
 
