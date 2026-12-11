@@ -77,7 +77,6 @@ pub mod environment;
 pub mod cargo_proofs;
 #[path = "ci_batch.rs"]
 pub mod ci_batch;
-#[cfg(verus_keep_ghost)]
 #[path = "development.rs"]
 pub mod development;
 #[cfg(verus_keep_ghost)]
