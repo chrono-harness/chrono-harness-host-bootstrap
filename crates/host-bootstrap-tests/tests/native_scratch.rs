@@ -195,7 +195,7 @@ fn runner_legacy_sweep_keeps_other_formats_tracked_paths_and_active_readers() {
     // Existing hosts select only the generated, marked 16-byte layout.
     assert_eq!(h.maintain(), 0);
     let mut output = Vec::new();
-    maintain_legacy(h.root.path(), 2, &h.git, &mut output).unwrap();
+    maintain_legacy(h.root.path(), 2, h.git.as_os_str(), &mut output).unwrap();
     assert_eq!(
         output,
         format!("removed {}\n", expired.display()).as_bytes()
@@ -206,7 +206,7 @@ fn runner_legacy_sweep_keeps_other_formats_tracked_paths_and_active_readers() {
     }
     drop(lease);
     output.clear();
-    maintain_legacy(h.root.path(), 2, &h.git, &mut output).unwrap();
+    maintain_legacy(h.root.path(), 2, h.git.as_os_str(), &mut output).unwrap();
     assert_eq!(output, format!("removed {}\n", locked.display()).as_bytes());
     assert!(!locked.exists());
 }
