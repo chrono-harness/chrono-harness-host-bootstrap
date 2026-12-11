@@ -412,7 +412,9 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            return match chrono_host_bootstrap::development::run(entry, target, runner, base) {
+            return match chrono_host_bootstrap::verified_bindings::development::run(
+                entry, target, runner, base,
+            ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("development check: {error}");

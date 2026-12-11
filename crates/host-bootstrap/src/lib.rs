@@ -11,7 +11,6 @@ pub mod compiler;
 pub mod construction;
 #[cfg(not(verus_keep_ghost))]
 mod descriptors;
-pub mod development;
 pub mod download;
 pub mod environment;
 pub mod execution;

@@ -1386,7 +1386,7 @@ fn duplicate_message_retains_its_decoded_member_and_location(key: &str, at: &str
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn development_check_observes_only_the_selected_git_revisions() {
-    use chrono_host_bootstrap::development::revisions;
+    use chrono_host_bootstrap::verified_bindings::development::revisions;
     use std::ffi::OsStr;
     let status = vec!["status", "--porcelain", "--untracked-files=normal"];
     let head = vec!["rev-parse", "--verify", "HEAD^{commit}"];
