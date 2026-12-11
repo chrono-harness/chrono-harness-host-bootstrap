@@ -403,6 +403,23 @@ fn logged(root: &Path, operation: &str) -> Result<u8, String> {
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.as_slice() {
+        [command, entry, target, runner, rest @ ..] if command == "development-check" => {
+            let base = match rest {
+                [] => None,
+                [base] => Some(base.as_os_str()),
+                _ => {
+                    eprintln!("usage: development-check ENTRY TARGET_REF RUNNER [BASE]");
+                    return ExitCode::from(2);
+                }
+            };
+            return match chrono_host_bootstrap::development::run(entry, target, runner, base) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("development check: {error}");
+                    ExitCode::from(1)
+                }
+            };
+        }
         [command, rest @ ..] if command == "native-scratch" => {
             let result = (|| -> std::io::Result<u8> {
                 let root = std::env::current_dir()?.canonicalize()?;
