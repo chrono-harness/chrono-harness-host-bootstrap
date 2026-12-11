@@ -25,6 +25,12 @@ path = "../host-bootstrap/src/main.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "chrono-test-native-maintain"
+path = "../host-bootstrap/src/bin/chrono-native-maintain.rs"
+test = false
+bench = false
+
 [[test]]
 name = "bindings"
 path = "tests/bindings.rs"
