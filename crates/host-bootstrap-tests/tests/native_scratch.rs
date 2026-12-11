@@ -259,3 +259,28 @@ fn legacy_retention_arguments_match_the_deployed_maintenance_entry() {
     ));
     assert!(text.ends_with("  -h, --help  show this help message and exit\n"));
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn huge_legacy_cutoff_requires_a_directory_and_successful_git_snapshot() {
+    use std::process::Command;
+    let host = Host::new();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_chrono-test-native-maintain"))
+            .current_dir(host.root.path())
+            .env("PATH", host.root.path())
+            .arg("9".repeat(309))
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run().status.code(), Some(0));
+    fs::create_dir_all(host.root.path().join("target/native-checks")).unwrap();
+    let result = run();
+    assert_eq!(result.status.code(), Some(1), "{:?}", result.stderr);
+    assert!(result.stdout.is_empty());
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .ends_with("OverflowError: int too large to convert to float\n")
+    );
+}

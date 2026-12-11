@@ -211,7 +211,29 @@ pub fn legacy_cli(root: &Path, argument: &OsStr, git: &OsStr) -> io::Result<u8> 
     if value == 0 || digits.starts_with('-') {
         return error("retention must be positive");
     }
-    maintain_legacy(root, value, git, &mut io::stdout().lock())?;
+    let finite = if digits_in_input < 309 {
+        true
+    } else {
+        let decimal: String = normalized
+            .iter()
+            .filter(|ch| ch.is_ascii_digit())
+            .map(|&ch| char::from(ch))
+            .collect();
+        decimal.parse::<f64>().is_ok_and(|n| n.is_finite())
+    };
+    let completed = sweep_legacy(root, finite.then_some(value), git, &mut io::stdout().lock())?;
+    if !completed {
+        let file = root.join(".chrono-harness/native-check.py");
+        let file = file.display();
+        eprintln!(
+            "Traceback (most recent call last):\n  File \"{file}\", line 82, in <module>\n    maintain(args.seconds)\n  File \"{file}\", line 69, in maintain\n    cutoff = time.time() - seconds"
+        );
+        if cfg!(target_os = "linux") {
+            eprintln!("             ~~~~~~~~~~~~^~~~~~~~~");
+        }
+        eprintln!("OverflowError: int too large to convert to float");
+        return Ok(1);
+    }
     Ok(0)
 }
 
@@ -243,15 +265,30 @@ pub fn maintain_legacy(
     git: &OsStr,
     output: &mut impl io::Write,
 ) -> io::Result<()> {
-    if seconds == 0 {
+    sweep_legacy(root, Some(seconds), git, output).map(|_| ())
+}
+
+/// None denotes a positive Python integer too large to compute a float cutoff.
+/// The legacy entry reaches that conversion only after acquiring the gate and Git inputs.
+#[cfg(not(verus_keep_ghost))]
+fn sweep_legacy(
+    root: &Path,
+    seconds: Option<u64>,
+    git: &OsStr,
+    output: &mut impl io::Write,
+) -> io::Result<bool> {
+    if seconds == Some(0) {
         return Err(io::Error::other("retention must be positive"));
     }
     let (business, _gate) = match directory(root, false) {
         Ok(value) => value,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(e),
     };
     let protected = tracked(root, git)?;
+    let Some(seconds) = seconds else {
+        return Ok(false);
+    };
     let now = SystemTime::now();
     for entry in fs::read_dir(business)? {
         let entry = entry?;
@@ -287,7 +324,7 @@ pub fn maintain_legacy(
             output.flush()?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(not(verus_keep_ghost))]
