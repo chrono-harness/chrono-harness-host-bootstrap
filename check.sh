@@ -61,8 +61,8 @@ prove verify.bootstrap-bindings-tests "$tests/verified_bindings.rs"
 prove verify.bootstrap-cargo-tests "$tests/verified_cargo.rs"
 
 included="$tests/../../host-bootstrap/src"
-collect verify.bootstrap-bindings "$src/verified_bindings.rs" "$src/main.rs" "${binding_modules[@]/#/$src/}"
-collect verify.bootstrap-bindings-tests "$tests/verified_bindings.rs" "$included/verified_bindings.rs" "$included/main.rs" \
+collect verify.bootstrap-bindings "$src/verified_bindings.rs" "$src/main.rs" "$src/bin/chrono-native-maintain.rs" "${binding_modules[@]/#/$src/}"
+collect verify.bootstrap-bindings-tests "$tests/verified_bindings.rs" "$included/verified_bindings.rs" "$included/main.rs" "$included/bin/chrono-native-maintain.rs" \
   "${binding_modules[@]/#/$included/}" "$tests/support/expect.rs" \
   "$tests/proof_support/host-bootstrap/construction.rs" "$tests/proof_support/host-bootstrap/owner.rs" \
   "$tests/proof_support/host-bootstrap/original.rs" "$tests/bindings.rs" "$tests/native_scratch.rs" "$tests/template.rs" "$tests/compiler_query.rs" "$tests/support/tool.rs"
