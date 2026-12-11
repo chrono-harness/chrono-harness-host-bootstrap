@@ -1386,3 +1386,89 @@ fn duplicate_message_retains_its_decoded_member_and_location(key: &str, at: &str
     expect(duplicate_member(Some(DUPLICATE_HEADER), Some(key), None).is_none());
 }
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn development_check_observes_only_the_selected_git_revisions() {
+    use chrono_host_bootstrap::verified_bindings::development::revisions;
+    use std::ffi::OsStr;
+    let status = vec!["status", "--porcelain", "--untracked-files=normal"];
+    let head = vec!["rev-parse", "--verify", "HEAD^{commit}"];
+    let merge_base = vec!["merge-base", "refs/remotes/origin/dev", "head"];
+    let cases = [
+        (
+            Some("ignored"),
+            vec![(status.clone(), Ok("?? new.rs"))],
+            Ok(None),
+        ),
+        (
+            Some("-base"),
+            vec![
+                (status.clone(), Ok("")),
+                (head.clone(), Ok("head")),
+                (
+                    vec![
+                        "rev-parse",
+                        "--verify",
+                        "--end-of-options",
+                        "-base^{commit}",
+                    ],
+                    Ok("chosen"),
+                ),
+            ],
+            Ok(Some(("chosen", "head"))),
+        ),
+        (
+            None,
+            vec![
+                (status.clone(), Ok("")),
+                (head.clone(), Ok("head")),
+                (merge_base.clone(), Ok("ancestor")),
+            ],
+            Ok(Some(("ancestor", "head"))),
+        ),
+        (
+            None,
+            vec![
+                (status.clone(), Ok("")),
+                (head.clone(), Ok("head")),
+                (merge_base, Ok("head")),
+                (vec!["rev-parse", "--verify", "head^1"], Ok("parent")),
+            ],
+            Ok(Some(("parent", "head"))),
+        ),
+        (
+            None,
+            vec![(status.clone(), Err("git status failed"))],
+            Err("git status failed"),
+        ),
+        (
+            None,
+            vec![(status, Ok("")), (head, Err("missing HEAD"))],
+            Err("missing HEAD"),
+        ),
+    ];
+    for (configured, expected, result) in cases {
+        let mut calls = expected.into_iter();
+        let actual = revisions(
+            OsStr::new("refs/remotes/origin/dev"),
+            configured.map(OsStr::new),
+            |args| {
+                let (argv, output) = calls.next().expect("unexpected Git observation");
+                assert_eq!(
+                    args,
+                    argv.iter().map(OsStr::new).collect::<Vec<_>>().as_slice()
+                );
+                output.map(str::to_owned).map_err(str::to_owned)
+            },
+        );
+        assert!(calls.next().is_none());
+        assert_eq!(
+            actual
+                .as_ref()
+                .map(|v| v.as_ref().map(|(b, h)| (b.as_str(), h.as_str())))
+                .map_err(String::as_str),
+            result
+        );
+    }
+}

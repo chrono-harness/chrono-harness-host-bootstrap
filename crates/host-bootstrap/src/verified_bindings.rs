@@ -71,6 +71,8 @@ pub mod environment;
 #[cfg(verus_keep_ghost)]
 #[path = "cargo_proofs.rs"]
 pub mod cargo_proofs;
+#[path = "development.rs"]
+pub mod development;
 #[cfg(verus_keep_ghost)]
 #[path = "execution.rs"]
 pub mod execution;
