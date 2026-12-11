@@ -168,7 +168,7 @@ fn runner_legacy_sweep_keeps_other_formats_tracked_paths_and_active_readers() {
     let tracked = make(&"f".repeat(32));
     let young = make(&"9".repeat(32));
     let modern = make(&"c".repeat(16));
-    let uppercase = make(&"A".repeat(32));
+    let uppercase = make(&"B".repeat(32));
     let alias = business.join(format!("check-{}", "3".repeat(32)));
     symlink(&uppercase, &alias).unwrap();
     symlink(uppercase.join("original"), expired.join("link")).unwrap();
