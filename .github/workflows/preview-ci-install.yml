@@ -1,0 +1,51 @@
+name: Run released CI installer on both supported systems
+on:
+  push:
+    branches: [fixture/137-preview-installer]
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            asset: linux-x86_64
+            digest: 278f1c69703f5a598bcdee510960b138ada4fe3b9f2bf30f1dc9e5380818f0b9
+          - runner: macos-15
+            asset: macos-aarch64
+            digest: 36e9377fe94fa5af5c69fd32c38f56aca6364e730a26fc0abd65d1c4673bec06
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.chrono-harness/ci/fixed-components
+      - name: Check the published preview and run the host declaration twice
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+          DIGEST: ${{ matrix.digest }}
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d "$RUNNER_TEMP/chrono-component.XXXXXXXX")
+          binary="$stage/chrono-host-bootstrap"
+          curl -fsSL "https://github.com/chrono-harness/chrono-harness-host-bootstrap/releases/download/v0.1.18-alpha.1/chrono-host-bootstrap-$ASSET" -o "$binary"
+          (cd "$stage" && printf '%s  chrono-host-bootstrap\n' "$DIGEST" | shasum -a 256 -c -)
+          chmod 700 "$binary"
+          "$binary" --version
+          export CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE="$binary"
+          declaration=$(jq -er '.collection.bootstrap[1:][]' .chrono-harness/ci/units.json)
+          args=()
+          while IFS= read -r arg; do args+=("$arg"); done <<< "$declaration"
+          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          if command -v mise; then exit 1; fi
+          "$binary" "${args[@]}"
+          "$binary" "${args[@]}"
+          test "$(wc -l < "$GITHUB_PATH")" -eq 30
+          test "$(readlink .chrono-harness/bin/chrono-host-bootstrap)" = "$binary"
+          .chrono-harness/bin/chrono-host-bootstrap --version
+          count=$(find .chrono-harness/bin -type l | wc -l)
+          printf 'Linked tools: %s\n' "$count"
+          test "$count" -eq 15
