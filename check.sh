@@ -29,7 +29,7 @@ export TMPDIR="$scratch"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$scratch/cargo}"
 cargo fmt --check --manifest-path crates/host-bootstrap/Cargo.toml
 product=crates/host-bootstrap/Cargo.toml
-cargo build --locked --message-format=json-render-diagnostics --manifest-path "$product" > "$scratch/cargo.jsonl"
+cargo build --locked --bin chrono-host-bootstrap --message-format=json-render-diagnostics --manifest-path "$product" > "$scratch/cargo.jsonl"
 cargo fmt --check --manifest-path crates/host-bootstrap-tests/Cargo.toml
 cargo test --locked --manifest-path crates/host-bootstrap-tests/Cargo.toml
 # Select the candidate from this Cargo invocation, including nondefault target directories.
