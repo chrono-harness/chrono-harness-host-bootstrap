@@ -11,7 +11,7 @@ if [[ $# -eq 0 ]]; then
     exit 1
   fi
   declaration=$(jq -er '.collection.bootstrap[1:][]' .chrono-harness/ci/units.json)
-  while IFS= read -r argument; do install_command+=("$argument"); done <<< "$declaration"
+  while IFS= read -r argument; do install_command+=("$argument"); done < <(printf '%s\n' "$declaration")
   "${install_command[@]}"
   export PATH="$PWD/.chrono-harness/bin:$PATH"
   export CHRONO_CHECK_SOURCE=${CHRONO_CHECK_SOURCE:-local}
