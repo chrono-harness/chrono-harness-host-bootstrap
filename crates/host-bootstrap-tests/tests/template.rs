@@ -696,3 +696,92 @@ fn ci_links_follow_installer_order_and_stop_on_manager_failure() {
     let local = invoke(&["existing=FIXED"], &store.join("invalid"), false);
     assert_eq!(local.status.code(), Some(0), "{:?}", local.stderr);
 }
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn ci_install_manager_observes_platform_digest_and_external_failures() {
+    use std::{env, fs, os::unix::fs::symlink, process::Command};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let fixture = env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool");
+    for tool in ["uname", "curl", "shasum", "mkdir", "ln", "dirname"] {
+        symlink(fixture, dir.join(tool)).unwrap();
+    }
+    fs::create_dir(dir.join("manager store")).unwrap();
+    let invoke = |hosted, os, arch, download, digest| {
+        Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"))
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", dir)
+            .env("GITHUB_ACTIONS", if hosted { "true" } else { "" })
+            .env("RUNNER_TEMP", dir)
+            .env("CI_LINK_TEST", dir)
+            .env("MOCK_SYSTEM", os)
+            .env("MOCK_MACHINE", arch)
+            .env("MOCK_CURL_STATUS", download)
+            .env("MOCK_DIGEST_STATUS", digest)
+            .args(["ci-install-tools-v1", "existing"])
+            .output()
+            .unwrap()
+    };
+    let no_manager = invoke(false, "Linux", "x86_64", "0", "0");
+    assert_eq!(no_manager.status.code(), Some(1));
+    assert_eq!(
+        no_manager.stderr,
+        b"Install mise and run mise trust in the checkout\n"
+    );
+    assert!(!dir.join("calls").exists());
+    let unsupported = invoke(true, "Linux", "arm64", "0", "0");
+    assert_eq!(unsupported.status.code(), Some(1));
+    assert_eq!(unsupported.stderr, b"Unsupported runner platform\n");
+    assert_eq!(
+        fs::read_to_string(dir.join("calls")).unwrap(),
+        "uname -s\nuname -m\n"
+    );
+
+    for (os, arch, asset, expected) in [
+        (
+            "Darwin",
+            "arm64",
+            "macos-arm64",
+            "87b2bd5a1b88a612ee8856df23499404b115870b5a8a8e008763c7cd51c8d412",
+        ),
+        (
+            "Linux",
+            "x86_64",
+            "linux-x64",
+            "9c12c24f5eac6b6357e5265e2629166cc3005459037f5d747680a99e375ff2ab",
+        ),
+    ] {
+        for (curl_rc, digest_rc, want_rc) in [("0", "0", 0), ("0", "19", 19), ("12", "0", 12)] {
+            fs::write(dir.join("calls"), b"").unwrap();
+            let result = invoke(true, os, arch, curl_rc, digest_rc);
+            assert_eq!(result.status.code(), Some(want_rc), "{:?}", result.stderr);
+            let calls = fs::read_to_string(dir.join("calls")).unwrap();
+            assert!(calls.contains(&format!("mise-v2026.11.12-{asset} --output ")));
+            assert_eq!(
+                calls.contains(&format!("checksum {expected}  mise\n")),
+                curl_rc == "0"
+            );
+            assert_eq!(calls.contains("mise which existing\n"), want_rc == 0);
+            if want_rc == 0 {
+                assert_eq!(result.stdout, b"mise: OK\n");
+            }
+            if want_rc == 19 {
+                assert_eq!(result.stderr, b"checksum failure\n");
+            }
+            assert!(fs::read_dir(dir).unwrap().all(|e| {
+                !e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("bootstrap-mise.")
+            }));
+        }
+    }
+    symlink(fixture, dir.join("mise")).unwrap();
+    fs::write(dir.join("calls"), b"").unwrap();
+    let present = invoke(false, "bad", "bad", "12", "19");
+    assert_eq!(present.status.code(), Some(0));
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert!(!calls.contains("curl") && !calls.contains("uname"));
+}
