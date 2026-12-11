@@ -1,6 +1,6 @@
 [tools."http:chrono-host-bootstrap"]
-version = "0.1.18"
+version = "0.1.19"
 bin = "chrono-host-bootstrap"
 [tools."http:chrono-host-bootstrap".platforms]
-linux-x64 = { url = "https://github.com/chrono-harness/chrono-harness-host-bootstrap/releases/download/v0.1.18/chrono-host-bootstrap-linux-x86_64", checksum = "sha256:278f1c69703f5a598bcdee510960b138ada4fe3b9f2bf30f1dc9e5380818f0b9" }
-macos-arm64 = { url = "https://github.com/chrono-harness/chrono-harness-host-bootstrap/releases/download/v0.1.18/chrono-host-bootstrap-macos-aarch64", checksum = "sha256:36e9377fe94fa5af5c69fd32c38f56aca6364e730a26fc0abd65d1c4673bec06" }
+linux-x64 = { url = "https://github.com/chrono-harness/chrono-harness-host-bootstrap/releases/download/v0.1.19/chrono-host-bootstrap-linux-x86_64", checksum = "sha256:94b3027f40f565467307acf2b90222d292630ee58bf8edf1e37a6ee5ad879a5a" }
+macos-arm64 = { url = "https://github.com/chrono-harness/chrono-harness-host-bootstrap/releases/download/v0.1.19/chrono-host-bootstrap-macos-aarch64", checksum = "sha256:7ab746394d1c759cb43572ecd24e0a7f5cbff1ecd3d1ace5921598b2bc9c100b" }
