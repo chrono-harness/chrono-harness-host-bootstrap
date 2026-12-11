@@ -22,7 +22,6 @@
       ".chrono-harness/worktree.json",
       ".chrono-harness/config.json",
       ".config/mise/conf.d/chrono-harness.toml",
-      ".chrono-harness/ci/install.sh",
       ".github/workflows/check.yml",
       ".github/workflows/actions.lock"
     ],

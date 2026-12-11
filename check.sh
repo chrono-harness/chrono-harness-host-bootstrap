@@ -2,7 +2,17 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 if [[ $# -eq 0 ]]; then
-  /bin/sh .chrono-harness/ci/install.sh
+  if [[ ${GITHUB_ACTIONS:-} == true && -n ${CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE:-} ]]; then
+    install_command=("$CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE")
+  elif command -v mise >/dev/null 2>&1; then
+    install_command=(mise exec -- chrono-host-bootstrap)
+  else
+    echo 'Install mise and run mise trust in the checkout' >&2
+    exit 1
+  fi
+  declaration=$(jq -er '.collection.bootstrap[1:][]' .chrono-harness/ci/units.json)
+  while IFS= read -r argument; do install_command+=("$argument"); done <<< "$declaration"
+  "${install_command[@]}"
   export PATH="$PWD/.chrono-harness/bin:$PATH"
   export CHRONO_CHECK_SOURCE=${CHRONO_CHECK_SOURCE:-local}
   exec .chrono-harness/bin/chrono-harness check
@@ -24,10 +34,6 @@ cargo fmt --check --manifest-path crates/host-bootstrap-tests/Cargo.toml
 cargo test --locked --manifest-path crates/host-bootstrap-tests/Cargo.toml
 # Select the candidate from this Cargo invocation, including nondefault target directories.
 bootstrap=$(chrono-harness compiler-output-v1 select-cargo-bin "$(pwd -P)/$product" < "$scratch/cargo.jsonl")
-"$bootstrap" ci-install-table-v1 manager > "$scratch/manager.expected"
-sed -n '/^ci_install_choice() {$/,/^}$/p' .chrono-harness/ci/install.sh > "$scratch/manager.actual"
-cmp "$scratch/manager.expected" "$scratch/manager.actual"
-python3 -B .chrono-harness/ci/test_install.py
 library=$("$bootstrap" select-native-cargo-library "$(pwd -P)/$product" "$scratch/cargo.jsonl")
 
 src=crates/host-bootstrap/src
