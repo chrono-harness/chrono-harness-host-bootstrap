@@ -139,6 +139,43 @@ fn mock_ci_link(root: &Path, program: &str, args: &[&str]) -> ExitCode {
     writeln!(log, "{} {}", program, args.join(" ")).unwrap();
     let store = root.join("manager store");
     match (program, args) {
+        ("uname", ["-s"]) => println!("{}", env::var("MOCK_SYSTEM").unwrap()),
+        ("uname", ["-m"]) => println!("{}", env::var("MOCK_MACHINE").unwrap()),
+        (
+            "curl",
+            [
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                _,
+                "--output",
+                path,
+            ],
+        ) => {
+            fs::copy(env::current_exe().unwrap(), path).unwrap();
+            return env::var("MOCK_CURL_STATUS")
+                .unwrap()
+                .parse::<u8>()
+                .unwrap()
+                .into();
+        }
+        ("shasum", ["-a", "256", "-c", "-"]) => {
+            use std::io::Read;
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input).unwrap();
+            write!(log, "checksum {input}").unwrap();
+            let code = env::var("MOCK_DIGEST_STATUS")
+                .unwrap()
+                .parse::<u8>()
+                .unwrap();
+            if code == 0 {
+                println!("mise: OK");
+            } else {
+                eprintln!("checksum failure");
+            }
+            return code.into();
+        }
         ("mkdir", ["-p", path]) => fs::create_dir_all(path).unwrap(),
         ("ln", ["-sfn", target, path]) => {
             if Path::new(path).is_symlink() {
