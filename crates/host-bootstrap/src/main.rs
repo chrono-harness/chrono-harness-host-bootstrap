@@ -457,7 +457,10 @@ fn main() -> ExitCode {
             };
         }
         [command, request, flags @ ..] if command == "ci-install-batch-v1" => {
-            return match chrono_host_bootstrap::ci_batch::install(Path::new(request), flags) {
+            return match chrono_host_bootstrap::verified_bindings::ci_batch::install(
+                Path::new(request),
+                flags,
+            ) {
                 Ok(code) => code.into(),
                 Err(message) => {
                     eprintln!("{message}");
