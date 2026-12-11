@@ -456,6 +456,15 @@ fn main() -> ExitCode {
                 }
             };
         }
+        [command, request, flags @ ..] if command == "ci-install-batch-v1" => {
+            return match chrono_host_bootstrap::ci_batch::install(Path::new(request), flags) {
+                Ok(code) => code.into(),
+                Err(message) => {
+                    eprintln!("{message}");
+                    1.into()
+                }
+            };
+        }
         [command, tools @ ..] if command == "ci-install-tools-v1" => {
             return match chrono_host_bootstrap::template::ci_install_tools(tools) {
                 Ok(code) => code.into(),

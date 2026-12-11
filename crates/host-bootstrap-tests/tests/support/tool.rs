@@ -28,6 +28,52 @@ fn main() -> ExitCode {
     let arguments: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = arguments.iter().map(String::as_str).collect();
 
+    if let Some(root) = env::var_os("CI_BATCH_MODEL") {
+        use std::{fs, io::Write, os::unix::fs::symlink};
+        let root = Path::new(&root);
+        let data = env::var_os("MISE_DATA_DIR");
+        if matches!(name, Some("uname" | "curl" | "shasum")) {
+            assert!(data.is_some());
+            return mock_ci_link(root, name.unwrap(), &args);
+        }
+        if name == Some("ln") {
+            assert_eq!(args[0], "-sfn");
+            fs::remove_file(args[2]).unwrap();
+            symlink(args[1], args[2]).unwrap();
+            return ExitCode::SUCCESS;
+        }
+        assert_eq!(name, Some("mise"));
+        let data = data.unwrap();
+        let data = Path::new(&data);
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(root.join("calls"))
+                .unwrap(),
+            "{}",
+            args.join(" ")
+        )
+        .unwrap();
+        fs::write(root.join("data"), data.as_os_str().as_encoded_bytes()).unwrap();
+        if env::var("FAIL_BATCH_COMMAND").as_deref() == Ok(args.join(" ").as_str()) {
+            eprintln!("batch failure");
+            return 23.into();
+        }
+        match args.as_slice() {
+            ["install", ..] => {
+                if Path::new("mise.toml").is_file() {
+                    fs::copy("mise.toml", root.join("used-recipe")).unwrap();
+                }
+            }
+            ["exec", "--", "rustup", "which", "cargo"] => {
+                println!("{}", data.join("cargo").display())
+            }
+            ["which", tool] => println!("{}", data.join(tool).display()),
+            _ => panic!("unknown batch command {args:?}"),
+        }
+        return ExitCode::SUCCESS;
+    }
     if let Some(root) = env::var_os("CI_LINK_TEST") {
         return mock_ci_link(Path::new(&root), name.unwrap(), &args);
     }
@@ -152,7 +198,8 @@ fn mock_ci_link(root: &Path, program: &str, args: &[&str]) -> ExitCode {
                 "--output",
                 path,
             ],
-        ) => {
+        )
+        | ("curl", ["-fsSL", _, "-o", path]) => {
             fs::copy(env::current_exe().unwrap(), path).unwrap();
             return env::var("MOCK_CURL_STATUS")
                 .unwrap()
