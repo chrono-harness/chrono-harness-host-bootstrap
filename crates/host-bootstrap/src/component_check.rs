@@ -43,21 +43,14 @@ pub enum Field { Name, Line, Percent, Literal }
 // Only the string and integer positions from Bash's two gettext formats are substituted.
 pub fn diagnostic_field(token: &[u8]) -> (field: Field)
     ensures
-        (field is Name) == (token@ == b"%s"@ || token@ == b"%1$s"@),
-        (field is Line) == (token@ == b"%d"@ || token@ == b"%2$d"@),
-        (field is Percent) == (token@ == b"%%"@),
+        (field is Name) == (token@ == seq![b'%', b's'] || token@ == seq![b'%', b'1', b'$', b's']),
+        (field is Line) == (token@ == seq![b'%', b'd'] || token@ == seq![b'%', b'2', b'$', b'd']),
+        (field is Percent) == (token@ == seq![b'%', b'%']),
         (field is Literal) == (!(field is Name) && !(field is Line) && !(field is Percent)),
 {
-    assert(b"%s"@.len() == 2);
-    assert(b"%d"@.len() == 2);
-    assert(b"%%"@.len() == 2);
-    assert(b"%1$s"@.len() == 4);
-    assert(b"%2$d"@.len() == 4);
-    assert(b"%s"@[1] == b's' && b"%d"@[1] == b'd' && b"%%"@[1] == b'%');
-    assert(b"%1$s"@[1] == b'1' && b"%2$d"@[1] == b'2');
-    if equal_bytes(token, b"%s") || equal_bytes(token, b"%1$s") { Field::Name }
-    else if equal_bytes(token, b"%d") || equal_bytes(token, b"%2$d") { Field::Line }
-    else if equal_bytes(token, b"%%") { Field::Percent }
+    if equal_bytes(token, &[b'%', b's']) || equal_bytes(token, &[b'%', b'1', b'$', b's']) { Field::Name }
+    else if equal_bytes(token, &[b'%', b'd']) || equal_bytes(token, &[b'%', b'2', b'$', b'd']) { Field::Line }
+    else if equal_bytes(token, &[b'%', b'%']) { Field::Percent }
     else { Field::Literal }
 }
 
