@@ -8,6 +8,10 @@
 
 首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓默认安装策略为 `pinned`。固定配方读取 [.config/mise/conf.d/chrono-harness.toml](../.config/mise/conf.d/chrono-harness.toml)。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版，也可以把 `preview` 换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。本仓 CI 用固定组件 Action 提供的 `chrono-host-bootstrap ci-install-tools-v1` 安装检查工具，顺序和组件映射登记在 `.chrono-harness/ci/units.json`。本地 `./check.sh` 通过 jq 读取同一登记。各分支、标签和 detached HEAD 使用相同规则。
 
+独立 CI 安装入口为 `sh .chrono-harness/ci/install.sh`。从其他宿主目录运行时，传入脚本的绝对路径。它在调用方的当前目录安装或更新 15 个链接。启动器从相邻的 `seeds/` 选择固定版本 `v0.1.20-alpha.3` 的 Rust 安装器，可在尚未安装 mise 的宿主上启动。
+
+用 `python3 .chrono-harness/ci/test_install.py -v` 运行原有的两项具名回归。Python 提供 unittest 的选项和展示；两个方法分别把原安装器路径交给相邻的 Rust 测试程序。Rust 源文件是 `crates/host-bootstrap-tests/tests/support/first_install.rs`。在仓库固定的 Rust 工具链上用 `rustc --edition 2024 -C opt-level=s -C strip=symbols -C panic=abort` 编译。macOS arm64 使用本机目标，Linux x86_64 产物使用 `--target x86_64-unknown-linux-musl -C linker=rust-lld`。
+
 开始任务时运行 `mise run harness-setup` 刷新根指南，成功后重新阅读本仓的 `AGENTS.md` 或 `CLAUDE.md`。完整规则和本仓开发步骤见根 [CLAUDE.md](../CLAUDE.md)。
 
 用 `mise exec -- chrono-pr pr-reminders` 查看本地提醒，再运行 `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA` 查询 GitHub。

@@ -731,6 +731,53 @@ fn ci_install_manager_observes_platform_digest_and_external_failures() {
         b"Install mise and run mise trust in the checkout\n"
     );
     assert!(!dir.join("calls").exists());
+    let public = dir.join("public-path");
+    fs::create_dir(&public).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"));
+    command
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", &public)
+        .env("GITHUB_ACTIONS", "true")
+        .env("CHRONO_PUBLIC_SH_ENTRY", "caller/ci/install.sh")
+        .env("RUNNER_TEMP", dir)
+        .env("CI_LINK_TEST", dir)
+        .env("MOCK_SYSTEM", "Linux")
+        .env("MOCK_MACHINE", "x86_64")
+        .args(["ci-install-tools-v1", "existing"]);
+    let missing_uname = command.output().unwrap();
+    let missing_command = |line, name: &str| {
+        if cfg!(target_os = "macos") {
+            format!("caller/ci/install.sh: line {line}: {name}: command not found\n")
+        } else {
+            format!("caller/ci/install.sh: {line}: {name}: not found\n")
+        }
+    };
+    let message = missing_command(25, "uname");
+    assert_eq!(missing_uname.status.code(), Some(1));
+    assert_eq!(
+        missing_uname.stderr,
+        format!("{message}{message}Unsupported runner platform\n").as_bytes()
+    );
+    symlink(fixture, public.join("uname")).unwrap();
+    let missing_temp = command.output().unwrap();
+    assert_eq!(missing_temp.status.code(), Some(127));
+    assert_eq!(
+        missing_temp.stderr,
+        missing_command(28, "mktemp").as_bytes()
+    );
+    let no_setting = command.env_remove("RUNNER_TEMP").output().unwrap();
+    assert_eq!(
+        no_setting.status.code(),
+        Some(if cfg!(target_os = "macos") { 1 } else { 2 })
+    );
+    let expected = if cfg!(target_os = "macos") {
+        "caller/ci/install.sh: line 28: RUNNER_TEMP: unbound variable\n"
+    } else {
+        "caller/ci/install.sh: 28: RUNNER_TEMP: parameter not set\n"
+    };
+    assert_eq!(no_setting.stderr, expected.as_bytes());
+    fs::write(dir.join("calls"), b"").unwrap();
     let unsupported = invoke(true, "Linux", "arm64", "0", "0");
     assert_eq!(unsupported.status.code(), Some(1));
     assert_eq!(unsupported.stderr, b"Unsupported runner platform\n");

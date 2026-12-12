@@ -5,6 +5,10 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+#[path = "../../crates/host-bootstrap-tests/tests/support/first_install.rs"]
+mod original_installation_test;
+
 mod roadmap_lock {
     use super::*;
 
