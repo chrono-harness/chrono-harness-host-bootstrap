@@ -141,7 +141,8 @@
             "crates/host-bootstrap-tests/tests/native_scratch.rs",
             "crates/host-bootstrap-tests/tests/template.rs",
             "crates/host-bootstrap-tests/tests/compiler_query.rs",
-            "crates/host-bootstrap-tests/tests/support/tool.rs"
+            "crates/host-bootstrap-tests/tests/support/tool.rs",
+            "crates/host-bootstrap-tests/tests/../../../.github/workflows/release.yml"
           ]
         },
         {
