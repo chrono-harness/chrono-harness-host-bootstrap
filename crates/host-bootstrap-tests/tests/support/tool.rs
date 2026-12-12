@@ -32,6 +32,8 @@ fn main() -> ExitCode {
         use std::{fs, io::Write};
         let next = fs::read_to_string(&log).unwrap_or_default().lines().count() + 1;
         let row = serde_json::json!({"program":name, "args":arguments,
+            "git":env::var("CHRONO_TEST_GIT").ok(),
+            "path":env::var("PATH").ok(),
             "test_bin":env::var("TEST_BIN").ok(),
             "profile":env::var("PROFILE_BIN").ok(),
             "tmp":env::var_os("TMPDIR").map(std::path::PathBuf::from),
@@ -110,6 +112,17 @@ fn main() -> ExitCode {
             return code.parse::<u8>().unwrap().into();
         }
         match args.first().copied() {
+            Some("compiler-output-v1") => {
+                assert_eq!(
+                    std::io::read_to_string(std::io::stdin()).unwrap(),
+                    "cargo event\n"
+                );
+                println!("{}", env::var("SELECTED_FILE").unwrap());
+            }
+            Some("-cn") => {
+                assert_eq!(&args[1..3], ["--arg", "path"]);
+                println!("{}", serde_json::json!(["/usr/bin/env", args[3]]));
+            }
             Some("build") => println!("cargo event"),
             Some("select-native-cargo-library") => print!("build/lib with spaces\n\n"),
             _ => {}

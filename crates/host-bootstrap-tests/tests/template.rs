@@ -363,6 +363,157 @@ fn component_native_check_keeps_argv_output_and_first_failure() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn native_test_preparation_preserves_build_path_and_checks_selected_binary() {
+    use std::{os::unix::fs::symlink, process::Command};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for tool in [
+        "mkdir",
+        "mktemp",
+        "rm",
+        "cargo",
+        "chrono-host-bootstrap",
+        "chrono-harness",
+        "ln",
+        "jq",
+    ] {
+        symlink(
+            env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+            root.join(tool),
+        )
+        .unwrap();
+    }
+    let mut recipe = json!({
+        "product":"crates/p/Cargo.toml","tests":"crates/t/Cargo.toml","sources":["src/lib.rs"],
+        "lines":{"install":5,"runner":8,"scratch_owner":15,"scratch":16,
+            "format_product":20,"format_tests":23,"build":22,"test":29,"select":39,"sources":41},
+        "temporary":{"root":"native-check","cleanup_line":50}
+    });
+    let run = |recipe: &Value, file: &str, fail: &str| {
+        fs::write(root.join("recipe.json"), recipe.to_string()).unwrap();
+        fs::write(root.join("calls"), "").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"))
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", &root)
+            .env("COMPONENT_CHECK_CALLS", root.join("calls"))
+            .env("SCRATCH_FAILURE", fail)
+            .env("CLEANUP_RESULT", "0")
+            .env("SELECTED_FILE", root.join(file))
+            .args([
+                "component-check-v1",
+                "./check.sh",
+                "3",
+                "recipe.json",
+                "--native",
+            ])
+            .output()
+            .unwrap();
+        let rows: Vec<Value> = fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(
+            rows.last().map(|r| &r["program"]),
+            Some(&json!("rm")),
+            "{output:?}"
+        );
+        (output, rows)
+    };
+    recipe["temporary"]["select_binary"] =
+        json!({"source":"crates/p/src/main.rs","variable":"TEST_BIN","line":29});
+    for (file, fail, expected) in [
+        (
+            "cargo",
+            "chrono-harness",
+            "native release entry was not identified",
+        ),
+        ("recipe.json", "", "native release executable is missing"),
+        ("absent", "", "native release executable is missing"),
+    ] {
+        let (output, rows) = run(&recipe, file, fail);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            output.stderr,
+            format!("E_VERUS_COVERAGE: {expected}\n").as_bytes()
+        );
+        assert_eq!(rows.len(), 7);
+    }
+    let (output, rows) = run(&recipe, "cargo", "");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        rows[5]["args"],
+        json!([
+            "compiler-output-v1",
+            "select-cargo-bin",
+            root.join("crates/p/Cargo.toml"),
+            root.join("crates/p/src/main.rs")
+        ])
+    );
+    for (index, row) in rows.iter().enumerate() {
+        if index == 6 {
+            assert_eq!(row["test_bin"], json!(root.join("cargo")));
+        } else {
+            assert!(row["test_bin"].is_null());
+        }
+    }
+    recipe["temporary"]
+        .as_object_mut()
+        .unwrap()
+        .remove("select_binary");
+    recipe["temporary"]["git_runner"] = json!({"mkdir":27,"link":28,"encode":29});
+    let (output, rows) = run(&recipe, "", "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        output.stderr,
+        b"chrono-test-git is required by filemap tests\n"
+    );
+    assert_eq!(rows.len(), 6);
+    symlink(
+        env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+        root.join("chrono-test-git"),
+    )
+    .unwrap();
+    for (fail, status, count) in [("ln", 17, 8), ("jq", 17, 9), ("", 0, 12)] {
+        let (output, rows) = run(&recipe, "", fail);
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        assert_eq!(rows.len(), count);
+        let bin = root.join("native-check/check.12345678/test-bin");
+        assert_eq!(
+            rows[6]["args"],
+            json!(["-s", root.join("chrono-test-git"), bin.join("git")])
+        );
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row["path"], json!(root));
+            if index >= 5 {
+                assert_eq!(row["git"], json!(root.join("chrono-test-git")));
+            } else {
+                assert!(row["git"].is_null());
+            }
+        }
+        if status == 0 {
+            let runner = json!([
+                "/usr/bin/env",
+                format!("PATH={}:{}", bin.display(), root.display())
+            ]);
+            assert_eq!(
+                rows[8]["args"],
+                json!([
+                    "test",
+                    "--locked",
+                    "--manifest-path",
+                    "crates/t/Cargo.toml",
+                    "--config",
+                    format!("target.'cfg(all())'.runner={runner}")
+                ])
+            );
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::{os::unix::fs::symlink, process::Command};

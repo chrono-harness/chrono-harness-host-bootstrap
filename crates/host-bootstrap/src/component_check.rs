@@ -136,6 +136,38 @@ pub fn accepts_mode(selected: Mode, temporary: bool) -> (ok: bool)
 #[derive(Clone, Copy, Debug)]
 pub enum DirectoryStep { Create, Check, Remove }
 
+#[derive(Clone, Copy)]
+pub enum FixtureStep { Find, Directory, Link, Runner }
+
+pub fn fixture_steps() -> (steps: [FixtureStep;4])
+    ensures steps[0] is Find, steps[1] is Directory, steps[2] is Link, steps[3] is Runner,
+{
+    use self::FixtureStep::*;
+    [Find, Directory, Link, Runner]
+}
+
+pub enum BinarySelection { Missing, Inaccessible, Ready }
+
+pub fn proof_exit(code: u8, report_coverage: bool) -> (status: u8)
+    ensures
+        (status == 0) == (code == 0),
+        !report_coverage ==> status == code,
+        report_coverage && code != 0 ==> status == 1,
+{
+    if report_coverage && code != 0 { 1 } else { code }
+}
+
+pub fn binary_selection(selected: bool, executable: bool) -> (decision: BinarySelection)
+    ensures
+        (decision is Missing) == !selected,
+        (decision is Inaccessible) == (selected && !executable),
+        (decision is Ready) == (selected && executable),
+{
+    if !selected { BinarySelection::Missing }
+    else if !executable { BinarySelection::Inaccessible }
+    else { BinarySelection::Ready }
+}
+
 /// Bash ignores an interrupt delivered only to itself while waiting for a
 /// foreground command. A terminating signal remains pending through cleanup.
 pub fn pending_after_wait(parent: i32, child: Option<i32>) -> (signal: i32)
@@ -313,6 +345,7 @@ pub mod command {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Proof {
+        failure: Option<String>,
         artifact: PathBuf,
         sources: Vec<PathBuf>,
         line: usize,
@@ -323,6 +356,8 @@ pub mod command {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Temporary {
+        git_runner: Option<GitRunner>,
+        select_binary: Option<SelectBinary>,
         root: PathBuf,
         cleanup_line: usize,
         source_signal_line: Option<usize>,
@@ -330,6 +365,22 @@ pub mod command {
         logical_test_binary: Option<(String, String)>,
         #[serde(default)]
         prepend_debug: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct GitRunner {
+        mkdir: usize,
+        link: usize,
+        encode: usize,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SelectBinary {
+        source: PathBuf,
+        variable: String,
+        line: usize,
     }
 
     #[derive(Deserialize)]
@@ -584,6 +635,7 @@ pub mod command {
     }
 
     struct Native<'a> {
+        test_git: &'a mut Option<PathBuf>,
         recipe: &'a Recipe,
         bash3: Option<bool>,
         entry: &'a Entry<'a>,
@@ -600,6 +652,9 @@ pub mod command {
             command
                 .env("TMPDIR", &self.scratch)
                 .env("CARGO_TARGET_DIR", &self.target);
+            if let Some(path) = self.test_git.as_ref() {
+                command.env("CHRONO_TEST_GIT", path);
+            }
             if let Some(consumers) = self
                 .recipe
                 .consumers
@@ -654,6 +709,46 @@ pub mod command {
             )
         }
 
+        fn select_executable(&self, binary: &SelectBinary, test: &mut Command) -> u8 {
+            let select = || -> io::Result<_> {
+                let root = env::current_dir()?;
+                self.child("chrono-harness")
+                    .args(["compiler-output-v1", "select-cargo-bin"])
+                    .arg(root.join(&self.recipe.product))
+                    .arg(root.join(&binary.source))
+                    .stdin(File::open(self.scratch.join("build.jsonl"))?)
+                    .stderr(Stdio::inherit())
+                    .output()
+            };
+            let mut path = match select() {
+                Ok(output) if output.status.success() => Some(output.stdout),
+                Ok(_) => None,
+                Err(e) => {
+                    Site(self.entry, binary.line).launch_error(OsStr::new("chrono-harness"), e);
+                    None
+                }
+            };
+            let selected = path.is_some();
+            let mut bytes = path.take().unwrap_or_default();
+            bytes.truncate(crate::template::command_path_end(&bytes));
+            bytes.retain(|b| *b != 0);
+            let file = OsString::from_vec(bytes);
+            let accessible =
+                rustix::fs::access(Path::new(&file), rustix::fs::Access::EXEC_OK).is_ok();
+            match super::binary_selection(selected, accessible) {
+                super::BinarySelection::Missing => {
+                    coverage("native release entry was not identified")
+                }
+                super::BinarySelection::Inaccessible => {
+                    coverage("native release executable is missing")
+                }
+                super::BinarySelection::Ready => {
+                    test.env(&binary.variable, file);
+                    0
+                }
+            }
+        }
+
         fn test(&mut self) -> u8 {
             let recipe = self.recipe;
             let site = Site(self.entry, recipe.lines.test);
@@ -662,6 +757,23 @@ pub mod command {
                 test.args(["test", "--locked", "--manifest-path"])
                     .arg(&recipe.tests);
                 if let Some(temporary) = &recipe.temporary {
+                    if let Some(binary) = &temporary.select_binary {
+                        let status = self.select_executable(binary, &mut test);
+                        if status != 0 {
+                            return status;
+                        }
+                    }
+                    if let Some(lines) = &temporary.git_runner {
+                        let mut fixture = Fixture {
+                            native: self,
+                            lines,
+                            test: &mut test,
+                        };
+                        let status = execute(&super::fixture_steps(), &mut fixture);
+                        if status != 0 {
+                            return status;
+                        }
+                    }
                     let debug = Path::new(&self.target).join("debug");
                     if let Some((name, program)) = &temporary.test_binary {
                         let physical = fs::canonicalize(&debug).unwrap_or_else(|error| {
@@ -685,6 +797,9 @@ pub mod command {
                 return site.foreground(&mut test, self.bash3, || {
                     let mut text = String::new();
                     if let Some(t) = &recipe.temporary {
+                        if let Some(binary) = &t.select_binary {
+                            text.push_str(&format!(r#"{}="$executable" "#, binary.variable));
+                        }
                         if let Some((key, binary)) = &t.test_binary {
                             text.push_str(&format!(
                                 r#"{key}="$(cd "$CARGO_TARGET_DIR/debug" && pwd -P)/{binary}" "#
@@ -701,6 +816,13 @@ pub mod command {
                         "cargo test --locked --manifest-path {}",
                         recipe.tests.display()
                     ));
+                    if recipe
+                        .temporary
+                        .as_ref()
+                        .is_some_and(|t| t.git_runner.is_some())
+                    {
+                        text.push_str(r#" --config "target.'cfg(all())'.runner=$test_runner""#);
+                    }
                     (site.1, text)
                 });
             };
@@ -820,6 +942,80 @@ pub mod command {
         }
     }
 
+    struct Fixture<'a, 'b> {
+        native: &'a mut Native<'b>,
+        lines: &'a GitRunner,
+        test: &'a mut Command,
+    }
+
+    impl Operations<super::FixtureStep> for Fixture<'_, '_> {
+        fn apply(&mut self, step: super::FixtureStep) -> u8 {
+            use super::FixtureStep::*;
+            let native = &mut self.native;
+            let bin = native.scratch.join("test-bin");
+            let status = match step {
+                Find => {
+                    let Some(path) =
+                        super::super::development::executable(OsStr::new("chrono-test-git"))
+                    else {
+                        eprintln!("chrono-test-git is required by filemap tests");
+                        return 1;
+                    };
+                    self.test.env("CHRONO_TEST_GIT", &path);
+                    *native.test_git = Some(path);
+                    0
+                }
+                Directory => Site(native.entry, self.lines.mkdir).foreground(
+                    native.child("mkdir").arg(&bin),
+                    native.bash3,
+                    || (self.lines.mkdir, r#"mkdir "$scratch/test-bin""#.into()),
+                ),
+                Link => Site(native.entry, self.lines.link).foreground(
+                    native
+                        .child("ln")
+                        .arg("-s")
+                        .arg(native.test_git.as_ref().unwrap())
+                        .arg(bin.join("git")),
+                    native.bash3,
+                    || {
+                        (
+                            self.lines.link,
+                            r#"ln -s "$CHRONO_TEST_GIT" "$scratch/test-bin/git""#.into(),
+                        )
+                    },
+                ),
+                Runner => {
+                    let mut path = OsString::from("PATH=");
+                    path.push(bin);
+                    path.push(":");
+                    path.push(env::var_os("PATH").unwrap_or_default());
+                    let output = native
+                        .child("jq")
+                        .args(["-cn", "--arg", "path"])
+                        .arg(path)
+                        .arg(r#"["/usr/bin/env", $path]"#)
+                        .stdin(Stdio::inherit())
+                        .stderr(Stdio::inherit())
+                        .output();
+                    let mut bytes = match output {
+                        Ok(out) if out.status.success() => out.stdout,
+                        Ok(out) => return status_code(out.status),
+                        Err(error) => {
+                            return Site(native.entry, self.lines.encode)
+                                .launch_error(OsStr::new("jq"), error);
+                        }
+                    };
+                    bytes.truncate(crate::template::command_path_end(&bytes));
+                    let mut value = OsString::from("target.'cfg(all())'.runner=");
+                    value.push(OsString::from_vec(bytes));
+                    self.test.arg("--config").arg(value);
+                    0
+                }
+            };
+            super::stop_after_wait(status, PENDING.load(Ordering::Relaxed))
+        }
+    }
+
     impl Operations<usize> for Native<'_> {
         fn apply(&mut self, index: usize) -> u8 {
             let proof = &self.recipe.proofs[index];
@@ -831,6 +1027,12 @@ pub mod command {
                 self.bash3,
                 || (proof.signal_line, proof.signal_command.clone()),
             );
+            if status != 0 {
+                if let Some(message) = &proof.failure {
+                    coverage(message);
+                }
+            }
+            let status = super::proof_exit(status, proof.failure.is_some());
             super::stop_after_wait(status, PENDING.load(Ordering::Relaxed))
         }
     }
@@ -885,10 +1087,17 @@ pub mod command {
         }
     }
 
-    fn run_native(recipe: &Recipe, entry: &Entry<'_>, scratch: PathBuf, bash3: Option<bool>) -> u8 {
+    fn run_native(
+        recipe: &Recipe,
+        entry: &Entry<'_>,
+        scratch: PathBuf,
+        bash3: Option<bool>,
+        test_git: &mut Option<PathBuf>,
+    ) -> u8 {
         let target =
             nonempty("CARGO_TARGET_DIR").unwrap_or_else(|| scratch.join("cargo").into_os_string());
         let mut native = Native {
+            test_git,
             recipe,
             bash3,
             entry,
@@ -906,6 +1115,7 @@ pub mod command {
     }
 
     struct Directory<'a> {
+        test_git: Option<PathBuf>,
         recipe: &'a Recipe,
         entry: &'a Entry<'a>,
         temporary: &'a Temporary,
@@ -923,6 +1133,7 @@ pub mod command {
                     self.entry,
                     self.scratch.clone(),
                     Some(self.bash3),
+                    &mut self.test_git,
                 ),
                 Remove => {
                     let target = nonempty("CARGO_TARGET_DIR")
@@ -933,6 +1144,7 @@ pub mod command {
                     )
                     .foreground(
                         Command::new("rm")
+                            .envs(self.test_git.iter().map(|p| ("CHRONO_TEST_GIT", p)))
                             .args(["-rf", "--"])
                             .arg(&self.scratch)
                             .env("TMPDIR", &self.scratch)
@@ -1058,6 +1270,7 @@ pub mod command {
                         }
                     };
                     let code = super::in_temporary_directory(&mut Directory {
+                        test_git: None,
                         recipe: &recipe,
                         entry,
                         temporary,
@@ -1082,7 +1295,7 @@ pub mod command {
                     return Site(entry, recipe.lines.scratch)
                         .report(1, "CHRONO_NATIVE_SCRATCH: missing native check directory");
                 };
-                run_native(&recipe, entry, scratch, None)
+                run_native(&recipe, entry, scratch, None, &mut None)
             }
             Mode::Usage => unreachable!(),
         }
