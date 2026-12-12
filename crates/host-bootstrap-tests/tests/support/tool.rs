@@ -43,6 +43,48 @@ fn main() -> ExitCode {
             .unwrap()
             .write_all(format!("{row}\n").as_bytes())
             .unwrap();
+        if let Ok(fail) = env::var("SCRATCH_FAILURE") {
+            if next == 3 && name == Some("cargo") && fail.starts_with("signal/") {
+                let (_, signal, destination) = fail
+                    .split_once('/')
+                    .and_then(|(kind, tail)| tail.split_once('/').map(|(s, d)| (kind, s, d)))
+                    .unwrap();
+                let sig = match signal {
+                    "term" => libc::SIGTERM,
+                    "int" => libc::SIGINT,
+                    _ => panic!("unknown signal"),
+                };
+                fs::write("sender", std::process::id().to_string()).unwrap();
+                // Only the test CLI and its mock share this new process group.
+                unsafe {
+                    let parent = libc::getppid();
+                    assert!(parent > 1 && parent == libc::getpgrp());
+                    let target = match destination {
+                        "parent" => parent,
+                        "group" => -parent,
+                        "child" => libc::getpid(),
+                        _ => panic!("unknown recipient"),
+                    };
+                    assert_eq!(libc::kill(target, sig), 0);
+                }
+            }
+            if name == Some("rm") {
+                assert_eq!(&args[..2], ["-rf", "--"]);
+                return env::var("CLEANUP_RESULT")
+                    .unwrap()
+                    .parse::<u8>()
+                    .unwrap()
+                    .into();
+            }
+            if name == Some(fail.as_str()) {
+                return 17.into();
+            }
+            if name == Some("mktemp") {
+                let scratch = Path::new(args[1]).with_file_name("check.12345678");
+                fs::create_dir_all(&scratch).unwrap();
+                println!("{}", scratch.display());
+            }
+        }
         if name == Some("tee") {
             use std::io::Read;
             let mut data = Vec::new();

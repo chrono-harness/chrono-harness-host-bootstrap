@@ -28,6 +28,7 @@ name = "chrono-host-bootstrap"
 version = "0.1.23"
 dependencies = [
  "hex",
+ "libc",
  "litrs",
  "rustix",
  "serde",
@@ -46,6 +47,7 @@ version = "0.1.0"
 dependencies = [
  "chrono-host-bootstrap",
  "hex",
+ "libc",
  "serde",
  "serde_json",
  "serde_yaml_ng",

@@ -57,18 +57,83 @@ pub fn diagnostic_field(token: &[u8]) -> (field: Field)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step { FormatProduct, FormatTests, Build, Test, SelectLibrary, CheckSources }
 
-pub fn native_steps(logged: bool) -> (steps: [Step; 6])
+pub fn native_steps(build_first: bool) -> (steps: [Step; 6])
     ensures steps[0] is FormatProduct,
-        logged ==> (steps[1] is Build && steps[2] is FormatTests),
-        !logged ==> (steps[1] is FormatTests && steps[2] is Build),
+        build_first ==> (steps[1] is Build && steps[2] is FormatTests),
+        !build_first ==> (steps[1] is FormatTests && steps[2] is Build),
         steps[3] is Test, steps[4] is SelectLibrary, steps[5] is CheckSources,
 {
     use self::Step::*;
-    if logged {
+    if build_first {
         [FormatProduct, Build, FormatTests, Test, SelectLibrary, CheckSources]
     } else {
         [FormatProduct, FormatTests, Build, Test, SelectLibrary, CheckSources]
     }
+}
+
+pub fn accepts_mode(selected: Mode, temporary: bool) -> (ok: bool)
+    ensures ok == (!(selected is Usage) && !(temporary && selected is Native)),
+{
+    match selected {
+        Mode::Usage => false,
+        Mode::Native => !temporary,
+        _ => true,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum DirectoryStep { Create, Check, Remove }
+
+/// Bash ignores an interrupt delivered only to itself while waiting for a
+/// foreground command. A terminating signal remains pending through cleanup.
+pub fn pending_after_wait(parent: i32, child: Option<i32>) -> (signal: i32)
+    ensures
+        parent != 2 ==> signal == parent,
+        parent == 2 && child == Some(2i32) ==> signal == 2,
+        parent == 2 && child != Some(2i32) ==> signal == 0,
+{
+    if parent == 2 && !matches!(child, Some(2)) { 0 } else { parent }
+}
+
+pub fn stop_after_wait(status: u8, pending: i32) -> (code: u8)
+    ensures
+        pending == 0 ==> code == status,
+        pending != 0 ==> code != 0,
+        1 <= pending <= 127 ==> code as int == 128 + pending as int,
+{
+    if pending == 0 { status }
+    else { super::native_policy::shell_exit(None, Some(pending)) }
+}
+
+pub fn trap_line(legacy: bool, end_line: usize) -> (line: usize)
+    ensures line == (if legacy { end_line } else { 1usize }),
+{
+    if legacy { end_line } else { 1 }
+}
+
+pub fn in_temporary_directory<T: super::hosted_setup::Operations<DirectoryStep>>(ops: &mut T) -> (status: u8)
+    ensures ({
+        let start = old(ops).observations().len() as int;
+        let trace = final(ops).observations();
+        &&& trace.take(start) == old(ops).observations()
+        &&& trace.len() > start
+        &&& trace[start].0 is Create
+        &&& if trace[start].1 != 0 {
+            trace.len() == start + 1 && status == trace[start].1
+        } else {
+            &&& trace.len() == start + 3
+            &&& trace[start + 1].0 is Check
+            &&& trace[start + 2].0 is Remove
+            &&& status == (if trace[start + 2].1 == 0 { trace[start + 1].1 }
+                            else { trace[start + 2].1 })
+        }
+    }),
+{
+    let create = ops.apply(DirectoryStep::Create);
+    if create != 0 { return create; }
+    let check = ops.apply(DirectoryStep::Check);
+    let cleanup = ops.apply(DirectoryStep::Remove);
+    pipeline_exit(check, cleanup)
 }
 
 pub fn pipeline_exit(test: u8, tee: u8) -> (out: u8)
@@ -106,7 +171,78 @@ pub mod command {
         },
         path::{Path, PathBuf},
         process::{Command, ExitStatus, Stdio},
+        sync::atomic::{AtomicI32, Ordering},
     };
+
+    // This single-threaded CLI owns the dispositions only for the duration
+    // of --native. Never run cleanup, allocate or print inside the handler.
+    static PENDING: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn remember(signal: i32) {
+        if signal == libc::SIGINT {
+            let _ = PENDING.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
+        } else {
+            PENDING.store(signal, Ordering::Relaxed);
+        }
+    }
+
+    struct Signals(Vec<(i32, libc::sigaction)>);
+
+    impl Signals {
+        fn install() -> io::Result<Self> {
+            let mut saved = Self(Vec::new());
+            for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+                // SAFETY: sigaction writes the previous disposition into old.
+                // Use a new empty mask, leaving inherited ignores unchanged.
+                unsafe {
+                    let mut old = std::mem::zeroed::<libc::sigaction>();
+                    if libc::sigaction(signal, std::ptr::null(), &mut old) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if old.sa_sigaction == libc::SIG_IGN {
+                        continue;
+                    }
+                    let mut handler = std::mem::zeroed::<libc::sigaction>();
+                    handler.sa_sigaction = remember as *const () as libc::sighandler_t;
+                    handler.sa_flags = libc::SA_RESTART;
+                    libc::sigemptyset(&mut handler.sa_mask);
+                    if libc::sigaction(signal, &handler, std::ptr::null_mut()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    saved.0.push((signal, old));
+                }
+            }
+            Ok(saved)
+        }
+
+        fn finish(self, code: u8) -> u8 {
+            drop(self);
+            let signal = PENDING.swap(0, Ordering::Relaxed);
+            if signal != 0 {
+                // SAFETY: the original disposition is restored. Only signal
+                // this process, after the directory removal command has exited.
+                unsafe { libc::raise(signal) };
+            }
+            super::stop_after_wait(code, signal)
+        }
+    }
+
+    impl Drop for Signals {
+        fn drop(&mut self) {
+            for (signal, old) in self.0.drain(..) {
+                // SAFETY: restore the action read for this same signal.
+                unsafe { libc::sigaction(signal, &old, std::ptr::null_mut()) };
+            }
+        }
+    }
+
+    fn observe_child(signal: Option<i32>) {
+        let parent = PENDING.load(Ordering::Relaxed);
+        let next = super::pending_after_wait(parent, signal);
+        if next != parent {
+            let _ = PENDING.compare_exchange(parent, next, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
 
     // Source positions belong to the host whose original Bash diagnostics callers see.
     #[derive(Deserialize)]
@@ -117,6 +253,17 @@ pub mod command {
         sources: Vec<PathBuf>,
         lines: Lines,
         consumers: Option<Consumers>,
+        temporary: Option<Temporary>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Temporary {
+        root: PathBuf,
+        cleanup_line: usize,
+        test_binary: Option<(String, String)>,
+        #[serde(default)]
+        prepend_debug: bool,
     }
 
     #[derive(Deserialize)]
@@ -188,6 +335,37 @@ pub mod command {
 
     struct Site<'a>(&'a Entry<'a>, usize);
 
+    // Bash 3 prints the source command (including unexpanded variables)
+    // and both members of an interrupted foreground pipeline.
+    fn source_check(recipe: &Recipe) -> String {
+        let mut text = r#"chrono-host-bootstrap check-compiler-sources native "$stem""#.to_owned();
+        for path in &recipe.sources {
+            text.push(' ');
+            text.push_str(&path.to_string_lossy());
+        }
+        text
+    }
+
+    fn signal_name(status: ExitStatus) -> Option<(&'static str, i32)> {
+        let signal = status.signal()?;
+        let name = match signal {
+            libc::SIGTERM => "Terminated",
+            libc::SIGHUP => "Hangup",
+            libc::SIGKILL => "Killed",
+            _ => return None,
+        };
+        Some((name, signal))
+    }
+
+    fn pipeline_member(pid: u32, status: ExitStatus) -> String {
+        let label = match signal_name(status) {
+            Some((name, sig)) => format!("{name}: {sig}"),
+            None if status.success() => "Done".to_string(),
+            None => format!("Exit {}", status_code(status)),
+        };
+        format!("{pid:5} {label:23}")
+    }
+
     impl Site<'_> {
         fn report(&self, code: u8, message: impl std::fmt::Display) -> u8 {
             let mut bytes = self.0.name.as_bytes().to_owned();
@@ -233,10 +411,45 @@ pub mod command {
         }
 
         fn run(&self, cmd: &mut Command) -> u8 {
-            match cmd.status() {
-                Ok(status) => status_code(status),
-                Err(error) => self.launch_error(cmd.get_program(), error),
+            self.wait(cmd)
+                .map_or_else(|code| code, |(_, status)| status_code(status))
+        }
+
+        fn wait(&self, cmd: &mut Command) -> Result<(u32, ExitStatus), u8> {
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| self.launch_error(cmd.get_program(), e))?;
+            let status = child.wait().map_err(|e| self.report(1, e))?;
+            Ok((child.id(), status))
+        }
+
+        fn foreground(
+            &self,
+            cmd: &mut Command,
+            bash3: Option<bool>,
+            source: impl FnOnce() -> (usize, String),
+        ) -> u8 {
+            let (pid, status) = match self.wait(cmd) {
+                Ok(observed) => observed,
+                Err(code) => return code,
+            };
+            if let Some(legacy) = bash3 {
+                if cmd.get_program() != "rm" {
+                    observe_child(status.signal());
+                }
+                if let Some((label, _)) = signal_name(status) {
+                    if legacy {
+                        let (line, command) = source();
+                        Site(self.0, line).report(
+                            1,
+                            format_args!("{} {command}", pipeline_member(pid, status)),
+                        );
+                    } else {
+                        eprintln!("{label}");
+                    }
+                }
             }
+            status_code(status)
         }
 
         fn exec(&self, cmd: &mut Command, bash_major: &OsStr) -> u8 {
@@ -303,6 +516,7 @@ pub mod command {
 
     struct Native<'a> {
         recipe: &'a Recipe,
+        bash3: Option<bool>,
         entry: &'a Entry<'a>,
         scratch: PathBuf,
         target: OsString,
@@ -330,10 +544,17 @@ pub mod command {
         }
 
         fn format(&self, manifest: &Path, line: usize) -> u8 {
-            Site(self.entry, line).run(
+            Site(self.entry, line).foreground(
                 self.child("cargo")
                     .args(["fmt", "--check", "--manifest-path"])
                     .arg(manifest),
+                self.bash3,
+                || {
+                    (
+                        line,
+                        format!("cargo fmt --check --manifest-path {}", manifest.display()),
+                    )
+                },
             )
         }
 
@@ -348,7 +569,7 @@ pub mod command {
                     return site.report(1, format_args!("{}: {reason}", path.display()));
                 }
             };
-            site.run(
+            site.foreground(
                 self.child("cargo")
                     .args([
                         "build",
@@ -358,6 +579,8 @@ pub mod command {
                     ])
                     .arg(&self.recipe.product)
                     .stdout(output),
+                self.bash3,
+                || (site.1, r#"cargo build --locked --message-format=json-render-diagnostics --manifest-path "$product" > "$scratch/build.jsonl""#.to_owned()),
             )
         }
 
@@ -365,11 +588,45 @@ pub mod command {
             let recipe = self.recipe;
             let site = Site(self.entry, recipe.lines.test);
             let Some(consumers) = &recipe.consumers else {
-                return site.run(
-                    self.child("cargo")
-                        .args(["test", "--locked", "--manifest-path"])
-                        .arg(&recipe.tests),
-                );
+                let mut test = self.child("cargo");
+                test.args(["test", "--locked", "--manifest-path"])
+                    .arg(&recipe.tests);
+                if let Some(temporary) = &recipe.temporary {
+                    let debug = Path::new(&self.target).join("debug");
+                    if let Some((name, program)) = &temporary.test_binary {
+                        let physical = fs::canonicalize(&debug).unwrap_or_else(|error| {
+                            let detail = error.to_string();
+                            let reason = detail.split(" (os error ").next().unwrap_or(&detail);
+                            site.builtin(1, format_args!("cd: {}: {reason}", debug.display()));
+                            PathBuf::from("/")
+                        });
+                        test.env(name, physical.join(program));
+                    }
+                    if temporary.prepend_debug {
+                        let mut path = debug.into_os_string();
+                        path.push(":");
+                        path.push(env::var_os("PATH").unwrap_or_default());
+                        test.env("PATH", path);
+                    }
+                }
+                return site.foreground(&mut test, self.bash3, || {
+                    let mut text = String::new();
+                    if let Some(t) = &recipe.temporary {
+                        if let Some((key, binary)) = &t.test_binary {
+                            text.push_str(&format!(
+                                r#"{key}="$(cd "$CARGO_TARGET_DIR/debug" && pwd -P)/{binary}" "#
+                            ));
+                        }
+                        if t.prepend_debug {
+                            text.push_str(r#"PATH="$CARGO_TARGET_DIR/debug:$PATH" "#);
+                        }
+                    }
+                    text.push_str(&format!(
+                        "cargo test --locked --manifest-path {}",
+                        recipe.tests.display()
+                    ));
+                    (site.1, text)
+                });
             };
             self.exports_active = !consumers.exports.is_empty();
             let mut test = self.child("cargo");
@@ -403,24 +660,45 @@ pub mod command {
             };
             let cargo = test.stdout(writer).spawn();
             drop(test);
-            let tee_status = site.run(self.child("tee").arg(&log).stdin(reader));
-            let test_status = match cargo {
-                Ok(mut child) => match child.wait() {
-                    Ok(status) => status_code(status),
-                    Err(error) => site.report(1, error),
-                },
-                Err(error) => site.launch_error(OsStr::new("cargo"), error),
+            let tee = site.wait(self.child("tee").arg(&log).stdin(reader));
+            let cargo = match cargo {
+                Ok(mut child) => child
+                    .wait()
+                    .map(|status| (child.id(), status))
+                    .map_err(|e| site.report(1, e)),
+                Err(error) => Err(site.launch_error(OsStr::new("cargo"), error)),
             };
+            if let (Some(legacy), Ok((left, test)), Ok((right, log))) = (self.bash3, cargo, tee) {
+                observe_child(test.signal().or(log.signal()));
+                if signal_name(test).is_some() || signal_name(log).is_some() {
+                    if legacy {
+                        site.report(1, format_args!("{} cargo test --color never --locked --manifest-path {} -- --format pretty\n     {} | tee \"$scratch/tests.log\"",
+                            pipeline_member(left, test), recipe.tests.display(), pipeline_member(right, log)));
+                    } else if let Some((label, _)) = signal_name(log).or_else(|| signal_name(test))
+                    {
+                        eprintln!("{label}");
+                    }
+                }
+            }
+            let test_status = cargo.map_or_else(|code| code, |(_, status)| status_code(status));
+            let tee_status = tee.map_or_else(|code| code, |(_, status)| status_code(status));
             let result = super::pipeline_exit(test_status, tee_status);
             if result != 0 {
                 return result;
             }
             for name in &consumers.required {
-                let found = Site(self.entry, consumers.grep_line).run(
+                let found = Site(self.entry, consumers.grep_line).foreground(
                     self.child("grep")
                         .arg("-Fxq")
                         .arg(format!("test {name} ... ok"))
                         .arg(&log),
+                    self.bash3,
+                    || {
+                        (
+                            consumers.grep_line.saturating_sub(1),
+                            r#"grep -Fxq "test $consumer ... ok" "$scratch/tests.log""#.to_owned(),
+                        )
+                    },
                 );
                 if super::consumer_exit(found) != 0 {
                     return coverage(&format!("{}: {name}", consumers.failure));
@@ -443,7 +721,11 @@ pub mod command {
                 .arg(self.scratch.join("build.jsonl"))
                 .stdin(Stdio::inherit())
                 .stderr(Stdio::inherit());
-            match cmd.output() {
+            let output = cmd.output();
+            if let Ok(result) = &output {
+                observe_child(result.status.signal());
+            }
+            match output {
                 Ok(result) if result.status.success() => {
                     let mut value = result.stdout;
                     value.truncate(crate::template::command_path_end(&value));
@@ -465,18 +747,31 @@ pub mod command {
     impl Operations<Step> for Native<'_> {
         fn apply(&mut self, step: Step) -> u8 {
             let r = self.recipe;
-            match step {
+            let pending = PENDING.load(Ordering::Relaxed);
+            if pending != 0 {
+                return super::stop_after_wait(0, pending);
+            }
+            let status = match step {
                 Step::FormatProduct => self.format(&r.product, r.lines.format_product),
                 Step::FormatTests => self.format(&r.tests, r.lines.format_tests),
                 Step::Build => self.build(),
                 Step::Test => self.test(),
                 Step::SelectLibrary => self.select(),
                 Step::CheckSources => {
-                    let status = Site(self.entry, r.lines.sources).run(
+                    let status = Site(self.entry, r.lines.sources).foreground(
                         self.child("chrono-host-bootstrap")
                             .args(["check-compiler-sources", "native"])
                             .arg(&self.library)
                             .args(&r.sources),
+                        self.bash3,
+                        || {
+                            (
+                                r.temporary
+                                    .as_ref()
+                                    .map_or(r.lines.sources, |t| t.cleanup_line.saturating_sub(1)),
+                                source_check(r),
+                            )
+                        },
                     );
                     if status == 0 {
                         0
@@ -484,7 +779,103 @@ pub mod command {
                         coverage("native library differs from required sources")
                     }
                 }
+            };
+            super::stop_after_wait(status, PENDING.load(Ordering::Relaxed))
+        }
+    }
+
+    fn run_native(recipe: &Recipe, entry: &Entry<'_>, scratch: PathBuf, bash3: Option<bool>) -> u8 {
+        let target =
+            nonempty("CARGO_TARGET_DIR").unwrap_or_else(|| scratch.join("cargo").into_os_string());
+        let mut native = Native {
+            recipe,
+            bash3,
+            entry,
+            scratch,
+            target,
+            library: OsString::new(),
+            exports_active: false,
+        };
+        execute(
+            &native_steps(recipe.consumers.is_some() || recipe.temporary.is_some()),
+            &mut native,
+        )
+    }
+
+    struct Directory<'a> {
+        recipe: &'a Recipe,
+        entry: &'a Entry<'a>,
+        temporary: &'a Temporary,
+        bash3: bool,
+        scratch: PathBuf,
+    }
+
+    impl Operations<super::DirectoryStep> for Directory<'_> {
+        fn apply(&mut self, step: super::DirectoryStep) -> u8 {
+            use super::DirectoryStep::*;
+            match step {
+                Create => self.create(),
+                Check => run_native(
+                    self.recipe,
+                    self.entry,
+                    self.scratch.clone(),
+                    Some(self.bash3),
+                ),
+                Remove => {
+                    let target = nonempty("CARGO_TARGET_DIR")
+                        .unwrap_or_else(|| self.scratch.join("cargo").into_os_string());
+                    Site(
+                        self.entry,
+                        super::trap_line(self.bash3, self.temporary.cleanup_line),
+                    )
+                    .foreground(
+                        Command::new("rm")
+                            .args(["-rf", "--"])
+                            .arg(&self.scratch)
+                            .env("TMPDIR", &self.scratch)
+                            .env("CARGO_TARGET_DIR", target),
+                        Some(self.bash3),
+                        || (self.temporary.cleanup_line, source_check(self.recipe)),
+                    )
+                }
             }
+        }
+    }
+
+    impl Directory<'_> {
+        fn create(&mut self) -> u8 {
+            let Self {
+                recipe,
+                entry,
+                temporary,
+                ..
+            } = *self;
+            let root = match env::current_dir() {
+                Ok(cwd) => cwd.join(&temporary.root),
+                Err(error) => return Site(entry, recipe.lines.scratch_owner).report(1, error),
+            };
+            let status = Site(entry, recipe.lines.scratch_owner)
+                .run(Command::new("mkdir").arg("-p").arg(&root));
+            if status != 0 {
+                return status;
+            }
+            let output = Command::new("mktemp")
+                .arg("-d")
+                .arg(root.join("check.XXXXXXXX"))
+                .stdin(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .output();
+            let mut bytes = match output {
+                Ok(result) if result.status.success() => result.stdout,
+                Ok(result) => return status_code(result.status),
+                Err(error) => {
+                    return Site(entry, recipe.lines.scratch)
+                        .launch_error(OsStr::new("mktemp"), error);
+                }
+            };
+            bytes.truncate(crate::template::command_path_end(&bytes));
+            self.scratch = PathBuf::from(OsString::from_vec(bytes));
+            0
         }
     }
 
@@ -536,6 +927,10 @@ pub mod command {
                 return 1;
             }
         };
+        if !super::accepts_mode(selected, recipe.temporary.is_some()) {
+            eprintln!("usage: ./check.sh [--native]");
+            return 2;
+        }
         match selected {
             Mode::Local => execute(
                 &local_steps(),
@@ -545,34 +940,40 @@ pub mod command {
                     lines: &recipe.lines,
                 },
             ),
-            Mode::Scratch => Site(entry, recipe.lines.scratch_owner).exec(
-                Command::new("chrono-host-bootstrap").args([
-                    "native-scratch",
-                    "run",
-                    "/bin/bash",
-                    "./check.sh",
-                    "--native-in-directory",
-                ]),
-                bash_major,
-            ),
+            Mode::Scratch => {
+                if let Some(temporary) = &recipe.temporary {
+                    let signals = match Signals::install() {
+                        Ok(signals) => signals,
+                        Err(error) => {
+                            return Site(entry, recipe.lines.scratch_owner).report(1, error);
+                        }
+                    };
+                    let code = super::in_temporary_directory(&mut Directory {
+                        recipe: &recipe,
+                        entry,
+                        temporary,
+                        bash3: bash_major == "3",
+                        scratch: PathBuf::new(),
+                    });
+                    return signals.finish(code);
+                }
+                Site(entry, recipe.lines.scratch_owner).exec(
+                    Command::new("chrono-host-bootstrap").args([
+                        "native-scratch",
+                        "run",
+                        "/bin/bash",
+                        "./check.sh",
+                        "--native-in-directory",
+                    ]),
+                    bash_major,
+                )
+            }
             Mode::Native => {
                 let Some(scratch) = nonempty("CHRONO_NATIVE_SCRATCH").map(PathBuf::from) else {
                     return Site(entry, recipe.lines.scratch)
                         .report(1, "CHRONO_NATIVE_SCRATCH: missing native check directory");
                 };
-                let target = nonempty("CARGO_TARGET_DIR")
-                    .unwrap_or_else(|| scratch.join("cargo").into_os_string());
-                execute(
-                    &native_steps(recipe.consumers.is_some()),
-                    &mut Native {
-                        recipe: &recipe,
-                        entry,
-                        scratch,
-                        target,
-                        library: OsString::new(),
-                        exports_active: false,
-                    },
-                )
+                run_native(&recipe, entry, scratch, None)
             }
             Mode::Usage => unreachable!(),
         }
