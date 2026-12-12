@@ -557,6 +557,72 @@ fn component_native_check_keeps_argv_output_and_first_failure() {
             "src/p.rs",
         ],
     ];
+    let mut separate = recipe.clone();
+    separate["inner"] = json!({"path":".chrono-harness/native-check.sh",
+        "missing":"expected the directory allocated by chrono-host-bootstrap",
+        "physical_test_binary":["TEST_BIN","cli"]});
+    fs::write(root.join("recipe.json"), separate.to_string()).unwrap();
+    let rejected = command(&["--native-in-directory"]).output().unwrap();
+    assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+    fs::write(root.join("calls"), "").unwrap();
+    let result = command(&["--native"]).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let row: Value = serde_json::from_slice(&fs::read(root.join("calls")).unwrap()).unwrap();
+    assert_eq!(
+        row["args"],
+        json!([
+            "native-scratch",
+            "run",
+            "/bin/bash",
+            ".chrono-harness/native-check.sh"
+        ])
+    );
+    let inner = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"));
+        cmd.current_dir(root)
+            .env_clear()
+            .env("PATH", &bin)
+            .env("COMPONENT_CHECK_CALLS", root.join("calls"))
+            .args([
+                "component-check-inner-v1",
+                ".chrono-harness/native-check.sh",
+                "3",
+                "recipe.json",
+                "unused",
+            ]);
+        cmd
+    };
+    let missing = inner().output().unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(missing.stderr, b".chrono-harness/native-check.sh: line 17: CHRONO_NATIVE_SCRATCH: expected the directory allocated by chrono-host-bootstrap\n");
+    fs::write(root.join("calls"), "").unwrap();
+    fs::create_dir_all(scratch.join("real target")).unwrap();
+    symlink(scratch.join("real target"), scratch.join("target link")).unwrap();
+    let result = inner()
+        .env("CHRONO_NATIVE_SCRATCH", &scratch)
+        .env("CARGO_TARGET_DIR", scratch.join("target link"))
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let rows: Vec<Value> = fs::read_to_string(root.join("calls"))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[1]["args"][0], "build");
+    assert_eq!(rows[2]["args"][0], "fmt");
+    assert_eq!(
+        rows[3]["test_bin"],
+        json!(
+            scratch
+                .canonicalize()
+                .unwrap()
+                .join("real target/debug/cli")
+        )
+    );
+    assert!(rows[4]["test_bin"].is_null());
+    fs::write(root.join("recipe.json"), recipe.to_string()).unwrap();
     for stop in 0..=6 {
         fs::remove_file(root.join("calls")).unwrap();
         let build = scratch.join("build.jsonl");
@@ -633,6 +699,136 @@ fn component_native_check_keeps_argv_output_and_first_failure() {
     }
     let target = scratch.join("target with space");
     fs::create_dir(&target).unwrap();
+    let physical = root.canonicalize().unwrap();
+    let local = |name: &str| {
+        json!({"source":null,
+        "manifest_path":physical.join(format!("crates/{name}/Cargo.toml"))})
+    };
+    let valid = json!({"packages":[local("p"),{"source":"registry+index"},
+        {"source":"git+ssh://github.com/chrono-harness-x/project"},
+        {"source":"git+https://github.com/ChronoAIProject/chrono-harness-old"}]});
+    let both = json!({"packages":[local("p"),local("t")]});
+    for split in [true, false] {
+        let mut policy = if split {
+            separate.clone()
+        } else {
+            recipe.clone()
+        };
+        policy["dependencies"] = json!({"metadata_line":8,"format_each":split,
+            "source_failure": if split {"native library differs from required sources"}
+                else {"distribution: native library differs from required sources"}});
+        policy["consumers"] = json!({"required":["first","other"],"failure":"missing",
+            "grep_line":31,"color_after_manifest":!split});
+        fs::write(root.join("recipe.json"), policy.to_string()).unwrap();
+        let run = |p: &Value, t: &Value, stop: usize| {
+            fs::write(root.join("calls"), "").unwrap();
+            let mut cmd = if split {
+                inner()
+            } else {
+                command(&["--native-in-directory"])
+            };
+            let out = cmd
+                .env("CHRONO_NATIVE_SCRATCH", &scratch)
+                .env("PRODUCT_METADATA", p.to_string())
+                .env("TEST_METADATA", t.to_string())
+                .env("COMPONENT_CHECK_STOP", stop.to_string())
+                .env("CARGO_NET_OFFLINE", "false")
+                .env("TEE_RESULT", "0")
+                .env("CARGO_RESULT", "0")
+                .output()
+                .unwrap();
+            let calls: Vec<Value> = fs::read_to_string(root.join("calls"))
+                .unwrap()
+                .lines()
+                .map(|row| serde_json::from_str(row).unwrap())
+                .collect();
+            (out, calls)
+        };
+        let (out, rows) = run(if split { &valid } else { &both }, &both, 0);
+        assert!(out.status.success(), "{out:?}");
+        let kinds: Vec<_> = rows
+            .iter()
+            .take(5)
+            .map(|x| x["args"][0].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            if split {
+                ["metadata", "fmt", "metadata", "fmt", "build"]
+            } else {
+                ["metadata", "metadata", "fmt", "fmt", "build"]
+            }
+        );
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row["offline"],
+                if i < (if split { 4 } else { 2 }) {
+                    "false"
+                } else {
+                    "true"
+                }
+            );
+            if split {
+                assert!(row["target"].is_null());
+            } else {
+                assert_eq!(row["target"], json!(scratch.join("cargo")));
+            }
+        }
+        if split {
+            assert_eq!(rows[4]["args"][4], json!(scratch.join("product")));
+            let test = rows.iter().find(|r| r["args"][0] == "test").unwrap();
+            assert_eq!(test["args"][5], json!(scratch.join("tests")));
+            assert_eq!(
+                rows[7]["args"],
+                json!([
+                    "run",
+                    "--quiet",
+                    "--locked",
+                    "--manifest-path",
+                    "crates/p/Cargo.toml",
+                    "--target-dir",
+                    scratch.join("product"),
+                    "--example",
+                    "required_consumers",
+                    "--",
+                    scratch.join("tests.log"),
+                    "first",
+                    "other"
+                ])
+            );
+            let (out, rows) = run(&valid, &both, 8);
+            assert_eq!((out.status.code(), rows.len()), (Some(37), 8));
+            let (out, rows) = run(&both, &both, 0);
+            assert_eq!((out.status.code(), rows.len()), (Some(1), 1));
+            assert_eq!(
+                out.stderr,
+                b"unexpected dependency source in crates/p/Cargo.toml\n"
+            );
+        }
+        for stop in 1..=5 {
+            let (out, rows) = run(&valid, &both, stop);
+            assert_eq!((out.status.code(), rows.len()), (Some(37), stop));
+        }
+        for bad in [
+            local("x"),
+            json!({"source":"sparse+url"}),
+            json!({"source":"git+ssh://GitHub.COM:Chrono-Harness/project"}),
+            json!({"source":"git+https://github.com/ChronoAIProject/chrono-harness.git"}),
+            json!({"source":"git+ssh://github.com/chronoaiProject/chrono-harness"}),
+        ] {
+            let (out, rows) = run(&valid, &json!({"packages":[local("t"),bad]}), 0);
+            assert_eq!(
+                (out.status.code(), rows.len()),
+                (Some(1), if split { 3 } else { 2 })
+            );
+            let expected = if split {
+                "unexpected dependency source in crates/t/Cargo.toml\n"
+            } else {
+                "unexpected source in t dependencies\n"
+            };
+            assert_eq!(out.stderr, expected.as_bytes());
+        }
+    }
     for (cargo, tee, missing, expected) in [
         (17, 0, false, 17),
         (17, 23, false, 23),

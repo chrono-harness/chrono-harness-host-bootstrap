@@ -403,8 +403,11 @@ fn logged(root: &Path, operation: &str) -> Result<u8, String> {
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.as_slice() {
-        [command, entry, bash_major, recipe, rest @ ..] if command == "component-check-v1" => {
+        [command, entry, bash_major, recipe, rest @ ..]
+            if command == "component-check-v1" || command == "component-check-inner-v1" =>
+        {
             return chrono_host_bootstrap::verified_bindings::component_check::command::run(
+                command == "component-check-inner-v1",
                 entry,
                 bash_major,
                 Path::new(recipe),
