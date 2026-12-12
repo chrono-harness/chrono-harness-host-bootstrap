@@ -40,18 +40,56 @@ pub fn failed_exec_code(legacy: bool, missing: bool, searched: bool) -> (status:
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step { FormatProduct, FormatTests, Build, Test, SelectLibrary, CheckSources }
 
-pub fn native_steps(logged: bool) -> (steps: [Step; 6])
+pub fn native_steps(build_first: bool) -> (steps: [Step; 6])
     ensures steps[0] is FormatProduct,
-        logged ==> (steps[1] is Build && steps[2] is FormatTests),
-        !logged ==> (steps[1] is FormatTests && steps[2] is Build),
+        build_first ==> (steps[1] is Build && steps[2] is FormatTests),
+        !build_first ==> (steps[1] is FormatTests && steps[2] is Build),
         steps[3] is Test, steps[4] is SelectLibrary, steps[5] is CheckSources,
 {
     use self::Step::*;
-    if logged {
+    if build_first {
         [FormatProduct, Build, FormatTests, Test, SelectLibrary, CheckSources]
     } else {
         [FormatProduct, FormatTests, Build, Test, SelectLibrary, CheckSources]
     }
+}
+
+pub fn accepts_mode(selected: Mode, temporary: bool) -> (ok: bool)
+    ensures ok == (!(selected is Usage) && !(temporary && selected is Native)),
+{
+    match selected {
+        Mode::Usage => false,
+        Mode::Native => !temporary,
+        _ => true,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum DirectoryStep { Create, Check, Remove }
+
+pub fn in_temporary_directory<T: super::hosted_setup::Operations<DirectoryStep>>(ops: &mut T) -> (status: u8)
+    ensures ({
+        let start = old(ops).observations().len();
+        let trace = final(ops).observations();
+        &&& trace.take(start as int) == old(ops).observations()
+        &&& trace.len() > start
+        &&& trace[start as int].0 is Create
+        &&& if trace[start as int].1 != 0 {
+            trace.len() == start + 1 && status == trace[start as int].1
+        } else {
+            &&& trace.len() == start + 3
+            &&& trace[start + 1].0 is Check
+            &&& trace[start + 2].0 is Remove
+            &&& status == (if trace[start + 2].1 == 0 { trace[start + 1].1 }
+                            else { trace[start + 2].1 })
+        }
+    }),
+{
+    let create = ops.apply(DirectoryStep::Create);
+    if create != 0 { return create; }
+    let check = ops.apply(DirectoryStep::Check);
+    let cleanup = ops.apply(DirectoryStep::Remove);
+    pipeline_exit(check, cleanup)
 }
 
 pub fn pipeline_exit(test: u8, tee: u8) -> (out: u8)
@@ -100,6 +138,17 @@ pub mod command {
         sources: Vec<PathBuf>,
         lines: Lines,
         consumers: Option<Consumers>,
+        temporary: Option<Temporary>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Temporary {
+        root: PathBuf,
+        cleanup_line: usize,
+        test_binary: Option<(String, String)>,
+        #[serde(default)]
+        prepend_debug: bool,
     }
 
     #[derive(Deserialize)]
@@ -291,11 +340,28 @@ pub mod command {
             let recipe = self.recipe;
             let site = Site(self.entry, recipe.lines.test);
             let Some(consumers) = &recipe.consumers else {
-                return site.run(
-                    self.child("cargo")
-                        .args(["test", "--locked", "--manifest-path"])
-                        .arg(&recipe.tests),
-                );
+                let mut test = self.child("cargo");
+                test.args(["test", "--locked", "--manifest-path"])
+                    .arg(&recipe.tests);
+                if let Some(temporary) = &recipe.temporary {
+                    let debug = Path::new(&self.target).join("debug");
+                    if let Some((name, program)) = &temporary.test_binary {
+                        let physical = fs::canonicalize(&debug).unwrap_or_else(|error| {
+                            let detail = error.to_string();
+                            let reason = detail.split(" (os error ").next().unwrap_or(&detail);
+                            site.report(1, format_args!("cd: {}: {reason}", debug.display()));
+                            PathBuf::from("/")
+                        });
+                        test.env(name, physical.join(program));
+                    }
+                    if temporary.prepend_debug {
+                        let mut path = debug.into_os_string();
+                        path.push(":");
+                        path.push(env::var_os("PATH").unwrap_or_default());
+                        test.env("PATH", path);
+                    }
+                }
+                return site.run(&mut test);
             };
             self.exports_active = !consumers.exports.is_empty();
             let mut test = self.child("cargo");
@@ -414,6 +480,88 @@ pub mod command {
         }
     }
 
+    fn run_native(recipe: &Recipe, entry: &OsStr, scratch: PathBuf) -> u8 {
+        let target =
+            nonempty("CARGO_TARGET_DIR").unwrap_or_else(|| scratch.join("cargo").into_os_string());
+        let mut native = Native {
+            recipe,
+            entry,
+            scratch,
+            target,
+            library: OsString::new(),
+            exports_active: false,
+        };
+        execute(
+            &native_steps(recipe.consumers.is_some() || recipe.temporary.is_some()),
+            &mut native,
+        )
+    }
+
+    struct Directory<'a> {
+        recipe: &'a Recipe,
+        entry: &'a OsStr,
+        temporary: &'a Temporary,
+        scratch: PathBuf,
+    }
+
+    impl Operations<super::DirectoryStep> for Directory<'_> {
+        fn apply(&mut self, step: super::DirectoryStep) -> u8 {
+            use super::DirectoryStep::*;
+            match step {
+                Create => self.create(),
+                Check => run_native(self.recipe, self.entry, self.scratch.clone()),
+                Remove => {
+                    let target = nonempty("CARGO_TARGET_DIR")
+                        .unwrap_or_else(|| self.scratch.join("cargo").into_os_string());
+                    Site(self.entry, self.temporary.cleanup_line).run(
+                        Command::new("rm")
+                            .args(["-rf", "--"])
+                            .arg(&self.scratch)
+                            .env("TMPDIR", &self.scratch)
+                            .env("CARGO_TARGET_DIR", target),
+                    )
+                }
+            }
+        }
+    }
+
+    impl Directory<'_> {
+        fn create(&mut self) -> u8 {
+            let Self {
+                recipe,
+                entry,
+                temporary,
+                ..
+            } = *self;
+            let root = match env::current_dir() {
+                Ok(cwd) => cwd.join(&temporary.root),
+                Err(error) => return Site(entry, recipe.lines.scratch_owner).report(1, error),
+            };
+            let status = Site(entry, recipe.lines.scratch_owner)
+                .run(Command::new("mkdir").arg("-p").arg(&root));
+            if status != 0 {
+                return status;
+            }
+            let output = Command::new("mktemp")
+                .arg("-d")
+                .arg(root.join("check.XXXXXXXX"))
+                .stdin(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .output();
+            let mut bytes = match output {
+                Ok(result) if result.status.success() => result.stdout,
+                Ok(result) => return status_code(result.status),
+                Err(error) => {
+                    return Site(entry, recipe.lines.scratch)
+                        .launch_error(OsStr::new("mktemp"), error);
+                }
+            };
+            bytes.truncate(crate::template::command_path_end(&bytes));
+            self.scratch = PathBuf::from(OsString::from_vec(bytes));
+            0
+        }
+    }
+
     pub fn run(entry: &OsStr, bash_major: &OsStr, recipe_path: &Path, args: &[OsString]) -> u8 {
         let selected = mode(
             args.len(),
@@ -433,6 +581,10 @@ pub mod command {
                 return 1;
             }
         };
+        if !super::accepts_mode(selected, recipe.temporary.is_some()) {
+            eprintln!("usage: ./check.sh [--native]");
+            return 2;
+        }
         match selected {
             Mode::Local => execute(
                 &local_steps(),
@@ -442,34 +594,32 @@ pub mod command {
                     lines: &recipe.lines,
                 },
             ),
-            Mode::Scratch => Site(entry, recipe.lines.scratch_owner).exec(
-                Command::new("chrono-host-bootstrap").args([
-                    "native-scratch",
-                    "run",
-                    "/bin/bash",
-                    "./check.sh",
-                    "--native-in-directory",
-                ]),
-                bash_major,
-            ),
+            Mode::Scratch => {
+                if let Some(temporary) = &recipe.temporary {
+                    return super::in_temporary_directory(&mut Directory {
+                        recipe: &recipe,
+                        entry,
+                        temporary,
+                        scratch: PathBuf::new(),
+                    });
+                }
+                Site(entry, recipe.lines.scratch_owner).exec(
+                    Command::new("chrono-host-bootstrap").args([
+                        "native-scratch",
+                        "run",
+                        "/bin/bash",
+                        "./check.sh",
+                        "--native-in-directory",
+                    ]),
+                    bash_major,
+                )
+            }
             Mode::Native => {
                 let Some(scratch) = nonempty("CHRONO_NATIVE_SCRATCH").map(PathBuf::from) else {
                     return Site(entry, recipe.lines.scratch)
                         .report(1, "CHRONO_NATIVE_SCRATCH: missing native check directory");
                 };
-                let target = nonempty("CARGO_TARGET_DIR")
-                    .unwrap_or_else(|| scratch.join("cargo").into_os_string());
-                execute(
-                    &native_steps(recipe.consumers.is_some()),
-                    &mut Native {
-                        recipe: &recipe,
-                        entry,
-                        scratch,
-                        target,
-                        library: OsString::new(),
-                        exports_active: false,
-                    },
-                )
+                run_native(&recipe, entry, scratch)
             }
             Mode::Usage => unreachable!(),
         }

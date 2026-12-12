@@ -43,6 +43,24 @@ fn main() -> ExitCode {
             .unwrap()
             .write_all(format!("{row}\n").as_bytes())
             .unwrap();
+        if let Ok(fail) = env::var("SCRATCH_FAILURE") {
+            if name == Some("rm") {
+                assert_eq!(&args[..2], ["-rf", "--"]);
+                return env::var("CLEANUP_RESULT")
+                    .unwrap()
+                    .parse::<u8>()
+                    .unwrap()
+                    .into();
+            }
+            if name == Some(fail.as_str()) {
+                return 17.into();
+            }
+            if name == Some("mktemp") {
+                let scratch = Path::new(args[1]).with_file_name("check.12345678");
+                fs::create_dir_all(&scratch).unwrap();
+                println!("{}", scratch.display());
+            }
+        }
         if name == Some("tee") {
             use std::io::Read;
             let mut data = Vec::new();
