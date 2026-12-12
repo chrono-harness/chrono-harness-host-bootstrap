@@ -148,6 +148,15 @@ pub fn fixture_steps() -> (steps: [FixtureStep;4])
 
 pub enum BinarySelection { Missing, Inaccessible, Ready }
 
+pub fn proof_exit(code: u8, report_coverage: bool) -> (status: u8)
+    ensures
+        (status == 0) == (code == 0),
+        !report_coverage ==> status == code,
+        report_coverage && code != 0 ==> status == 1,
+{
+    if report_coverage && code != 0 { 1 } else { code }
+}
+
 pub fn binary_selection(selected: bool, executable: bool) -> (decision: BinarySelection)
     ensures
         (decision is Missing) == !selected,
@@ -336,6 +345,7 @@ pub mod command {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Proof {
+        failure: Option<String>,
         artifact: PathBuf,
         sources: Vec<PathBuf>,
         line: usize,
@@ -1017,6 +1027,12 @@ pub mod command {
                 self.bash3,
                 || (proof.signal_line, proof.signal_command.clone()),
             );
+            if status != 0
+                && let Some(message) = &proof.failure
+            {
+                coverage(message);
+            }
+            let status = super::proof_exit(status, proof.failure.is_some());
             super::stop_after_wait(status, PENDING.load(Ordering::Relaxed))
         }
     }
