@@ -17,15 +17,19 @@ unsafe extern "C" {
 
 fn mock(name: &str) {
     let argv: Vec<_> = env::args().skip(1).collect();
+    let scratch = env::current_dir().unwrap().join("scratch");
+    let argument = if name == "mkdir" && argv[0] != "-p" {
+        assert_eq!(Path::new(&argv[0]), scratch.join("test-bin"));
+        "<scratch>/test-bin"
+    } else { &argv[0] };
     let mut calls = fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open("calls")
         .unwrap();
     calls
-        .write_all(format!("{name} {}\n", if name == "tee" { "log" } else { &argv[0] }).as_bytes())
+        .write_all(format!("{name} {argument}\n").as_bytes())
         .unwrap();
-    let scratch = env::current_dir().unwrap().join("scratch");
     if name == "mktemp" {
         fs::create_dir_all(scratch.join("cargo/debug")).unwrap();
         println!("{}", scratch.display());
@@ -37,6 +41,8 @@ fn mock(name: &str) {
     if name == "chrono-host-bootstrap" {
         println!("lib");
     }
+    if name == "chrono-harness" { println!("bin/cargo"); }
+    if name == "jq" { println!("[]"); }
     if name == "tee" {
         let mut input = Vec::new();
         std::io::stdin().read_to_end(&mut input).unwrap();
@@ -91,21 +97,15 @@ fn main() {
     for stage in ["build", "test", "check-compiler-sources", "rm"] {
         cases.push((stage, 15, "child"));
     }
-    let proofs = if recipe.ends_with("judge-ci.json") {
+    let proofs = if recipe.ends_with("judge-filemap.json") {
         &[
-            "verify.ci-collection.rlib",
-            "verify.ci-collection-tests.rlib",
-            "verify.ci-preparation.rlib",
-            "verify.ci-preparation-tests.rlib",
+            "verify.filemap-graph.rlib",
+            "verify.filemap-graph-tests.rlib",
         ][..]
     } else {
         &[
-            "verify.ci-literals.rlib",
-            "verify.ci-downloads.rlib",
-            "verify.ci-inventory.rlib",
-            "verify.ci-downloads-tests.rlib",
-            "verify.ci-literals-tests.rlib",
-            "verify.ci-inventory-tests.rlib",
+            "verify.release-recipe.rlib",
+            "verify.release-recipe-tests.rlib",
         ][..]
     };
     for &proof in proofs {
@@ -136,6 +136,10 @@ fn main() {
                 "mkdir",
                 "mktemp",
                 "cargo",
+                "chrono-harness",
+                "chrono-test-git",
+                "jq",
+                "ln",
                 "rm",
                 "chrono-host-bootstrap",
                 "tee",

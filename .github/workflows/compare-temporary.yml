@@ -1,7 +1,7 @@
 name: Compare native checks and proof inputs
 on:
   push:
-    branches: [fixture/197-proof-inputs]
+    branches: [fixture/200-prepare-native-tests]
 permissions:
   contents: read
 jobs:
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 272fd30c84fdc5ca30bc9d48d5abbcd51171e883
+          ref: 698ff1bf1e153243434b3b60bab7e80ef35488eb
           path: owner
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -23,15 +23,15 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: chrono-harness/chrono-harness-judge-ci
-          ref: e7abb99b0231ecc2b5a2ec4790de2ce8a3939fca
-          path: original-judge-ci
+          repository: chrono-harness/chrono-harness-judge-filemap
+          ref: 6d38041ab536400d572a2abc4fc8e295734f573c
+          path: original-judge-filemap
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: chrono-harness/chrono-harness-ci
-          ref: 99d670c0cd1b64085a851523864eb395df444595
-          path: original-ci
+          repository: chrono-harness/chrono-harness-host-release
+          ref: 8996f87edc61dbc27d5d13adfcb66da33cdd7689
+          path: original-host-release
           persist-credentials: false
       - name: Build the host's check executable and Rust command fixtures
         id: build
@@ -42,16 +42,16 @@ jobs:
           rustc --edition 2024 fixture/qualification/signals.rs -o "$RUNNER_TEMP/signals"
           rustc --edition 2024 fixture/qualification/mock.rs -o "$RUNNER_TEMP/mock"
           rustc --edition 2024 fixture/qualification/compare.rs -o "$RUNNER_TEMP/compare"
-      - name: Compare judge-ci proof input order, failures, signals and cleanup
+      - name: Compare judge-filemap proof input order, failures, signals and cleanup
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          "$RUNNER_TEMP/signals" original-judge-ci/check.sh fixture/qualification/check.sh fixture/qualification/judge-ci.json "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/interrupt-judge-ci" > judge-ci-signals.txt 2> judge-ci-signal-errors.txt
-          "$RUNNER_TEMP/compare" original-judge-ci/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/judge-ci.json "$RUNNER_TEMP/check-judge-ci" > judge-ci-cases.txt 2> judge-ci-errors.txt
-      - name: Compare ci proof input order, failures, signals and cleanup
+          "$RUNNER_TEMP/signals" original-judge-filemap/check.sh fixture/qualification/check.sh fixture/qualification/judge-filemap.json "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/interrupt-judge-filemap" > judge-filemap-signals.txt 2> judge-filemap-signal-errors.txt
+          "$RUNNER_TEMP/compare" original-judge-filemap/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/judge-filemap.json "$RUNNER_TEMP/check-judge-filemap" > judge-filemap-cases.txt 2> judge-filemap-errors.txt
+      - name: Compare host-release proof input order, failures, signals and cleanup
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          "$RUNNER_TEMP/signals" original-ci/check.sh fixture/qualification/check.sh fixture/qualification/ci.json "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/interrupt-ci" > ci-signals.txt 2> ci-signal-errors.txt
-          "$RUNNER_TEMP/compare" original-ci/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/ci.json "$RUNNER_TEMP/check-ci" > ci-cases.txt 2> ci-errors.txt
+          "$RUNNER_TEMP/signals" original-host-release/check.sh fixture/qualification/check.sh fixture/qualification/host-release.json "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/interrupt-host-release" > host-release-signals.txt 2> host-release-signal-errors.txt
+          "$RUNNER_TEMP/compare" original-host-release/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/host-release.json "$RUNNER_TEMP/check-host-release" > host-release-cases.txt 2> host-release-errors.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

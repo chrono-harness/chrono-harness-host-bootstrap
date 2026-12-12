@@ -1,0 +1,109 @@
+{
+  "product": "crates/judge-filemap/Cargo.toml",
+  "tests": "crates/judge-filemap-tests/Cargo.toml",
+  "sources": [
+    "src/lib.rs",
+    "src/strict_json.rs",
+    "src/verified_graph.rs",
+    "src/request.rs",
+    "src/registration.rs",
+    "src/cost_inputs.rs",
+    "src/graph_key.rs",
+    "src/graph.rs",
+    "src/workflow_paths.rs",
+    "src/finding_origin.rs",
+    "src/workflow.rs",
+    "src/registration_environment.rs",
+    "src/records.rs",
+    "src/runtime.rs"
+  ],
+  "lines": {
+    "install": 5,
+    "runner": 8,
+    "scratch_owner": 15,
+    "scratch": 16,
+    "format_product": 20,
+    "format_tests": 23,
+    "build": 22,
+    "test": 31,
+    "select": 38,
+    "sources": 40
+  },
+  "temporary": {
+    "root": ".chrono-harness/state/native-check",
+    "cleanup_line": 69,
+    "source_signal_line": 41,
+    "git_runner": {
+      "mkdir": 28,
+      "link": 29,
+      "encode": 30
+    }
+  },
+  "proofs": [
+    {
+      "artifact": ".chrono-harness/state/filemap-proofs/verify.filemap-graph.rlib",
+      "sources": [
+        "crates/judge-filemap/src/verified_graph.rs",
+        "crates/judge-filemap/src/main.rs",
+        "crates/judge-filemap/src/records.rs",
+        "crates/judge-filemap/src/strict_json.rs",
+        "crates/judge-filemap/src/lib.rs",
+        "crates/judge-filemap/src/workflow.rs",
+        "crates/judge-filemap/src/runtime.rs",
+        "crates/judge-filemap/src/cost_inputs.rs",
+        "crates/judge-filemap/src/registration.rs",
+        "crates/judge-filemap/src/request.rs",
+        "crates/judge-filemap/src/registration_trace.rs",
+        "crates/judge-filemap/src/registration_environment.rs",
+        "crates/judge-filemap/src/finding_origin.rs",
+        "crates/judge-filemap/src/workflow_paths.rs",
+        "crates/judge-filemap/src/graph_key.rs",
+        "crates/judge-filemap/src/classification.rs",
+        "crates/judge-filemap/src/graph.rs"
+      ],
+      "line": 65,
+      "signal_line": 66,
+      "signal_command": "chrono-host-bootstrap check-compiler-sources proof .chrono-harness/state/filemap-proofs/verify.filemap-graph.rlib \"${product_inputs[@]}\"",
+      "failure": "production graph proof has different compiler inputs"
+    },
+    {
+      "artifact": ".chrono-harness/state/filemap-proofs/verify.filemap-graph-tests.rlib",
+      "sources": [
+        "crates/judge-filemap-tests/tests/verified_graph.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/verified_graph.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/main.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/records.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/strict_json.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/lib.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/workflow.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/runtime.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/cost_inputs.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/registration.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/request.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/registration_trace.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/registration_environment.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/finding_origin.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/workflow_paths.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/graph_key.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/classification.rs",
+        "crates/judge-filemap-tests/tests/../../judge-filemap/src/graph.rs",
+        "crates/judge-filemap-tests/tests/support/registration.rs",
+        "crates/judge-filemap-tests/tests/support/runner.rs",
+        "crates/judge-filemap-tests/tests/../../../.chrono-harness/ci/host_adapters.rs",
+        "crates/judge-filemap-tests/tests/../../../check.sh",
+        "crates/judge-filemap-tests/tests/../../../.chrono-harness/ci/../../.config/mise/conf.d/chrono-harness.toml",
+        "crates/judge-filemap-tests/tests/../../../.chrono-harness/ci/../../.config/mise/conf.d/selected-chrono-harness.toml",
+        "crates/judge-filemap-tests/tests/../../../.chrono-harness/ci/install.sh",
+        "crates/judge-filemap-tests/tests/../../../.chrono-harness/ci/../install-tools.sh",
+        "crates/judge-filemap-tests/tests/../../../.chrono-harness/ci/../installer/request.json",
+        "crates/judge-filemap-tests/tests/../../../.chrono-harness/ci/../../.github/roadmap.cjs",
+        "crates/judge-filemap-tests/tests/../../../.chrono-harness/ci/../../.github/workflows/issue-roadmap.yml",
+        "crates/judge-filemap-tests/tests/../../../.chrono-harness/ci/../../.github/workflows/actions.lock"
+      ],
+      "line": 67,
+      "signal_line": 68,
+      "signal_command": "chrono-host-bootstrap check-compiler-sources proof .chrono-harness/state/filemap-proofs/verify.filemap-graph-tests.rlib \"${test_inputs[@]}\"",
+      "failure": "expectation proof has different compiler inputs"
+    }
+  ]
+}

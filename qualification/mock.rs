@@ -14,6 +14,8 @@ fn main() -> ExitCode {
         "CHRONO_TEST_MIXED",
         "CHRONO_TEST_ROUTES",
         "CHRONO_TEST_CI",
+        "CHRONO_TEST_GIT",
+        "CHRONO_HOST_RELEASE_TEST_EXE",
         "PATH",
         "TMPDIR",
         "CARGO_TARGET_DIR",
@@ -46,6 +48,19 @@ fn main() -> ExitCode {
         .parse()
         .unwrap_or_default();
     match (name, first) {
+        ("mkdir", _) if index==6 && case==42 => return 42.into(),
+        ("ln", _) if case==43 => return 43.into(),
+        ("jq", _) if case==44 => return 44.into(),
+        ("jq", _) => println!("[\"/usr/bin/env\",\"{}\"]",argv[3]),
+        ("chrono-harness","compiler-output-v1") => {
+            assert_eq!(std::io::read_to_string(std::io::stdin()).unwrap(),"event\n");
+            match case {
+                45 => return 45.into(),
+                46 => println!("unknown-file"),
+                47 => println!("scratch/build.jsonl"),
+                _ => println!("bin/cargo"),
+            }
+        }
         ("mkdir", _) if case == 7 => return 7.into(),
         ("mktemp", _) if case == 8 => return 8.into(),
         ("mktemp", _) => println!("{}", env::var("SAMPLE").unwrap()),
@@ -89,14 +104,13 @@ fn main() -> ExitCode {
             println!("lib with spaces");
         }
         ("chrono-host-bootstrap", "check-compiler-sources") if case == 16 => return 32.into(),
-        ("chrono-host-bootstrap", "check-compiler-sources") if case >= 34 => {
-            // The native check is call eight. Remove this mock just before
-            // a selected proof, or return a distinct failure on that proof.
+        ("chrono-host-bootstrap", "check-compiler-sources") if (34..38).contains(&case) => {
+            let native=if env::var_os("CHRONO_TEST_GIT").is_some() {11} else {9};
             let proof = (case - 34) / 2;
-            if case % 2 == 0 && index == 8 + proof {
+            if case % 2 == 0 && index == native + proof {
                 fs::remove_file("bin/chrono-host-bootstrap").unwrap();
             }
-            if case % 2 != 0 && index == 9 + proof {
+            if case % 2 != 0 && index == native+1 + proof {
                 return (40 + proof as u8).into();
             }
         }

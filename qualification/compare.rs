@@ -53,6 +53,10 @@ fn observe(root: &Path, source: &Path, case: usize) -> Seen {
         "grep",
         "mkdir",
         "mktemp",
+        "chrono-harness",
+        "chrono-test-git",
+        "jq",
+        "ln",
         "rm",
     ] {
         let p = root.join("bin").join(tool_name);
@@ -64,7 +68,11 @@ fn observe(root: &Path, source: &Path, case: usize) -> Seen {
             || case == 27 && tool_name == "grep"
             || case == 28 && tool_name == "mkdir"
             || case == 29 && tool_name == "mktemp"
-            || case == 30 && tool_name == "rm")
+            || case == 30 && tool_name == "rm"
+            || case == 38 && tool_name == "chrono-harness"
+            || case == 39 && tool_name == "chrono-test-git"
+            || case == 40 && tool_name == "jq"
+            || case == 41 && tool_name == "ln")
         {
             symlink(root.join("mock"), p).unwrap()
         }
@@ -173,18 +181,16 @@ fn main() {
         symlink(t, root.join("bin").join(n)).unwrap();
     }
     let mut failed = 0;
-    let proofs = if recipe.ends_with("judge-ci.json") {
-        4
-    } else {
-        6
-    };
-    for case in 0..(34 + 2 * proofs) {
+    let map = recipe.ends_with("judge-filemap.json");
+    for case in (0..38).chain(if map {39..45} else {38..39}).chain(if map {45..45} else {45..48}) {
         let expected = observe(&root, original, case);
         let got = observe(&root, candidate, case);
-        if case >= 34 {
+        if (34..38).contains(&case) {
             let proof = (case - 34) / 2;
             let exit = expected.status.0.unwrap();
-            if case % 2 == 0 {
+            if map {
+                assert_eq!(exit,1);
+            } else if case % 2 == 0 {
                 assert_ne!(exit, 0);
             } else {
                 assert_eq!(exit, 40 + proof as i32);
@@ -195,6 +201,7 @@ fn main() {
                 String::from_utf8_lossy(&expected.err)
             );
         }
+        if case >= 38 { assert_ne!(expected.status.0,Some(0)); }
         if got != expected {
             failed += 1;
             eprintln!("old {expected:?}\nnew {got:?}");
