@@ -331,6 +331,7 @@ fn component_native_check_keeps_argv_output_and_first_failure() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::{os::unix::fs::symlink, process::Command};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -356,6 +357,7 @@ fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
             .env("COMPONENT_CHECK_CALLS", root.join("calls"))
             .env("SCRATCH_FAILURE", fail)
             .env("CLEANUP_RESULT", cleanup.to_string())
+            .process_group(0)
             .args(["component-check-v1", "./check.sh", "3", "recipe.json", arg])
             .output()
             .unwrap()
@@ -391,6 +393,35 @@ fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
             assert_eq!(rows[3]["args"][0], "build");
             assert_eq!(rows[4]["args"][0], "fmt");
         }
+    }
+    for (target, signal, exit, count, diagnostic) in [
+        ("signal/term/parent", Some(15), None, 4, false),
+        ("signal/term/group", Some(15), None, 4, true),
+        ("signal/term/child", None, Some(143), 4, true),
+        ("signal/int/parent", None, Some(0), 9, false),
+        ("signal/int/group", Some(2), None, 4, false),
+        ("signal/int/child", None, Some(130), 4, false),
+    ] {
+        fs::write(root.join("calls"), "").unwrap();
+        let result = run("--native", target, 0);
+        assert_eq!(result.status.signal(), signal, "{target}: {result:?}");
+        assert_eq!(result.status.code(), exit, "{target}: {result:?}");
+        let rows: Vec<Value> = fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        assert_eq!(rows.len(), count, "{target}: {rows:?}");
+        assert_eq!(rows.last().unwrap()["program"], "rm");
+        let expected = if diagnostic {
+            let pid = fs::read_to_string(root.join("sender")).unwrap();
+            format!(
+                "./check.sh: line 20: {pid:>5} Terminated: 15          cargo fmt --check --manifest-path crates/p/Cargo.toml\n"
+            )
+        } else {
+            String::new()
+        };
+        assert_eq!(result.stderr, expected.as_bytes(), "{target}: {result:?}");
     }
 }
 

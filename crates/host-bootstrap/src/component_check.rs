@@ -67,6 +67,27 @@ pub fn accepts_mode(selected: Mode, temporary: bool) -> (ok: bool)
 #[derive(Clone, Copy, Debug)]
 pub enum DirectoryStep { Create, Check, Remove }
 
+/// Bash ignores an interrupt delivered only to itself while waiting for a
+/// foreground command. A terminating signal remains pending through cleanup.
+pub fn pending_after_wait(parent: i32, child: Option<i32>) -> (signal: i32)
+    ensures
+        parent != 2 ==> signal == parent,
+        parent == 2 && child == Some(2i32) ==> signal == 2,
+        parent == 2 && child != Some(2i32) ==> signal == 0,
+{
+    if parent == 2 && !matches!(child, Some(2)) { 0 } else { parent }
+}
+
+pub fn stop_after_wait(status: u8, pending: i32) -> (code: u8)
+    ensures
+        pending == 0 ==> code == status,
+        pending != 0 ==> code != 0,
+        1 <= pending <= 127 ==> code as int == 128 + pending as int,
+{
+    if pending == 0 { status }
+    else { super::native_policy::shell_exit(None, Some(pending)) }
+}
+
 pub fn trap_line(legacy: bool, end_line: usize) -> (line: usize)
     ensures line == (if legacy { end_line } else { 1usize }),
 {
@@ -133,7 +154,78 @@ pub mod command {
         },
         path::{Path, PathBuf},
         process::{Command, ExitStatus, Stdio},
+        sync::atomic::{AtomicI32, Ordering},
     };
+
+    // This single-threaded CLI owns the dispositions only for the duration
+    // of --native. Never run cleanup, allocate or print inside the handler.
+    static PENDING: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn remember(signal: i32) {
+        if signal == libc::SIGINT {
+            let _ = PENDING.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
+        } else {
+            PENDING.store(signal, Ordering::Relaxed);
+        }
+    }
+
+    struct Signals(Vec<(i32, libc::sigaction)>);
+
+    impl Signals {
+        fn install() -> io::Result<Self> {
+            let mut saved = Self(Vec::new());
+            for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+                // SAFETY: sigaction writes the previous disposition into old.
+                // Use a new empty mask, leaving inherited ignores unchanged.
+                unsafe {
+                    let mut old = std::mem::zeroed::<libc::sigaction>();
+                    if libc::sigaction(signal, std::ptr::null(), &mut old) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if old.sa_sigaction == libc::SIG_IGN {
+                        continue;
+                    }
+                    let mut handler = std::mem::zeroed::<libc::sigaction>();
+                    handler.sa_sigaction = remember as *const () as libc::sighandler_t;
+                    handler.sa_flags = libc::SA_RESTART;
+                    libc::sigemptyset(&mut handler.sa_mask);
+                    if libc::sigaction(signal, &handler, std::ptr::null_mut()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    saved.0.push((signal, old));
+                }
+            }
+            Ok(saved)
+        }
+
+        fn finish(self, code: u8) -> u8 {
+            drop(self);
+            let signal = PENDING.swap(0, Ordering::Relaxed);
+            if signal != 0 {
+                // SAFETY: the original disposition is restored. Only signal
+                // this process, after the directory removal command has exited.
+                unsafe { libc::raise(signal) };
+            }
+            super::stop_after_wait(code, signal)
+        }
+    }
+
+    impl Drop for Signals {
+        fn drop(&mut self) {
+            for (signal, old) in self.0.drain(..) {
+                // SAFETY: restore the action read for this same signal.
+                unsafe { libc::sigaction(signal, &old, std::ptr::null_mut()) };
+            }
+        }
+    }
+
+    fn observe_child(signal: Option<i32>) {
+        let parent = PENDING.load(Ordering::Relaxed);
+        let next = super::pending_after_wait(parent, signal);
+        if next != parent {
+            let _ = PENDING.compare_exchange(parent, next, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
 
     // Source positions belong to the host whose original Bash diagnostics callers see.
     #[derive(Deserialize)]
@@ -214,10 +306,41 @@ pub mod command {
         }
 
         fn run(&self, cmd: &mut Command) -> u8 {
-            match cmd.status() {
-                Ok(status) => status_code(status),
-                Err(error) => self.launch_error(cmd.get_program(), error),
+            self.foreground(cmd, None)
+        }
+
+        fn foreground(&self, cmd: &mut Command, bash3: Option<bool>) -> u8 {
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(error) => return self.launch_error(cmd.get_program(), error),
+            };
+            let status = match child.wait() {
+                Ok(status) => status,
+                Err(error) => return self.report(1, error),
+            };
+            if let Some(legacy) = bash3 {
+                observe_child(status.signal());
+                if let Some(sig @ (libc::SIGTERM | libc::SIGHUP | libc::SIGKILL)) = status.signal()
+                {
+                    let label = match sig {
+                        libc::SIGTERM => "Terminated",
+                        libc::SIGHUP => "Hangup",
+                        _ => "Killed",
+                    };
+                    if legacy {
+                        let name = format!("{label}: {sig}");
+                        let command = std::iter::once(cmd.get_program())
+                            .chain(cmd.get_args())
+                            .map(OsStr::to_string_lossy)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        self.report(1, format_args!("{:5} {name:23} {command}", child.id()));
+                    } else {
+                        eprintln!("{label}");
+                    }
+                }
             }
+            status_code(status)
         }
 
         fn exec(&self, cmd: &mut Command, bash_major: &OsStr) -> u8 {
@@ -284,6 +407,7 @@ pub mod command {
 
     struct Native<'a> {
         recipe: &'a Recipe,
+        bash3: Option<bool>,
         entry: &'a OsStr,
         scratch: PathBuf,
         target: OsString,
@@ -311,10 +435,11 @@ pub mod command {
         }
 
         fn format(&self, manifest: &Path, line: usize) -> u8 {
-            Site(self.entry, line).run(
+            Site(self.entry, line).foreground(
                 self.child("cargo")
                     .args(["fmt", "--check", "--manifest-path"])
                     .arg(manifest),
+                self.bash3,
             )
         }
 
@@ -329,7 +454,7 @@ pub mod command {
                     return site.report(1, format_args!("{}: {reason}", path.display()));
                 }
             };
-            site.run(
+            site.foreground(
                 self.child("cargo")
                     .args([
                         "build",
@@ -339,6 +464,7 @@ pub mod command {
                     ])
                     .arg(&self.recipe.product)
                     .stdout(output),
+                self.bash3,
             )
         }
 
@@ -367,7 +493,7 @@ pub mod command {
                         test.env("PATH", path);
                     }
                 }
-                return site.run(&mut test);
+                return site.foreground(&mut test, self.bash3);
             };
             self.exports_active = !consumers.exports.is_empty();
             let mut test = self.child("cargo");
@@ -404,7 +530,10 @@ pub mod command {
             let tee_status = site.run(self.child("tee").arg(&log).stdin(reader));
             let test_status = match cargo {
                 Ok(mut child) => match child.wait() {
-                    Ok(status) => status_code(status),
+                    Ok(status) => {
+                        observe_child(status.signal());
+                        status_code(status)
+                    }
                     Err(error) => site.report(1, error),
                 },
                 Err(error) => site.launch_error(OsStr::new("cargo"), error),
@@ -441,7 +570,11 @@ pub mod command {
                 .arg(self.scratch.join("build.jsonl"))
                 .stdin(Stdio::inherit())
                 .stderr(Stdio::inherit());
-            match cmd.output() {
+            let output = cmd.output();
+            if let Ok(result) = &output {
+                observe_child(result.status.signal());
+            }
+            match output {
                 Ok(result) if result.status.success() => {
                     let mut value = result.stdout;
                     value.truncate(crate::template::command_path_end(&value));
@@ -463,18 +596,23 @@ pub mod command {
     impl Operations<Step> for Native<'_> {
         fn apply(&mut self, step: Step) -> u8 {
             let r = self.recipe;
-            match step {
+            let pending = PENDING.load(Ordering::Relaxed);
+            if pending != 0 {
+                return super::stop_after_wait(0, pending);
+            }
+            let status = match step {
                 Step::FormatProduct => self.format(&r.product, r.lines.format_product),
                 Step::FormatTests => self.format(&r.tests, r.lines.format_tests),
                 Step::Build => self.build(),
                 Step::Test => self.test(),
                 Step::SelectLibrary => self.select(),
                 Step::CheckSources => {
-                    let status = Site(self.entry, r.lines.sources).run(
+                    let status = Site(self.entry, r.lines.sources).foreground(
                         self.child("chrono-host-bootstrap")
                             .args(["check-compiler-sources", "native"])
                             .arg(&self.library)
                             .args(&r.sources),
+                        self.bash3,
                     );
                     if status == 0 {
                         0
@@ -482,15 +620,17 @@ pub mod command {
                         coverage("native library differs from required sources")
                     }
                 }
-            }
+            };
+            super::stop_after_wait(status, PENDING.load(Ordering::Relaxed))
         }
     }
 
-    fn run_native(recipe: &Recipe, entry: &OsStr, scratch: PathBuf) -> u8 {
+    fn run_native(recipe: &Recipe, entry: &OsStr, scratch: PathBuf, bash3: Option<bool>) -> u8 {
         let target =
             nonempty("CARGO_TARGET_DIR").unwrap_or_else(|| scratch.join("cargo").into_os_string());
         let mut native = Native {
             recipe,
+            bash3,
             entry,
             scratch,
             target,
@@ -516,7 +656,12 @@ pub mod command {
             use super::DirectoryStep::*;
             match step {
                 Create => self.create(),
-                Check => run_native(self.recipe, self.entry, self.scratch.clone()),
+                Check => run_native(
+                    self.recipe,
+                    self.entry,
+                    self.scratch.clone(),
+                    Some(self.bash3),
+                ),
                 Remove => {
                     let target = nonempty("CARGO_TARGET_DIR")
                         .unwrap_or_else(|| self.scratch.join("cargo").into_os_string());
@@ -607,13 +752,20 @@ pub mod command {
             ),
             Mode::Scratch => {
                 if let Some(temporary) = &recipe.temporary {
-                    return super::in_temporary_directory(&mut Directory {
+                    let signals = match Signals::install() {
+                        Ok(signals) => signals,
+                        Err(error) => {
+                            return Site(entry, recipe.lines.scratch_owner).report(1, error);
+                        }
+                    };
+                    let code = super::in_temporary_directory(&mut Directory {
                         recipe: &recipe,
                         entry,
                         temporary,
                         bash3: bash_major == "3",
                         scratch: PathBuf::new(),
                     });
+                    return signals.finish(code);
                 }
                 Site(entry, recipe.lines.scratch_owner).exec(
                     Command::new("chrono-host-bootstrap").args([
@@ -631,7 +783,7 @@ pub mod command {
                     return Site(entry, recipe.lines.scratch)
                         .report(1, "CHRONO_NATIVE_SCRATCH: missing native check directory");
                 };
-                run_native(&recipe, entry, scratch)
+                run_native(&recipe, entry, scratch, None)
             }
             Mode::Usage => unreachable!(),
         }
