@@ -659,10 +659,111 @@ pub fn ci_install_table(check_storage_and_links: bool) -> String {
 }
 
 /// Publish the links after the caller has selected its local or hosted manager.
+/// Execute the same registered link operation with an existing mise or a
+/// checksum-checked, short-lived manager from the hosted platform recipe.
+#[cfg(not(verus_keep_ghost))]
+pub fn ci_install_tools(tools: &[std::ffi::OsString]) -> Result<u8, String> {
+    with_ci_manager("bootstrap-mise.", None, |manager, _, hosted| {
+        ci_link_tools(manager, tools, hosted)
+    })
+}
+
+/// Resolve the manager and retain its temporary directory throughout the installation.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn with_ci_manager(
+    stage_prefix: &str,
+    data_directory: Option<&std::ffi::OsStr>,
+    install: impl FnOnce(&std::ffi::OsStr, Option<&Path>, bool) -> Result<u8, String>,
+) -> Result<u8, String> {
+    use crate::verified_bindings::{ci_manager, ci_mise_asset, ci_mise_digest};
+    use std::ffi::OsStr;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+
+    let hosted = std::env::var_os("GITHUB_ACTIONS").as_deref() == Some(OsStr::new("true"));
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let available = std::env::split_paths(&paths).any(|dir| {
+        let path = dir.join("mise");
+        path.is_file() && rustix::fs::access(&path, rustix::fs::Access::EXEC_OK).is_ok()
+    });
+    match ci_manager(available, hosted) {
+        "existing" => return install(OsStr::new("mise"), None, hosted),
+        "unavailable" => return Err("Install mise and run mise trust in the checkout".into()),
+        _ => (),
+    }
+
+    let configured = |tool: &str| {
+        let mut cmd = Command::new(tool);
+        if let Some(directory) = data_directory {
+            cmd.env("MISE_DATA_DIR", directory);
+        }
+        cmd
+    };
+    let uname = |option| -> Result<String, String> {
+        let out = configured("uname")
+            .arg(option)
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(|e| e.to_string())?;
+        let end = command_path_end(&out.stdout);
+        Ok(String::from_utf8_lossy(&out.stdout[..end]).into_owned())
+    };
+    let platform = format!("{}/{}", uname("-s")?, uname("-m")?);
+    let asset = ci_mise_asset(&platform).ok_or("Unsupported runner platform")?;
+    let digest = ci_mise_digest(asset).ok_or("Unsupported runner platform")?;
+    let temp = std::env::var_os("RUNNER_TEMP").ok_or("RUNNER_TEMP: parameter not set")?;
+    let stage = tempfile::Builder::new()
+        .prefix(stage_prefix)
+        .rand_bytes(8)
+        .tempdir_in(temp)
+        .map_err(|e| e.to_string())?;
+    let manager = stage.path().join("mise");
+    let url = format!(
+        "https://github.com/jdx/mise/releases/download/v2026.11.12/mise-v2026.11.12-{asset}"
+    );
+    let mut download = configured("curl");
+    if data_directory.is_some() {
+        download.args(["-fsSL", &url, "-o"]);
+    } else {
+        download.args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            &url,
+            "--output",
+        ]);
+    }
+    let curl = download.arg(&manager).status().map_err(|e| e.to_string())?;
+    let code = crate::verified_bindings::native_policy::shell_exit(curl.code(), curl.signal());
+    if code != 0 {
+        return Ok(code);
+    }
+
+    let mut checksum = configured("shasum")
+        .args(["-a", "256", "-c", "-"])
+        .current_dir(stage.path())
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let written = writeln!(checksum.stdin.take().unwrap(), "{digest}  mise");
+    let checked = checksum.wait().map_err(|e| e.to_string())?;
+    let code =
+        crate::verified_bindings::native_policy::shell_exit(checked.code(), checked.signal());
+    if code != 0 {
+        return Ok(code);
+    }
+    written.map_err(|e| e.to_string())?;
+    fs::set_permissions(&manager, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    install(manager.as_os_str(), Some(stage.path()), hosted)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub fn ci_link_tools(
     manager: &std::ffi::OsStr,
     tools: &[std::ffi::OsString],
+    trust_checkout: bool,
 ) -> Result<u8, String> {
     use std::ffi::{OsStr, OsString};
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -721,21 +822,29 @@ pub fn ci_link_tools(
             }
             value
         } else {
-            let which = || {
+            let manager_command = || -> Result<Command, String> {
                 let mut command = Command::new(manager);
-                command.args(["which", name]).stdout(Stdio::piped());
-                command
+                if trust_checkout {
+                    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+                    command.env("MISE_TRUSTED_CONFIG_PATHS", cwd);
+                }
+                Ok(command)
             };
-            let mut found = which()
+            let which = || -> Result<Command, String> {
+                let mut command = manager_command()?;
+                command.args(["which", name]).stdout(Stdio::piped());
+                Ok(command)
+            };
+            let mut found = which()?
                 .stderr(Stdio::null())
                 .output()
                 .map_err(|e| e.to_string())?;
             if !found.status.success() {
-                let status = run(Command::new(manager).args(["install", &format!("http:{name}")]))?;
+                let status = run(manager_command()?.args(["install", &format!("http:{name}")]))?;
                 if status != 0 {
                     return Ok(status);
                 }
-                found = which()
+                found = which()?
                     .stderr(Stdio::inherit())
                     .output()
                     .map_err(|e| e.to_string())?;

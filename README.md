@@ -26,6 +26,8 @@ bootstrap 独立构建。两个 Cargo 项目从本仓和 crates.io 解析源码�
 
 宿主的 CI 已取得本版本的 `chrono-host-bootstrap` 并选定 mise 后，可从检出根运行 `chrono-host-bootstrap ci-link-tools-v1 MISE TOOL[=FIXED_ENV] ...`。工具按参数顺序发布至 `.chrono-harness/bin`。例如 `chrono-host-bootstrap ci-link-tools-v1 mise chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE verus` 在 GitHub Actions 使用固定组件导出的 runner 路径，并从 mise 定位 Verus。其他环境从 mise 定位这两项。查无命令时先安装 `http:TOOL` 再查一次。设置 `GITHUB_PATH` 时，每个已链接命令的父目录逐行追加；命令失败时返回该次状态，保留此前已完成的链接。固定组件 Action 的版本要求和宿主切换见[迁移事项](https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/137)。
 
+同一固定宿主二进制运行 `chrono-host-bootstrap ci-install-tools-v1 TOOL[=FIXED_ENV] ...` 时自行选择 mise。有可执行的 mise 则直接使用。本地缺少时提示安装并退出 1。GitHub Actions 缺少时按上述已登记平台下载固定版本并核对 SHA-256，链接完成或调用失败后回收临时安装目录。运行所需的组件名称与顺序来自宿主传入的参数。
+
 从 GitHub 模板创建的宿主在仓库根目录运行 `chrono-host-bootstrap prepare-template`。程序从声明的 GitHub origin 识别仓库，通过匹配的 Actions 事件或远端 HEAD 取得默认分支，并更新 `.chrono-harness/template-answers.yml` 的两个身份字段。源模板可以通过 `--template-repository OWNER/REPO` 传入其登记身份。在该源仓运行时，程序以当前检出的工作流目标设置答案和 PR 基线。所有平台注册的目标须相同。首次在派生仓本地设置时，程序遍历 `.chrono-harness/config.json` 直接登记或通过平台配置登记的工作流，将与模板原开发分支相同的 `target_branch` 绑定到派生仓默认分支。它保留宿主自选目标。曾绑定过本仓的检出沿用现有登记。设置在写入前读入全部适用工作流，写入失败时恢复本次已更新的绑定。选装 `chrono-pr` 时，从本仓 `pr-policy.json` 生成 `pr.json`。`required_checks` 登记共用检查。模板可用 `additional_required_checks_by_repository` 将完整仓库名映射到额外检查名称数组，例如 `{"owner/template":["Harness setup"]}`。初始化按 origin 匹配仓库名，保留共用检查的顺序并追加适用检查。选装 `chrono-instructions` 时，调用已安装的 `sync-rules`。在 GitHub Actions 中，初始化只生成当前作业使用的 PR 绑定，直接使用提交中的模板答案与规则。成功打印当前仓库和分支并退出 0，输入或命令出错时从 stderr 输出原因并退出 2。
 
 独立宿主先用 `chrono-host-bootstrap select-native-cargo-library <绝对 manifest 路径> <Cargo JSONL 原件>` 从本次 Cargo 构建 stdout 得到 dep-info 主名。Cargo 提供 UTF-8 JSON 和绝对产物路径。选择要求 `reason` 为 `compiler-artifact`、manifest 逐字相同、`target.kind` 恰为 `["lib"]`，且全部匹配记录合计只有一个 `.rmeta` 文件名。重复出现的同一路径也计入歧义。命令完整解码后才判定选择，成功时输出一行主名，读入、解码或选择失败时退出 1 并报告 `E_VERUS_COVERAGE`。主名保留原目录，去掉文件名开头的 `lib`（如果存在）和末尾的 `.rmeta`。
@@ -69,5 +71,7 @@ chrono-host-bootstrap collect-cargo-proof "$scratch" verify-packages "$cargo_ver
 从宿主仓库根运行 `chrono-host-bootstrap native-scratch run PROGRAM [ARG ...]`。程序从环境变量 `CHRONO_NATIVE_SCRATCH` 读取专属的绝对目录，路径位于 `target/native-checks/`。成功退出时释放本次目录；失败时保留到宿主设定的窗口。标准错误在启动子程序前给出目录，需长期留存的数据请在窗口内转存。外部自选的 Cargo target 仍由调用方管理。
 
 将 `chrono-host-bootstrap native-scratch maintain 86400` 登记为宿主的维护操作，可在最后写入或失败满 24 小时且最后一个持锁进程结束后清理。参数是正整数，以秒为单位。工具核对 Git 索引和 HEAD，保留跟踪路径，以及身份不符的目录。下一次成功处理该目录的维护轮次会回收符合条件的材料。
+
+发行文件 `chrono-native-maintain-<platform>` 供 runner 的旧工作树在未安装工具的定时环境内直接启动。它接受原维护入口的保留秒数，调用与 `native-scratch maintain-legacy` 相同的旧目录维护实现。宿主在调用这一步成功后，再用已有的分配器链接维护新格式目录。
 
 在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `mise exec -- chrono-spec list host-bootstrap` 浏览本仓条款。[本产品规范](spec/catalog.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)

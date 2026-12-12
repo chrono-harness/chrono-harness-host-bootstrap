@@ -4,8 +4,8 @@
   "enforcement": "enabled",
   "runner": {
     "path": ".chrono-harness/bin/chrono-harness",
-    "version": "0.1.34",
-    "sha256": "1c63f1509d28d6752075f26d714cd2c15f547969f5355b6c128db70d7381f193"
+    "version": "0.1.41",
+    "sha256": "5110fb06bb17dd91c4334e02052e7fa76a3afa231d534cffc39cd34ef8856502"
   },
   "registries": {
     "judges": ".chrono-harness/judges-macos-aarch64.json",
@@ -88,7 +88,7 @@
         "id": "chrono-judge-registration",
         "location": ".chrono-harness/bin/chrono-judge-registration",
         "presence": "present",
-        "sha256": "3e82b04ff778c31a13e5b21ce8f9e9913103e39c49a1f034102e8df00f840397"
+        "sha256": "60cb81c698c06026d675f8dd829ba6d8684d3f10f6b4c5a3aa6411b1dd5dfc1d"
       },
       {
         "id": "chrono-judge-filemap",
@@ -124,13 +124,13 @@
         "id": "chrono-judge-workflow",
         "location": ".chrono-harness/bin/chrono-judge-workflow",
         "presence": "present",
-        "sha256": "fe70031fc55d156e019575c331807ef1620f74546e248178e44ec0ef4387bfc8"
+        "sha256": "7df0cf8e9841eb3f2ffb03d73969b76e41e7159f673c4edec5b12e2ba3ddd2bb"
       },
       {
         "id": "chrono-harness",
         "location": ".chrono-harness/bin/chrono-harness",
         "presence": "present",
-        "sha256": "1c63f1509d28d6752075f26d714cd2c15f547969f5355b6c128db70d7381f193"
+        "sha256": "5110fb06bb17dd91c4334e02052e7fa76a3afa231d534cffc39cd34ef8856502"
       },
       {
         "id": "git-executable",
@@ -160,7 +160,7 @@
         "id": "chrono-ci",
         "location": ".chrono-harness/bin/chrono-ci",
         "presence": "present",
-        "sha256": "f7252e6d2b29bc86944a203795d56f5c4859af31b149501f6a2db0228e534b61"
+        "sha256": "26721a8e2f0de2244fa9830cabbd88c496faa4c3673d7b8d780a7bcda9c02942"
       },
       {
         "id": "chrono-judge-ci",
@@ -246,7 +246,7 @@
         "id": "chrono-host-bootstrap",
         "location": ".chrono-harness/bin/chrono-host-bootstrap",
         "presence": "present",
-        "sha256": "3abc37737e0c3245281666f306367c47e24a62dd7a450311ab505589a4ddd6a9"
+        "sha256": "36e9377fe94fa5af5c69fd32c38f56aca6364e730a26fc0abd65d1c4673bec06"
       },
       {
         "id": "sdk-usr-lib-libsystem-tbd",
@@ -1208,7 +1208,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-judge-registration 0.1.24"
+      "expected_version": "chrono-judge-registration 0.1.29"
     },
     {
       "id": "chrono-judge-filemap",
@@ -1262,7 +1262,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-judge-workflow 0.1.12"
+      "expected_version": "chrono-judge-workflow 0.1.14"
     },
     {
       "id": "chrono-harness",
@@ -1271,7 +1271,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-harness 0.1.34"
+      "expected_version": "chrono-harness 0.1.41"
     },
     {
       "id": "git",
@@ -1316,7 +1316,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-ci 0.1.13"
+      "expected_version": "chrono-ci 0.1.19"
     },
     {
       "id": "chrono-judge-ci",
@@ -1352,7 +1352,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-host-bootstrap 0.1.14"
+      "expected_version": "chrono-host-bootstrap 0.1.18"
     },
     {
       "id": "cargo",

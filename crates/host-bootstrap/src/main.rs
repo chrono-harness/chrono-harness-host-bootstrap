@@ -430,24 +430,17 @@ fn main() -> ExitCode {
                     [action, program, args @ ..] if action == "run" => {
                         chrono_host_bootstrap::native_scratch::run(&root, program, args, git)
                     }
-                    [action, seconds] if action == "maintain" || action == "maintain-legacy" => {
+                    [action, seconds] if action == "maintain-legacy" => {
+                        chrono_host_bootstrap::native_scratch::legacy_cli(&root, seconds, git)
+                    }
+                    [action, seconds] if action == "maintain" => {
                         let seconds = seconds
                             .to_str()
                             .and_then(|v| v.parse().ok())
                             .ok_or_else(|| std::io::Error::other("invalid retention seconds"))?;
-                        if action == "maintain-legacy" {
-                            chrono_host_bootstrap::native_scratch::maintain_legacy(
-                                &root,
-                                seconds,
-                                git,
-                                &mut std::io::stdout().lock(),
-                            )?;
-                        } else {
-                            let removed = chrono_host_bootstrap::native_scratch::maintain(
-                                &root, seconds, git,
-                            )?;
-                            println!("native check directories removed: {removed}");
-                        }
+                        let removed =
+                            chrono_host_bootstrap::native_scratch::maintain(&root, seconds, git)?;
+                        println!("native check directories removed: {removed}");
                         Ok(0)
                     }
                     _ => Err(std::io::Error::other(
@@ -463,8 +456,47 @@ fn main() -> ExitCode {
                 }
             };
         }
+        [command, script] if command == "ci-hosted-delegate-v1" => {
+            return chrono_host_bootstrap::verified_bindings::hosted_setup::delegate(Path::new(
+                script,
+            ))
+            .into();
+        }
+        [command, request]
+            if command == "ci-hosted-setup-v1" || command == "check-installation-v1" =>
+        {
+            use chrono_host_bootstrap::verified_bindings::hosted_setup;
+            let request = Path::new(request);
+            return if command == "ci-hosted-setup-v1" {
+                hosted_setup::bootstrap(request)
+            } else {
+                hosted_setup::check(request)
+            }
+            .into();
+        }
+        [command, request, flags @ ..] if command == "ci-install-batch-v1" => {
+            return match chrono_host_bootstrap::verified_bindings::ci_batch::install(
+                Path::new(request),
+                flags,
+            ) {
+                Ok(code) => code.into(),
+                Err(message) => {
+                    eprintln!("{message}");
+                    1.into()
+                }
+            };
+        }
+        [command, tools @ ..] if command == "ci-install-tools-v1" => {
+            return match chrono_host_bootstrap::template::ci_install_tools(tools) {
+                Ok(code) => code.into(),
+                Err(message) => {
+                    eprintln!("{message}");
+                    1.into()
+                }
+            };
+        }
         [command, manager, tools @ ..] if command == "ci-link-tools-v1" => {
-            return match chrono_host_bootstrap::template::ci_link_tools(manager, tools) {
+            return match chrono_host_bootstrap::template::ci_link_tools(manager, tools, false) {
                 Ok(code) => code.into(),
                 Err(message) => {
                     eprintln!("{message}");

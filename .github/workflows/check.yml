@@ -34,6 +34,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       detection: ${{ steps.detect.outputs.detection }}
+      promotion: ${{ steps.detect.outputs.promotion }}
       unit_bootstrap: ${{ steps.detect.outputs.unit_bootstrap }}
     steps:
       - name: Acquire declared detector source
@@ -54,7 +55,7 @@ jobs:
       - name: Bootstrap registered detector tools
         shell: bash
         run: |
-          '/bin/sh' '.chrono-harness/ci/install.sh'
+          'chrono-host-bootstrap' 'ci-install-tools-v1' 'chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE' 'chrono-worktree=CHRONO_CI_WORKTREE_EXECUTABLE' 'chrono-diagnostics=CHRONO_CI_DIAGNOSTICS_EXECUTABLE' 'chrono-ci=CHRONO_CI_EXECUTABLE' 'chrono-judge-ci=CHRONO_CI_JUDGE_CI_EXECUTABLE' 'chrono-judge-routes=CHRONO_CI_JUDGE_ROUTES_EXECUTABLE' 'chrono-judge-registration=CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE' 'chrono-judge-projects=CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE' 'chrono-judge-filemap=CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE' 'chrono-host-bootstrap=CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE' 'verus' 'chrono-inputs' 'chrono-judge-cost' 'chrono-judge-mixed' 'chrono-judge-workflow'
       - name: Detect required units from fixed Git endpoints
         id: detect
         shell: bash
@@ -93,7 +94,7 @@ jobs:
       - name: Bootstrap registered tools
         shell: bash
         run: |
-          '/bin/sh' '.chrono-harness/ci/install.sh'
+          'chrono-host-bootstrap' 'ci-install-tools-v1' 'chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE' 'chrono-worktree=CHRONO_CI_WORKTREE_EXECUTABLE' 'chrono-diagnostics=CHRONO_CI_DIAGNOSTICS_EXECUTABLE' 'chrono-ci=CHRONO_CI_EXECUTABLE' 'chrono-judge-ci=CHRONO_CI_JUDGE_CI_EXECUTABLE' 'chrono-judge-routes=CHRONO_CI_JUDGE_ROUTES_EXECUTABLE' 'chrono-judge-registration=CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE' 'chrono-judge-projects=CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE' 'chrono-judge-filemap=CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE' 'chrono-host-bootstrap=CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE' 'verus' 'chrono-inputs' 'chrono-judge-cost' 'chrono-judge-mixed' 'chrono-judge-workflow'
       - name: Canonical harness check
         shell: bash
         env:
@@ -135,17 +136,17 @@ jobs:
       - name: Bootstrap registered tools
         shell: bash
         run: |
-          '/bin/sh' '.chrono-harness/ci/install.sh'
+          'chrono-host-bootstrap' 'ci-install-tools-v1' 'chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE' 'chrono-worktree=CHRONO_CI_WORKTREE_EXECUTABLE' 'chrono-diagnostics=CHRONO_CI_DIAGNOSTICS_EXECUTABLE' 'chrono-ci=CHRONO_CI_EXECUTABLE' 'chrono-judge-ci=CHRONO_CI_JUDGE_CI_EXECUTABLE' 'chrono-judge-routes=CHRONO_CI_JUDGE_ROUTES_EXECUTABLE' 'chrono-judge-registration=CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE' 'chrono-judge-projects=CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE' 'chrono-judge-filemap=CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE' 'chrono-host-bootstrap=CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE' 'verus' 'chrono-inputs' 'chrono-judge-cost' 'chrono-judge-mixed' 'chrono-judge-workflow'
       - name: Canonical harness check
         shell: bash
         env:
           CHRONO_CHECK_SOURCE: ci
-          CHRONO_CI_DETECTION: ${{ needs.detect.outputs.detection }}
+          CHRONO_CI_DETECTION: ${{ needs.detect.outputs.promotion || needs.detect.outputs.detection }}
           CHRONO_CI_NEEDS: ${{ toJSON(needs) }}
           CHRONO_WORKFLOW_REVISION: ${{ github.workflow_sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          '.chrono-harness/bin/chrono-harness' 'check' '--collect'
+          '.chrono-harness/bin/chrono-harness' 'check' ${{ needs.detect.outputs.promotion == '' && '--collect' || '' }}
       - name: Preserve actual check evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@v7.0.2
@@ -165,10 +166,12 @@ jobs:
           ref: ${{ inputs.candidate || github.sha }}
           fetch-depth: 0
           persist-credentials: true
+      - name: Install registered Chrono components
+        uses: $/.chrono-harness/ci/fixed-components
       - name: Bootstrap registered tools
         shell: bash
         run: |
-          '/bin/sh' '.chrono-harness/ci/install.sh'
+          'chrono-host-bootstrap' 'ci-install-tools-v1' 'chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE' 'chrono-worktree=CHRONO_CI_WORKTREE_EXECUTABLE' 'chrono-diagnostics=CHRONO_CI_DIAGNOSTICS_EXECUTABLE' 'chrono-ci=CHRONO_CI_EXECUTABLE' 'chrono-judge-ci=CHRONO_CI_JUDGE_CI_EXECUTABLE' 'chrono-judge-routes=CHRONO_CI_JUDGE_ROUTES_EXECUTABLE' 'chrono-judge-registration=CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE' 'chrono-judge-projects=CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE' 'chrono-judge-filemap=CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE' 'chrono-host-bootstrap=CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE' 'verus' 'chrono-inputs' 'chrono-judge-cost' 'chrono-judge-mixed' 'chrono-judge-workflow'
       - name: Canonical harness check
         shell: bash
         env:

@@ -121,6 +121,142 @@ fn tracked(root: &Path, git: &OsStr) -> io::Result<HashSet<OsString>> {
     Ok(protected)
 }
 
+/// Parse the former runner's positional integer and its argparse diagnostics.
+#[cfg(not(verus_keep_ghost))]
+pub fn legacy_cli(root: &Path, argument: &OsStr, git: &OsStr) -> io::Result<u8> {
+    use crate::verified_bindings::development::quoted_arg;
+    const USAGE: &str = "usage: native-check.py [-h] seconds";
+    let text = argument.to_str().unwrap_or("");
+    let help = |option: &str| {
+        option == "-h"
+            || (option.starts_with("--") && option.len() > 2 && "--help".starts_with(option))
+    };
+    let error = |message: &str| {
+        eprintln!("{USAGE}\nnative-check.py: error: {message}");
+        Ok(2)
+    };
+    let (option, inline) = text
+        .split_once('=')
+        .map_or((text, None), |(key, value)| (key, Some(value)));
+    if help(option)
+        || text
+            .strip_prefix('-')
+            .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c == 'h'))
+    {
+        if let Some(value) = inline {
+            return error(&format!(
+                "argument -h/--help: ignored explicit argument {}",
+                quoted_arg(OsStr::new(value))
+            ));
+        }
+        let heading = if cfg!(target_os = "macos") {
+            "optional arguments"
+        } else {
+            "options"
+        };
+        println!(
+            "{USAGE}\n\nCollect native-check Cargo originals and maintain previously allocated check\ndirectories.\n\npositional arguments:\n  seconds\n\n{heading}:\n  -h, --help  show this help message and exit"
+        );
+        return Ok(0);
+    }
+    if let Some(tail) = text.strip_prefix("-h") {
+        return error(&format!(
+            "argument -h/--help: ignored explicit argument {}",
+            quoted_arg(OsStr::new(tail))
+        ));
+    }
+    let negative_number = text.strip_prefix('-').is_some_and(|tail| {
+        let decimal = |part: &str| part.chars().all(|c| legacy_decimal(c).is_some());
+        !tail.is_empty()
+            && (decimal(tail)
+                || tail.split_once('.').is_some_and(|(whole, fraction)| {
+                    !fraction.is_empty() && decimal(whole) && decimal(fraction)
+                }))
+    });
+    if text == "--"
+        || (text.len() > 1 && text.starts_with('-') && !text.contains(' ') && !negative_number)
+    {
+        return error("the following arguments are required: seconds");
+    }
+    let digits = text.trim();
+    let magnitude = digits.strip_prefix(['+', '-']).unwrap_or(digits);
+    let normalized: Vec<u8> = magnitude
+        .chars()
+        .map(|c| {
+            if c == '_' {
+                b'_'
+            } else {
+                legacy_decimal(c).map_or(0, |digit| b'0' + digit)
+            }
+        })
+        .collect();
+    // Ubuntu's deployed Python limits decimal conversions, while the system
+    // interpreter on the configured macOS runner has no default digit limit.
+    let digit_limit = std::env::var("PYTHONINTMAXSTRDIGITS")
+        .ok()
+        .and_then(|limit| limit.parse::<usize>().ok())
+        .unwrap_or(if cfg!(target_os = "linux") { 4300 } else { 0 });
+    let digits_in_input = normalized.iter().filter(|ch| ch.is_ascii_digit()).count();
+    let parsed = if digit_limit != 0 && digits_in_input > digit_limit {
+        None
+    } else {
+        native_policy::retention_magnitude(&normalized)
+    };
+    let Some(value) = parsed else {
+        return error(&format!(
+            "argument seconds: invalid int value: {}",
+            quoted_arg(argument)
+        ));
+    };
+    if value == 0 || digits.starts_with('-') {
+        return error("retention must be positive");
+    }
+    let finite = if digits_in_input < 309 {
+        true
+    } else {
+        let decimal: String = normalized
+            .iter()
+            .filter(|ch| ch.is_ascii_digit())
+            .map(|&ch| char::from(ch))
+            .collect();
+        decimal.parse::<f64>().is_ok_and(|n| n.is_finite())
+    };
+    let completed = sweep_legacy(root, finite.then_some(value), git, &mut io::stdout().lock())?;
+    if !completed {
+        let file = root.join(".chrono-harness/native-check.py");
+        let file = file.display();
+        eprintln!(
+            "Traceback (most recent call last):\n  File \"{file}\", line 82, in <module>\n    maintain(args.seconds)\n  File \"{file}\", line 69, in maintain\n    cutoff = time.time() - seconds"
+        );
+        if cfg!(target_os = "linux") {
+            eprintln!("             ~~~~~~~~~~~~^~~~~~~~~");
+        }
+        eprintln!("OverflowError: int too large to convert to float");
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn legacy_decimal(c: char) -> Option<u8> {
+    use unicode_general_category::{GeneralCategory::DecimalNumber, get_general_category};
+    if c.is_ascii_digit() {
+        return Some(c as u8 - b'0');
+    }
+    if get_general_category(c) != DecimalNumber {
+        return None;
+    }
+    // Unicode stores decimal digits as contiguous groups of ten. Several adjacent
+    // styles share one Nd range, so use the position modulo ten.
+    let mut start = c as u32;
+    while char::from_u32(start - 1)
+        .is_some_and(|prior| get_general_category(prior) == DecimalNumber)
+    {
+        start -= 1;
+    }
+    Some(((c as u32 - start) % 10) as u8)
+}
+
 /// Sweep only the layout used by runner's former allocator, under its directory locks.
 #[cfg(not(verus_keep_ghost))]
 pub fn maintain_legacy(
@@ -129,15 +265,30 @@ pub fn maintain_legacy(
     git: &OsStr,
     output: &mut impl io::Write,
 ) -> io::Result<()> {
-    if seconds == 0 {
+    sweep_legacy(root, Some(seconds), git, output).map(|_| ())
+}
+
+/// None denotes a positive Python integer too large to compute a float cutoff.
+/// The legacy entry reaches that conversion only after acquiring the gate and Git inputs.
+#[cfg(not(verus_keep_ghost))]
+fn sweep_legacy(
+    root: &Path,
+    seconds: Option<u64>,
+    git: &OsStr,
+    output: &mut impl io::Write,
+) -> io::Result<bool> {
+    if seconds == Some(0) {
         return Err(io::Error::other("retention must be positive"));
     }
     let (business, _gate) = match directory(root, false) {
         Ok(value) => value,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(e),
     };
     let protected = tracked(root, git)?;
+    let Some(seconds) = seconds else {
+        return Ok(false);
+    };
     let now = SystemTime::now();
     for entry in fs::read_dir(business)? {
         let entry = entry?;
@@ -173,7 +324,7 @@ pub fn maintain_legacy(
             output.flush()?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(not(verus_keep_ghost))]

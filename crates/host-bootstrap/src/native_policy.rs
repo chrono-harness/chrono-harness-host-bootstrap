@@ -40,6 +40,72 @@ pub fn shell_exit(code: Option<i32>, signal: Option<i32>) -> (exit: u8)
     }
 }
 
+/// A keep interval beyond u64::MAX exceeds every representable positive directory age.
+pub fn retention_digit(prefix: u64, digit: u8) -> (next: u64)
+    requires digit < 10,
+    ensures next as int == if prefix as int * 10 + digit as int <= u64::MAX as int {
+        prefix as int * 10 + digit as int
+    } else { u64::MAX as int },
+{
+    if prefix <= (u64::MAX - digit as u64) / 10 {
+        prefix * 10 + digit as u64
+    } else {
+        u64::MAX
+    }
+}
+
+pub open spec fn retention_prefix(bytes: Seq<u8>) -> Option<(int, bool)>
+    decreases bytes.len(),
+{
+    if bytes.len() == 0 {
+        Some((0int, false))
+    } else {
+        let previous = retention_prefix(bytes.drop_last());
+        let ch = bytes.last();
+        match previous {
+            Some((value, _)) if 48 <= ch <= 57 => {
+                let next = value * 10 + ch as int - 48;
+                Some((if next <= u64::MAX as int { next } else { u64::MAX as int }, true))
+            },
+            Some((value, true)) if ch == 95 => Some((value, false)),
+            _ => None,
+        }
+    }
+}
+
+/// Match nonempty decimal groups separated by a single underscore.
+pub fn retention_magnitude(bytes: &[u8]) -> (result: Option<u64>)
+    ensures
+        result is Some ==> retention_prefix(bytes@) == Some((result.unwrap() as int, true)),
+        result is None ==> !(exists|value: int| retention_prefix(bytes@) == Some((value, true))),
+{
+    let mut i = 0;
+    let mut state: Option<(u64, bool)> = Some((0, false));
+    while i < bytes.len()
+        invariant
+            i <= bytes.len(),
+            match state {
+                Some((v, b)) => retention_prefix(bytes@.take(i as int)) == Some((v as int, b)),
+                None => retention_prefix(bytes@.take(i as int)) == None,
+            },
+        decreases bytes.len() - i,
+    {
+        let ch = bytes[i];
+        proof {
+            assert(bytes@.take(i as int + 1).drop_last() == bytes@.take(i as int));
+            assert(bytes@.take(i as int + 1).last() == ch);
+        }
+        state = match state {
+            Some((v, _)) if 48 <= ch && ch <= 57 => Some((retention_digit(v, ch - 48), true)),
+            Some((v, true)) if ch == 95 => Some((v, false)),
+            _ => None,
+        };
+        i += 1;
+    }
+    proof { assert(bytes@.take(i as int) == bytes@); }
+    match state { Some((v, true)) => Some(v), _ => None }
+}
+
 /// Skip unrelated names and protected Git inputs before opening a candidate.
 pub fn candidate(generated: bool, git_protected: bool) -> (allow: bool)
     ensures allow == (generated && !git_protected),

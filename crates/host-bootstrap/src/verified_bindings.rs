@@ -9,6 +9,10 @@ use vstd::prelude::*;
 pub mod cargo_commands;
 
 #[cfg(verus_keep_ghost)]
+#[path = "bin/chrono-native-maintain.rs"]
+pub mod native_maintain;
+
+#[cfg(verus_keep_ghost)]
 #[path = "compiler.rs"]
 pub mod compiler;
 
@@ -71,6 +75,8 @@ pub mod environment;
 #[cfg(verus_keep_ghost)]
 #[path = "cargo_proofs.rs"]
 pub mod cargo_proofs;
+#[path = "ci_batch.rs"]
+pub mod ci_batch;
 #[path = "development.rs"]
 pub mod development;
 #[cfg(verus_keep_ghost)]
@@ -79,6 +85,8 @@ pub mod execution;
 #[cfg(verus_keep_ghost)]
 #[path = "files.rs"]
 pub mod files;
+#[path = "hosted_setup.rs"]
+pub mod hosted_setup;
 #[cfg(verus_keep_ghost)]
 #[path = "original.rs"]
 pub mod original;

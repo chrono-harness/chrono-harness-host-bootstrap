@@ -86,48 +86,6 @@
       }
     },
     {
-      "path": ".chrono-harness/ci/install.sh",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:host-bootstrap-tests"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": ".chrono-harness/ci/host_adapters.rs",
-            "operation": "verify.deployed-host"
-          }
-        ]
-      }
-    },
-    {
-      "path": ".chrono-harness/ci/test_install.py",
-      "owner": "host",
-      "surface": "test",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:host-bootstrap-tests"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": ".chrono-harness/ci/host_adapters.rs",
-            "operation": "verify.deployed-host"
-          }
-        ]
-      }
-    },
-    {
       "path": ".chrono-harness/ci/units.json",
       "owner": "host",
       "surface": "product",
@@ -1317,6 +1275,31 @@
       }
     },
     {
+      "path": "crates/host-bootstrap/src/bin/chrono-native-maintain.rs",
+      "owner": "host-bootstrap",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:host-bootstrap-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/host-bootstrap/src/verified_bindings.rs",
+            "operation": "verify.bootstrap-bindings"
+          },
+          {
+            "path": "crates/host-bootstrap-tests/tests/verified_bindings.rs",
+            "operation": "verify.bootstrap-bindings-tests"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/host-bootstrap/src/main.rs",
       "owner": "host-bootstrap",
       "surface": "product",
@@ -1643,6 +1626,56 @@
     },
     {
       "path": "crates/host-bootstrap/src/development.rs",
+      "owner": "host-bootstrap",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:host-bootstrap-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/host-bootstrap/src/verified_bindings.rs",
+            "operation": "verify.bootstrap-bindings"
+          },
+          {
+            "path": "crates/host-bootstrap-tests/tests/verified_bindings.rs",
+            "operation": "verify.bootstrap-bindings-tests"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/host-bootstrap/src/hosted_setup.rs",
+      "owner": "host-bootstrap",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:host-bootstrap-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/host-bootstrap/src/verified_bindings.rs",
+            "operation": "verify.bootstrap-bindings"
+          },
+          {
+            "path": "crates/host-bootstrap-tests/tests/verified_bindings.rs",
+            "operation": "verify.bootstrap-bindings-tests"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/host-bootstrap/src/ci_batch.rs",
       "owner": "host-bootstrap",
       "surface": "product",
       "cost": "unmeasured",
