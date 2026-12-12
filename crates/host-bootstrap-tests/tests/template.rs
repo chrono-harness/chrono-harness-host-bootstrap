@@ -98,6 +98,39 @@ fn component_native_check_keeps_argv_output_and_first_failure() {
         missing.stderr,
         b"./check.sh: line 17: CHRONO_NATIVE_SCRATCH: missing native check directory\n"
     );
+    let localized = |arg: &str| {
+        Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"))
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", root.join("empty"))
+            .env("CHRONO_NATIVE_SCRATCH", &scratch)
+            .args([
+                "component-check-v1",
+                "./check %d.sh",
+                "5",
+                "--bash-messages",
+                " ligne ",
+                "%1$s: rang %2$d: ",
+                "commande absente",
+                "%s: introuvable",
+                "recipe.json",
+                arg,
+            ])
+            .output()
+            .unwrap()
+    };
+    let external = localized("--native-in-directory");
+    assert_eq!(external.status.code(), Some(127));
+    assert_eq!(
+        external.stderr,
+        b"./check %d.sh: ligne 20: cargo: commande absente\n"
+    );
+    let exec = localized("--native");
+    assert_eq!(exec.status.code(), Some(127));
+    assert_eq!(
+        exec.stderr,
+        b"./check %d.sh: rang 11: exec: chrono-host-bootstrap: introuvable\n"
+    );
     let lease = command(&["--native"]).output().unwrap();
     assert!(lease.status.success());
     let row: serde_json::Value =
