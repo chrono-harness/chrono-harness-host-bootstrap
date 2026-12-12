@@ -28,6 +28,7 @@ name = "chrono-host-bootstrap"
 version = "0.1.23"
 dependencies = [
  "hex",
+ "libc",
  "litrs",
  "rustix",
  "serde",

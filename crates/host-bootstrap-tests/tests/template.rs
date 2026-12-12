@@ -329,6 +329,103 @@ fn component_native_check_keeps_argv_output_and_first_failure() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::{os::unix::fs::symlink, process::Command};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for tool in ["mkdir", "mktemp", "rm", "cargo", "chrono-host-bootstrap"] {
+        symlink(
+            env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+            root.join(tool),
+        )
+        .unwrap();
+    }
+    let recipe = json!({
+        "product":"crates/p/Cargo.toml","tests":"crates/t/Cargo.toml","sources":["src/lib.rs"],
+        "lines":{"install":5,"runner":8,"scratch_owner":15,"scratch":16,
+            "format_product":20,"format_tests":23,"build":22,"test":24,"select":32,"sources":35},
+        "temporary":{"root":".chrono-harness/state/native-check","cleanup_line":1}
+    });
+    fs::write(root.join("recipe.json"), recipe.to_string()).unwrap();
+    let run = |arg: &str, fail: &str, cleanup: u8| {
+        Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"))
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", &root)
+            .env("COMPONENT_CHECK_CALLS", root.join("calls"))
+            .env("SCRATCH_FAILURE", fail)
+            .env("CLEANUP_RESULT", cleanup.to_string())
+            .process_group(0)
+            .args(["component-check-v1", "./check.sh", "3", "recipe.json", arg])
+            .output()
+            .unwrap()
+    };
+    let internal = run("--native-in-directory", "", 0);
+    assert_eq!(internal.status.code(), Some(2), "{internal:?}");
+    assert_eq!(internal.stderr, b"usage: ./check.sh [--native]\n");
+    let scratch = root.join(".chrono-harness/state/native-check/check.12345678");
+    for (fail, cleanup, status, expected) in [
+        ("mkdir", 29, 17, 1),
+        ("mktemp", 29, 17, 2),
+        ("cargo", 0, 17, 4),
+        ("cargo", 29, 29, 4),
+        ("", 29, 29, 9),
+        ("", 0, 0, 9),
+    ] {
+        fs::write(root.join("calls"), "").unwrap();
+        let result = run("--native", fail, cleanup);
+        assert_eq!(result.status.code(), Some(status), "{result:?}");
+        let rows: Vec<Value> = fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), expected);
+        if expected > 2 {
+            let last = rows.last().unwrap();
+            assert_eq!(last["program"], "rm");
+            assert_eq!(last["args"], json!(["-rf", "--", scratch]));
+            assert_eq!(last["tmp"], json!(scratch));
+        }
+        if expected == 9 {
+            assert_eq!(rows[3]["args"][0], "build");
+            assert_eq!(rows[4]["args"][0], "fmt");
+        }
+    }
+    for (target, signal, exit, count, diagnostic) in [
+        ("signal/term/parent", Some(15), None, 4, false),
+        ("signal/term/group", Some(15), None, 4, true),
+        ("signal/term/child", None, Some(143), 4, true),
+        ("signal/int/parent", None, Some(0), 9, false),
+        ("signal/int/group", Some(2), None, 4, false),
+        ("signal/int/child", None, Some(130), 4, false),
+    ] {
+        fs::write(root.join("calls"), "").unwrap();
+        let result = run("--native", target, 0);
+        assert_eq!(result.status.signal(), signal, "{target}: {result:?}");
+        assert_eq!(result.status.code(), exit, "{target}: {result:?}");
+        let rows: Vec<Value> = fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        assert_eq!(rows.len(), count, "{target}: {rows:?}");
+        assert_eq!(rows.last().unwrap()["program"], "rm");
+        let expected = if diagnostic {
+            let pid = fs::read_to_string(root.join("sender")).unwrap();
+            format!(
+                "./check.sh: line 20: {pid:>5} Terminated: 15          cargo fmt --check --manifest-path crates/p/Cargo.toml\n"
+            )
+        } else {
+            String::new()
+        };
+        assert_eq!(result.stderr, expected.as_bytes(), "{target}: {result:?}");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
 use std::{fs, path::Path};

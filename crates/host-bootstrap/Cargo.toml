@@ -15,6 +15,7 @@ test = false
 bench = false
 
 [dependencies]
+libc = "0.2"
 unicode-general-category = "=1.1.0"
 hex = "0.4"
 serde_yaml_ng = "=0.10.0"
