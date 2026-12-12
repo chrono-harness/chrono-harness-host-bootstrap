@@ -456,6 +456,92 @@ fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
         };
         assert_eq!(result.stderr, expected.as_bytes(), "{target}: {result:?}");
     }
+
+    let mut ordered = recipe.clone();
+    ordered["temporary"]["logical_test_binary"] = json!(["TEST_BIN", "tool"]);
+    ordered["proofs"] = json!([
+        {"artifact":"out/a.rlib","sources":["src/a.rs","src/b.rs"],"line":44,
+            "signal_line":46,"signal_command":"first proof"},
+        {"artifact":"out/b.rlib","sources":["tests/a.rs","tests/../src/a.rs"],"line":47,
+            "signal_line":49,"signal_command":"second proof"}
+    ]);
+    fs::write(root.join("recipe.json"), ordered.to_string()).unwrap();
+    for (stop, expected, proofs, version, failure) in [
+        (8, 1, 0, "3", ""),
+        (9, 37, 1, "3", ""),
+        (10, 37, 2, "3", ""),
+        (0, 0, 2, "3", ""),
+        (0, 1, 0, "3", "disappear"),
+        (0, 127, 0, "5", "disappear"),
+    ] {
+        fs::write(root.join("calls"), "").unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"))
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", &root)
+            .env("COMPONENT_CHECK_CALLS", root.join("calls"))
+            .env("SCRATCH_FAILURE", failure)
+            .env("CLEANUP_RESULT", "0")
+            .env("COMPONENT_CHECK_STOP", stop.to_string())
+            .env("CARGO_TARGET_DIR", "my target/link")
+            .args([
+                "component-check-v1",
+                "./check.sh",
+                version,
+                "recipe.json",
+                "--native",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(expected), "{stop}: {result:?}");
+        if failure == "disappear" {
+            let path = root.join("chrono-host-bootstrap");
+            let message = format!(
+                "./check.sh: line 44: {}: No such file or directory\n",
+                path.display()
+            );
+            assert_eq!(result.stderr, message.as_bytes());
+            symlink(env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"), path).unwrap();
+        }
+        let rows: Vec<Value> = fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 9 + proofs);
+        assert_eq!(rows.last().unwrap()["program"], "rm");
+        for (index, row) in rows.iter().enumerate() {
+            if index == 5 {
+                assert_eq!(row["test_bin"], "my target/link/debug/tool");
+            } else {
+                assert!(row["test_bin"].is_null());
+            }
+        }
+        if proofs > 0 {
+            assert_eq!(
+                rows[8]["args"],
+                json!([
+                    "check-compiler-sources",
+                    "proof",
+                    "out/a.rlib",
+                    "src/a.rs",
+                    "src/b.rs"
+                ])
+            );
+        }
+        if proofs > 1 {
+            assert_eq!(
+                rows[9]["args"],
+                json!([
+                    "check-compiler-sources",
+                    "proof",
+                    "out/b.rlib",
+                    "tests/a.rs",
+                    "tests/../src/a.rs"
+                ])
+            );
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
