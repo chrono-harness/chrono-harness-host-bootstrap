@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: e1173e5d52a3e0de082d469d0aee28adefbf12ca
+          ref: c6a5dcaf7dfa915331fde6ea4a5fef5802417702
           path: owner
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
