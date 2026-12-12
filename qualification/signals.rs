@@ -43,7 +43,9 @@ fn mock(name: &str) {
         fs::write(&argv[0], &input).unwrap();
         std::io::stdout().write_all(&input).unwrap();
     }
-    let stage = if matches!(name, "tee" | "grep" | "rm") {
+    let stage = if argv[0] == "check-compiler-sources" && argv[1] == "proof" {
+        argv[2].rsplit('/').next().unwrap()
+    } else if matches!(name, "tee" | "grep" | "rm") {
         name
     } else {
         &argv[0]
@@ -89,8 +91,25 @@ fn main() {
     for stage in ["build", "test", "check-compiler-sources", "rm"] {
         cases.push((stage, 15, "child"));
     }
-    if recipe.ends_with("judge-cost.json") {
-        cases.extend([("grep", 15, "child"), ("tee", 15, "child")]);
+    let proofs = if recipe.ends_with("judge-ci.json") {
+        &[
+            "verify.ci-collection.rlib",
+            "verify.ci-collection-tests.rlib",
+            "verify.ci-preparation.rlib",
+            "verify.ci-preparation-tests.rlib",
+        ][..]
+    } else {
+        &[
+            "verify.ci-literals.rlib",
+            "verify.ci-downloads.rlib",
+            "verify.ci-inventory.rlib",
+            "verify.ci-downloads-tests.rlib",
+            "verify.ci-literals-tests.rlib",
+            "verify.ci-inventory-tests.rlib",
+        ][..]
+    };
+    for &proof in proofs {
+        cases.push((proof, 15, "child"));
     }
     for (stage, sig, target) in cases {
         let mut observed = Vec::new();

@@ -1,7 +1,7 @@
-name: Compare released check and installer commands for four hosts
+name: Compare released check and installer commands for two proof hosts
 on:
   push:
-    branches: [fixture/193-shared-installers]
+    branches: [fixture/197-shared-installers]
 permissions:
   contents: read
 jobs:
@@ -16,51 +16,27 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: chrono-harness/chrono-harness-judge-cost
-          ref: d730bd06389abeb100c762121ed0b7488d02a329
-          path: original-judge-cost
+          repository: chrono-harness/chrono-harness-judge-ci
+          ref: 9f5cdd17af57b97b14f884c1db89db41cf914559
+          path: original-judge-ci
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: chrono-harness/chrono-harness-judge-mixed
-          ref: afb1e0769774fd6c4a4c60479afa2497c404f48c
-          path: original-judge-mixed
+          repository: chrono-harness/chrono-harness-ci
+          ref: e7b95414437e285f8f636652db4c9929baa9a51e
+          path: original-ci
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: chrono-harness/chrono-harness-judge-routes
-          ref: 370cf744ce331600a07898848e58a105fa2370a0
-          path: original-judge-routes
+          repository: chrono-harness/chrono-harness-judge-ci
+          ref: e7abb99b0231ecc2b5a2ec4790de2ce8a3939fca
+          path: native-judge-ci
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: chrono-harness/chrono-harness-worktree
-          ref: 5fbbf8a59c469ca3130449789949e36561837e64
-          path: original-worktree
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: chrono-harness/chrono-harness-judge-cost
-          ref: ec0d97ed3096100dd55b356ae85e65a36fdc7b7d
-          path: native-judge-cost
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: chrono-harness/chrono-harness-judge-mixed
-          ref: cf0e6f3209f15b7b79df9b9e7b79974cd5123ee8
-          path: native-judge-mixed
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: chrono-harness/chrono-harness-judge-routes
-          ref: 0f7a2105c0d549743e5994f68e790ca3fd919eb1
-          path: native-judge-routes
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: chrono-harness/chrono-harness-worktree
-          ref: 166da122d6bfac7e8745e99302ade9889d6c247b
-          path: native-worktree
+          repository: chrono-harness/chrono-harness-ci
+          ref: 99d670c0cd1b64085a851523864eb395df444595
+          path: native-ci
           persist-credentials: false
       - name: Replay the fixed preview binaries
         shell: bash
@@ -68,31 +44,25 @@ jobs:
           set -eu
           rustup toolchain install 1.95.0 --profile minimal --no-self-update
           case "$RUNNER_OS" in
-            Linux) platform=linux-x86_64; digest=9e52bef4544a1037a833daa0a8cc66ac8baeee228724de8241ea605019a30518 ;;
-            macOS) platform=macos-aarch64; digest=93cc8296af9d75af594dee1e6da0f68db61f7a59e38dd4e1d576d57fa36cbab7 ;;
+            Linux) platform=linux-x86_64; digest=73ad893352ca7efdb3d4014534cb2a3cce6cd8412806473f882b573705e5c55d ;;
+            macOS) platform=macos-aarch64; digest=0575a4f4ca5e147d48dbf30c4a2da19cef65d179fe8f8d0172e9df9a94d6dd6f ;;
           esac
           binary="$RUNNER_TEMP/chrono-host-bootstrap"
-          curl -fsSL "https://github.com/chrono-harness/chrono-harness-host-bootstrap/releases/download/v0.1.24-alpha.1/chrono-host-bootstrap-$platform" -o "$binary"
+          curl -fsSL "https://github.com/chrono-harness/chrono-harness-host-bootstrap/releases/download/v0.1.25-alpha.1/chrono-host-bootstrap-$platform" -o "$binary"
           echo "$digest  $binary" | shasum -a 256 -c -
           chmod 700 "$binary"
           "$binary" --version
-          rustc +1.95.0 --edition 2021 fixture/164/replay.rs -o "$RUNNER_TEMP/replay-164"
-          "$RUNNER_TEMP/replay-164" original-judge-cost/.chrono-harness/ci/install.sh "$binary" fixture/164/judge-cost/component.json fixture/164/judge-cost/install.sh "$RUNNER_TEMP/scenarios-judge-cost" >"$RUNNER_TEMP/judge-cost-cases.txt" 2>"$RUNNER_TEMP/judge-cost-differences.txt"
-          "$RUNNER_TEMP/replay-164" original-judge-mixed/.chrono-harness/ci/install.sh "$binary" fixture/164/judge-mixed/component.json fixture/164/judge-mixed/install.sh "$RUNNER_TEMP/scenarios-judge-mixed" >"$RUNNER_TEMP/judge-mixed-cases.txt" 2>"$RUNNER_TEMP/judge-mixed-differences.txt"
           rustc +1.95.0 --edition 2021 fixture/181/replay.rs -o "$RUNNER_TEMP/replay-181"
-          "$RUNNER_TEMP/replay-181" original-judge-routes/.chrono-harness/ci/install.sh "$binary" fixture/181/judge-routes/component.json fixture/181/judge-routes/install.sh "$RUNNER_TEMP/scenarios-judge-routes" >"$RUNNER_TEMP/judge-routes-cases.txt" 2>"$RUNNER_TEMP/judge-routes-differences.txt"
-          "$RUNNER_TEMP/replay-181" original-worktree/.chrono-harness/ci/install.sh "$binary" fixture/181/worktree/component.json fixture/181/worktree/install.sh "$RUNNER_TEMP/scenarios-worktree" >"$RUNNER_TEMP/worktree-cases.txt" 2>"$RUNNER_TEMP/worktree-differences.txt"
+          "$RUNNER_TEMP/replay-181" original-judge-ci/.chrono-harness/ci/install.sh "$binary" fixture/181/judge-ci/component.json fixture/181/judge-ci/install.sh "$RUNNER_TEMP/scenarios-judge-ci" >"$RUNNER_TEMP/judge-ci-cases.txt" 2>"$RUNNER_TEMP/judge-ci-differences.txt"
+          rustc +1.95.0 --edition 2021 fixture/186/replay.rs -o "$RUNNER_TEMP/replay-186"
+          "$RUNNER_TEMP/replay-186" original-ci/.chrono-harness/ci/install.sh "$binary" fixture/186/ci/component.json fixture/186/ci/install.sh "$RUNNER_TEMP/scenarios-ci" >"$RUNNER_TEMP/ci-cases.txt" 2>"$RUNNER_TEMP/ci-differences.txt"
           rustc +1.95.0 --edition 2024 qualification/signals.rs -o "$RUNNER_TEMP/signals"
           rustc +1.95.0 --edition 2024 qualification/mock.rs -o "$RUNNER_TEMP/mock"
           rustc +1.95.0 --edition 2024 qualification/compare.rs -o "$RUNNER_TEMP/compare"
-          "$RUNNER_TEMP/compare" native-judge-cost/check.sh qualification/check.sh "$binary" "$RUNNER_TEMP/mock" qualification/judge-cost.json "$RUNNER_TEMP/native-check-judge-cost" >"$RUNNER_TEMP/judge-cost-native-cases.txt" 2>"$RUNNER_TEMP/judge-cost-native-differences.txt"
-          "$RUNNER_TEMP/signals" native-judge-cost/check.sh qualification/check.sh qualification/judge-cost.json "$binary" "$RUNNER_TEMP/signals-check-judge-cost" >"$RUNNER_TEMP/judge-cost-signal-cases.txt" 2>"$RUNNER_TEMP/judge-cost-signal-differences.txt"
-          "$RUNNER_TEMP/compare" native-judge-mixed/check.sh qualification/check.sh "$binary" "$RUNNER_TEMP/mock" qualification/judge-mixed.json "$RUNNER_TEMP/native-check-judge-mixed" >"$RUNNER_TEMP/judge-mixed-native-cases.txt" 2>"$RUNNER_TEMP/judge-mixed-native-differences.txt"
-          "$RUNNER_TEMP/signals" native-judge-mixed/check.sh qualification/check.sh qualification/judge-mixed.json "$binary" "$RUNNER_TEMP/signals-check-judge-mixed" >"$RUNNER_TEMP/judge-mixed-signal-cases.txt" 2>"$RUNNER_TEMP/judge-mixed-signal-differences.txt"
-          "$RUNNER_TEMP/compare" native-judge-routes/check.sh qualification/check.sh "$binary" "$RUNNER_TEMP/mock" qualification/judge-routes.json "$RUNNER_TEMP/native-check-judge-routes" >"$RUNNER_TEMP/judge-routes-native-cases.txt" 2>"$RUNNER_TEMP/judge-routes-native-differences.txt"
-          "$RUNNER_TEMP/signals" native-judge-routes/check.sh qualification/check.sh qualification/judge-routes.json "$binary" "$RUNNER_TEMP/signals-check-judge-routes" >"$RUNNER_TEMP/judge-routes-signal-cases.txt" 2>"$RUNNER_TEMP/judge-routes-signal-differences.txt"
-          "$RUNNER_TEMP/compare" native-worktree/check.sh qualification/check.sh "$binary" "$RUNNER_TEMP/mock" qualification/worktree.json "$RUNNER_TEMP/native-check-worktree" >"$RUNNER_TEMP/worktree-native-cases.txt" 2>"$RUNNER_TEMP/worktree-native-differences.txt"
-          "$RUNNER_TEMP/signals" native-worktree/check.sh qualification/check.sh qualification/worktree.json "$binary" "$RUNNER_TEMP/signals-check-worktree" >"$RUNNER_TEMP/worktree-signal-cases.txt" 2>"$RUNNER_TEMP/worktree-signal-differences.txt"
+          "$RUNNER_TEMP/compare" native-judge-ci/check.sh qualification/check.sh "$binary" "$RUNNER_TEMP/mock" qualification/judge-ci.json "$RUNNER_TEMP/native-check-judge-ci" >"$RUNNER_TEMP/judge-ci-native-cases.txt" 2>"$RUNNER_TEMP/judge-ci-native-differences.txt"
+          "$RUNNER_TEMP/signals" native-judge-ci/check.sh qualification/check.sh qualification/judge-ci.json "$binary" "$RUNNER_TEMP/signals-check-judge-ci" >"$RUNNER_TEMP/judge-ci-signal-cases.txt" 2>"$RUNNER_TEMP/judge-ci-signal-differences.txt"
+          "$RUNNER_TEMP/compare" native-ci/check.sh qualification/check.sh "$binary" "$RUNNER_TEMP/mock" qualification/ci.json "$RUNNER_TEMP/native-check-ci" >"$RUNNER_TEMP/ci-native-cases.txt" 2>"$RUNNER_TEMP/ci-native-differences.txt"
+          "$RUNNER_TEMP/signals" native-ci/check.sh qualification/check.sh qualification/ci.json "$binary" "$RUNNER_TEMP/signals-check-ci" >"$RUNNER_TEMP/ci-signal-cases.txt" 2>"$RUNNER_TEMP/ci-signal-differences.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
