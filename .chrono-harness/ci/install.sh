@@ -5,7 +5,7 @@ case "$(/usr/bin/uname -sm)" in
     *) echo 'Unsupported runner platform' >&2; exit 1 ;;
 esac
 case $0 in */*) dir=${0%/*} ;; *) dir=. ;; esac
-exec "$dir/seeds/$asset" ci-install-tools-v1 \
+CHRONO_PUBLIC_SH_ENTRY=$0 exec "$dir/seeds/$asset" ci-install-tools-v1 \
     chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE \
     chrono-worktree=CHRONO_CI_WORKTREE_EXECUTABLE \
     chrono-diagnostics=CHRONO_CI_DIAGNOSTICS_EXECUTABLE \

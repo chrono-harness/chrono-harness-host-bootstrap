@@ -47,6 +47,12 @@ pub fn command_path_end(bytes: &[u8]) -> (end: usize)
 }
 
 /// Select the tracked outputs this invocation may update.
+pub fn missing_command_status(missing: bool, macos: bool) -> (code: u8)
+    ensures code == if missing || !macos {127u8} else {1u8},
+{
+    if missing || !macos {127} else {1}
+}
+
 pub fn source_updates(ci: bool, instructions: bool) -> (writes: (bool, bool))
     ensures writes.0 == !ci, writes.1 == (!ci && instructions),
 {
@@ -668,6 +674,92 @@ pub fn ci_install_tools(tools: &[std::ffi::OsString]) -> Result<u8, String> {
     })
 }
 
+#[cfg(not(verus_keep_ghost))]
+fn entry_message(line: u32, message: &str) -> String {
+    match std::env::var_os("CHRONO_PUBLIC_SH_ENTRY") {
+        Some(path) if cfg!(target_os = "macos") => {
+            format!("{}: line {line}: {message}", Path::new(&path).display())
+        }
+        Some(path) => format!("{}: {line}: {message}", Path::new(&path).display()),
+        None => message.to_owned(),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn entry_output(command: &mut Command, line: u32) -> Result<std::process::Output, String> {
+    use std::os::unix::process::ExitStatusExt;
+    match command.output() {
+        Ok(output) => Ok(output),
+        Err(e)
+            if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some()
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+        {
+            let missing = e.kind() == io::ErrorKind::NotFound;
+            let mac = cfg!(target_os = "macos");
+            let mut program = PathBuf::from(command.get_program());
+            if !missing && mac && program.components().count() == 1 {
+                if let Some(path) = std::env::var_os("PATH").and_then(|p| {
+                    std::env::split_paths(&p)
+                        .map(|dir| dir.join(&program))
+                        .find(|candidate| candidate.exists())
+                }) {
+                    program = path;
+                }
+            }
+            let reason = if !missing {
+                "Permission denied"
+            } else if mac {
+                "command not found"
+            } else {
+                "not found"
+            };
+            eprintln!(
+                "{}",
+                entry_message(line, &format!("{}: {reason}", program.display()))
+            );
+            let code = missing_command_status(missing, mac);
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(i32::from(code) << 8),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn entry_run(command: &mut Command, line: u32) -> Result<u8, String> {
+    use std::os::unix::process::ExitStatusExt;
+    let status = entry_output(
+        command
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit()),
+        line,
+    )?
+    .status;
+    Ok(crate::verified_bindings::native_policy::shell_exit(
+        status.code(),
+        status.signal(),
+    ))
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn missing_parameter(line: u32, name: &str, required: Option<&str>) -> u8 {
+    let mac = cfg!(target_os = "macos");
+    let detail = required.unwrap_or(if mac {
+        "unbound variable"
+    } else {
+        "parameter not set"
+    });
+    eprintln!("{}", entry_message(line, &format!("{name}: {detail}")));
+    if mac { 1 } else { 2 }
+}
+
 /// Resolve the manager and retain its temporary directory throughout the installation.
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn with_ci_manager(
@@ -701,62 +793,123 @@ pub(crate) fn with_ci_manager(
         cmd
     };
     let uname = |option| -> Result<String, String> {
-        let out = configured("uname")
-            .arg(option)
-            .stderr(Stdio::inherit())
-            .output()
-            .map_err(|e| e.to_string())?;
+        let out = entry_output(configured("uname").arg(option).stderr(Stdio::inherit()), 25)?;
         let end = command_path_end(&out.stdout);
         Ok(String::from_utf8_lossy(&out.stdout[..end]).into_owned())
     };
     let platform = format!("{}/{}", uname("-s")?, uname("-m")?);
     let asset = ci_mise_asset(&platform).ok_or("Unsupported runner platform")?;
     let digest = ci_mise_digest(asset).ok_or("Unsupported runner platform")?;
-    let temp = std::env::var_os("RUNNER_TEMP").ok_or("RUNNER_TEMP: parameter not set")?;
-    let stage = tempfile::Builder::new()
-        .prefix(stage_prefix)
-        .rand_bytes(8)
-        .tempdir_in(temp)
-        .map_err(|e| e.to_string())?;
-    let manager = stage.path().join("mise");
-    let url = format!(
-        "https://github.com/jdx/mise/releases/download/v2026.11.12/mise-v2026.11.12-{asset}"
-    );
-    let mut download = configured("curl");
-    if data_directory.is_some() {
-        download.args(["-fsSL", &url, "-o"]);
+    let public_entry =
+        data_directory.is_none() && std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some();
+    let Some(temp) = std::env::var_os("RUNNER_TEMP") else {
+        if public_entry {
+            return Ok(missing_parameter(28, "RUNNER_TEMP", None));
+        }
+        return Err("RUNNER_TEMP: parameter not set".into());
+    };
+    let native_stage;
+    let stage = if public_entry {
+        use std::os::unix::ffi::OsStringExt;
+        let parent = PathBuf::from(temp);
+        let out = entry_output(
+            Command::new("mktemp")
+                .arg("-d")
+                .arg(parent.join(format!("{stage_prefix}XXXXXXXX")))
+                .stderr(Stdio::inherit()),
+            28,
+        )?;
+        if !out.status.success() {
+            return Ok(crate::verified_bindings::native_policy::shell_exit(
+                out.status.code(),
+                out.status.signal(),
+            ));
+        }
+        let mut bytes = out.stdout;
+        bytes.truncate(command_path_end(&bytes));
+        let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        if path.parent() != Some(parent.as_path())
+            || !path
+                .file_name()
+                .is_some_and(|n| n.as_encoded_bytes().starts_with(stage_prefix.as_bytes()))
+            || !path.symlink_metadata().is_ok_and(|m| m.is_dir())
+        {
+            return Err("mktemp did not return the requested directory".into());
+        }
+        path
     } else {
-        download.args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            &url,
-            "--output",
-        ]);
-    }
-    let curl = download.arg(&manager).status().map_err(|e| e.to_string())?;
-    let code = crate::verified_bindings::native_policy::shell_exit(curl.code(), curl.signal());
-    if code != 0 {
-        return Ok(code);
-    }
+        native_stage = tempfile::Builder::new()
+            .prefix(stage_prefix)
+            .rand_bytes(8)
+            .tempdir_in(temp)
+            .map_err(|e| e.to_string())?;
+        native_stage.path().to_owned()
+    };
+    let install = || -> Result<u8, String> {
+        let manager = stage.join("mise");
+        let url = format!(
+            "https://github.com/jdx/mise/releases/download/v2026.11.12/mise-v2026.11.12-{asset}"
+        );
+        let mut download = configured("curl");
+        if data_directory.is_some() {
+            download.args(["-fsSL", &url, "-o"]);
+        } else {
+            download.args([
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                &url,
+                "--output",
+            ]);
+        }
+        let code = entry_run(download.arg(&manager), 31)?;
+        if code != 0 {
+            return Ok(code);
+        }
 
-    let mut checksum = configured("shasum")
-        .args(["-a", "256", "-c", "-"])
-        .current_dir(stage.path())
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let written = writeln!(checksum.stdin.take().unwrap(), "{digest}  mise");
-    let checked = checksum.wait().map_err(|e| e.to_string())?;
-    let code =
-        crate::verified_bindings::native_policy::shell_exit(checked.code(), checked.signal());
-    if code != 0 {
-        return Ok(code);
+        use std::io::Seek;
+        let mut input = tempfile::tempfile().map_err(|e| e.to_string())?;
+        writeln!(input, "{digest}  mise").map_err(|e| e.to_string())?;
+        input.rewind().map_err(|e| e.to_string())?;
+        let checksum = entry_output(
+            configured("shasum")
+                .args(["-a", "256", "-c", "-"])
+                .current_dir(&stage)
+                .stdin(input)
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit()),
+            32,
+        )?
+        .status;
+        let code =
+            crate::verified_bindings::native_policy::shell_exit(checksum.code(), checksum.signal());
+        if code != 0 {
+            return Ok(code);
+        }
+        if public_entry {
+            let code = entry_run(Command::new("chmod").arg("700").arg(&manager), 33)?;
+            if code != 0 {
+                return Ok(code);
+            }
+        } else {
+            fs::set_permissions(&manager, fs::Permissions::from_mode(0o700))
+                .map_err(|e| e.to_string())?;
+        }
+        install(manager.as_os_str(), Some(&stage), hosted)
+    };
+    let mut result = install();
+    if public_entry {
+        if let Err(message) = &result {
+            eprintln!("{message}");
+            result = Ok(1);
+        }
+        let cleanup = entry_run(Command::new("rm").args(["-rf", "--"]).arg(stage), 29)?;
+        if cleanup != 0 {
+            return Ok(cleanup);
+        }
     }
-    written.map_err(|e| e.to_string())?;
-    fs::set_permissions(&manager, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
-    install(manager.as_os_str(), Some(stage.path()), hosted)
+    result
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -773,17 +926,10 @@ pub fn ci_link_tools(
         crate::verified_bindings::native_policy::shell_exit(status.code(), status.signal())
     }
 
-    fn run(command: &mut Command) -> Result<u8, String> {
-        command
-            .status()
-            .map(exit)
-            .map_err(|error| error.to_string())
-    }
-
     let hosted = std::env::var_os("GITHUB_ACTIONS").as_deref() == Some(OsStr::new("true"));
     let path_file = std::env::var_os("GITHUB_PATH").filter(|path| !path.is_empty());
     let links = Path::new(".chrono-harness/bin");
-    let status = run(Command::new("mkdir").arg("-p").arg(links))?;
+    let status = entry_run(Command::new("mkdir").arg("-p").arg(links), 45)?;
     if status != 0 {
         return Ok(status);
     }
@@ -802,13 +948,37 @@ pub fn ci_link_tools(
         }
 
         let executable = if use_component_output(hosted, !variable.is_empty()) {
-            let value = std::env::var_os(variable)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    format!("{variable}: missing fixed {name} from the installation Action")
-                })?;
-            let mut prefix =
-                std::env::var_os("RUNNER_TEMP").ok_or("RUNNER_TEMP: parameter not set")?;
+            let Some(value) = std::env::var_os(variable).filter(|v| !v.is_empty()) else {
+                let detail = format!("missing fixed {name} from the installation Action");
+                if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() {
+                    let order = [
+                        "chrono-ci",
+                        "chrono-host-bootstrap",
+                        "chrono-harness",
+                        "chrono-worktree",
+                        "chrono-diagnostics",
+                        "chrono-judge-ci",
+                        "chrono-judge-routes",
+                        "chrono-judge-registration",
+                        "chrono-judge-projects",
+                        "chrono-judge-filemap",
+                    ];
+                    if let Some(index) = order.iter().position(|tool| *tool == name) {
+                        return Ok(missing_parameter(
+                            50 + index as u32,
+                            variable,
+                            Some(&detail),
+                        ));
+                    }
+                }
+                return Err(format!("{variable}: {detail}"));
+            };
+            let Some(mut prefix) = std::env::var_os("RUNNER_TEMP") else {
+                if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() {
+                    return Ok(missing_parameter(64, "RUNNER_TEMP", None));
+                }
+                return Err("RUNNER_TEMP: parameter not set".into());
+            };
             prefix.push("/chrono-component.");
             if !component_path(
                 value.as_bytes(),
@@ -840,14 +1010,14 @@ pub fn ci_link_tools(
                 .output()
                 .map_err(|e| e.to_string())?;
             if !found.status.success() {
-                let status = run(manager_command()?.args(["install", &format!("http:{name}")]))?;
+                let status = entry_run(
+                    manager_command()?.args(["install", &format!("http:{name}")]),
+                    68,
+                )?;
                 if status != 0 {
                     return Ok(status);
                 }
-                found = which()?
-                    .stderr(Stdio::inherit())
-                    .output()
-                    .map_err(|e| e.to_string())?;
+                found = entry_output(which()?.stderr(Stdio::inherit()), 69)?;
                 if !found.status.success() {
                     return Ok(exit(found.status));
                 }
@@ -855,10 +1025,13 @@ pub fn ci_link_tools(
             found.stdout.truncate(command_path_end(&found.stdout));
             OsString::from_vec(found.stdout)
         };
-        let status = run(Command::new("ln")
-            .arg("-sfn")
-            .arg(&executable)
-            .arg(links.join(name)))?;
+        let status = entry_run(
+            Command::new("ln")
+                .arg("-sfn")
+                .arg(&executable)
+                .arg(links.join(name)),
+            71,
+        )?;
         if status != 0 {
             return Ok(status);
         }
@@ -868,7 +1041,17 @@ pub fn ci_link_tools(
                 .append(true)
                 .open(path)
                 .map_err(|e| e.to_string())?;
-            let status = run(Command::new("dirname").arg(executable).stdout(output))?;
+            let status = exit(
+                entry_output(
+                    Command::new("dirname")
+                        .arg(executable)
+                        .stdin(Stdio::inherit())
+                        .stdout(output)
+                        .stderr(Stdio::inherit()),
+                    73,
+                )?
+                .status,
+            );
             if status != 0 {
                 return Ok(status);
             }
