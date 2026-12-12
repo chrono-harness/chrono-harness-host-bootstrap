@@ -276,6 +276,25 @@ fn checkout_installation_preserves_stage_argument_and_trap_choices() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn component_recipe_and_timeout_preparation_match_the_host_branches() {
+    use chrono_host_bootstrap::template::{component_recipe_prefix, needs_coreutils};
+    assert_eq!(
+        component_recipe_prefix(true, false),
+        r#"s|url = "\(https://github\.com/[^"?#]*\)"|url = "\1?request="#
+    );
+    assert!(needs_coreutils(true, true, true, false));
+    for (enabled, mac, unit, available) in [
+        (false, true, true, false),
+        (true, false, true, false),
+        (true, true, false, false),
+        (true, true, true, true),
+    ] {
+        assert!(!needs_coreutils(enabled, mac, unit, available));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn component_recipe_preserves_the_host_sed_arguments() {
     use chrono_host_bootstrap::template::ci_recipe_substitution;
     assert_eq!(
