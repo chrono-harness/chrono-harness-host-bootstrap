@@ -90,6 +90,10 @@ pub fn native_owner_check() -> (source: &'static str) {
     include_str!("../../check.sh")
 }
 
+pub fn native_recipe() -> (source: &'static str) {
+    include_str!("native-check.json")
+}
+
 pub fn deployed_tool_installer() -> (source: &'static str) {
     concat!(include_str!("../install-tools.sh"), "\0", include_str!("../installer/request.json"))
 }
@@ -129,18 +133,33 @@ mod native {
 
     #[test]
     fn registration_reply_is_in_the_native_proof_collection() {
-        let declaration = super::native_owner_check()
-            .lines()
-            .find_map(|line| line.strip_prefix("binding_modules=("))
-            .and_then(|line| line.strip_suffix(')'))
-            .unwrap();
-        assert_eq!(
-            declaration
-                .split_ascii_whitespace()
-                .filter(|name| *name == "registered_methods.rs")
-                .count(),
-            1
-        );
+        assert!(super::native_owner_check().contains(" .chrono-harness/ci/native-check.json "));
+        let plan: Value = serde_yaml::from_str(super::native_recipe()).unwrap();
+        let roots = plan["managed"]["compiler"]["roots"].as_sequence().unwrap();
+        for (operation, suffix) in [
+            (
+                "verify.bootstrap-bindings",
+                "crates/host-bootstrap/src/registered_methods.rs",
+            ),
+            (
+                "verify.bootstrap-bindings-tests",
+                "crates/host-bootstrap-tests/tests/../../host-bootstrap/src/registered_methods.rs",
+            ),
+        ] {
+            let root = roots
+                .iter()
+                .find(|root| root["operation"].as_str() == Some(operation))
+                .unwrap();
+            assert_eq!(
+                root["sources"]
+                    .as_sequence()
+                    .unwrap()
+                    .iter()
+                    .filter(|name| name.as_str() == Some(suffix))
+                    .count(),
+                1
+            );
+        }
     }
 
     fn sha256(bytes: &[u8]) -> String {
