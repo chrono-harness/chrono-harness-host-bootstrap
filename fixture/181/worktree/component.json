@@ -1,0 +1,50 @@
+{
+  "stage_prefix": "worktree-mise.",
+  "generic_fixed_error": true,
+  "fixed_components_switch": false,
+  "tools": [
+    "chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE",
+    "chrono-worktree=CHRONO_CI_WORKTREE_EXECUTABLE",
+    "chrono-diagnostics=CHRONO_CI_DIAGNOSTICS_EXECUTABLE",
+    "chrono-ci",
+    "chrono-judge-ci",
+    "chrono-judge-routes=CHRONO_CI_JUDGE_ROUTES_EXECUTABLE",
+    "chrono-judge-registration=CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE",
+    "chrono-judge-projects",
+    "chrono-judge-filemap",
+    "chrono-judge-cost",
+    "chrono-judge-mixed",
+    "chrono-judge-workflow",
+    "chrono-inputs",
+    "chrono-host-bootstrap=CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE",
+    "verus"
+  ],
+  "fixed_lines": {
+    "chrono-harness": 50,
+    "chrono-worktree": 51,
+    "chrono-diagnostics": 52,
+    "chrono-judge-routes": 53,
+    "chrono-judge-registration": 54,
+    "chrono-host-bootstrap": 55
+  },
+  "lines": {
+    "stage": 28,
+    "platform": 25,
+    "platform_error": 26,
+    "download": 31,
+    "checksum": 32,
+    "chmod": 33,
+    "bin": 45,
+    "tool_loop": 46,
+    "fixed_path": 60,
+    "invalid_path": 61,
+    "install": 64,
+    "which": 65,
+    "link": 67,
+    "path": 69,
+    "done": 72,
+    "refresh": 0,
+    "case_path": 59
+  },
+  "accept_tool_arguments": false
+}

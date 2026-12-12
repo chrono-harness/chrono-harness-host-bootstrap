@@ -1,0 +1,74 @@
+name: Replay six direct checkout installers
+on:
+  push:
+    branches: [fixture/181-direct-checkout]
+permissions:
+  contents: read
+jobs:
+  replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-judge-registration
+          ref: d9a717999660e8621a31132be8e5aba800bfbcfa
+          path: original-judge-registration
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-judge-routes
+          ref: 370cf744ce331600a07898848e58a105fa2370a0
+          path: original-judge-routes
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-judge-projects
+          ref: fbee351730badaf80a219f3d5e3dd8da15e933ba
+          path: original-judge-projects
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-judge-ci
+          ref: 9f5cdd17af57b97b14f884c1db89db41cf914559
+          path: original-judge-ci
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-worktree
+          ref: 5fbbf8a59c469ca3130449789949e36561837e64
+          path: original-worktree
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-host-release
+          ref: 1282acef80ceaaf5165cdb0b797b1a1f65ef7aee
+          path: original-host-release
+          persist-credentials: false
+      - name: Build and replay the candidate
+        shell: bash
+        run: |
+          set -eu
+          rustup toolchain install 1.95.0 --profile minimal --no-self-update
+          cargo +1.95.0 build --locked --manifest-path crates/host-bootstrap/Cargo.toml --target-dir "$RUNNER_TEMP/build"
+          rustc +1.95.0 --edition 2021 fixture/181/replay.rs -o "$RUNNER_TEMP/replay"
+          "$RUNNER_TEMP/replay" original-judge-registration/.chrono-harness/ci/install.sh "$RUNNER_TEMP/build/debug/chrono-host-bootstrap" fixture/181/judge-registration/component.json fixture/181/judge-registration/install.sh "$RUNNER_TEMP/scenarios-judge-registration" >"$RUNNER_TEMP/judge-registration-cases.txt" 2>"$RUNNER_TEMP/judge-registration-differences.txt"
+          "$RUNNER_TEMP/replay" original-judge-routes/.chrono-harness/ci/install.sh "$RUNNER_TEMP/build/debug/chrono-host-bootstrap" fixture/181/judge-routes/component.json fixture/181/judge-routes/install.sh "$RUNNER_TEMP/scenarios-judge-routes" >"$RUNNER_TEMP/judge-routes-cases.txt" 2>"$RUNNER_TEMP/judge-routes-differences.txt"
+          "$RUNNER_TEMP/replay" original-judge-projects/.chrono-harness/ci/install.sh "$RUNNER_TEMP/build/debug/chrono-host-bootstrap" fixture/181/judge-projects/component.json fixture/181/judge-projects/install.sh "$RUNNER_TEMP/scenarios-judge-projects" >"$RUNNER_TEMP/judge-projects-cases.txt" 2>"$RUNNER_TEMP/judge-projects-differences.txt"
+          "$RUNNER_TEMP/replay" original-judge-ci/.chrono-harness/ci/install.sh "$RUNNER_TEMP/build/debug/chrono-host-bootstrap" fixture/181/judge-ci/component.json fixture/181/judge-ci/install.sh "$RUNNER_TEMP/scenarios-judge-ci" >"$RUNNER_TEMP/judge-ci-cases.txt" 2>"$RUNNER_TEMP/judge-ci-differences.txt"
+          "$RUNNER_TEMP/replay" original-worktree/.chrono-harness/ci/install.sh "$RUNNER_TEMP/build/debug/chrono-host-bootstrap" fixture/181/worktree/component.json fixture/181/worktree/install.sh "$RUNNER_TEMP/scenarios-worktree" >"$RUNNER_TEMP/worktree-cases.txt" 2>"$RUNNER_TEMP/worktree-differences.txt"
+          "$RUNNER_TEMP/replay" original-host-release/.chrono-harness/ci/install.sh "$RUNNER_TEMP/build/debug/chrono-host-bootstrap" fixture/181/host-release/component.json fixture/181/host-release/install.sh "$RUNNER_TEMP/scenarios-host-release" >"$RUNNER_TEMP/host-release-cases.txt" 2>"$RUNNER_TEMP/host-release-differences.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: direct-installers-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/*-cases.txt
+            ${{ runner.temp }}/*-differences.txt
+          retention-days: 2
+          if-no-files-found: warn
