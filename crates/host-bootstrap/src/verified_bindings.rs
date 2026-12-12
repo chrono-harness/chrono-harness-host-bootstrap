@@ -79,8 +79,6 @@ pub mod cargo_proofs;
 pub mod ci_batch;
 #[path = "component_check.rs"]
 pub mod component_check;
-#[path = "managed_check.rs"]
-pub mod managed_check;
 #[path = "development.rs"]
 pub mod development;
 #[cfg(verus_keep_ghost)]
@@ -91,6 +89,8 @@ pub mod execution;
 pub mod files;
 #[path = "hosted_setup.rs"]
 pub mod hosted_setup;
+#[path = "managed_check.rs"]
+pub mod managed_check;
 #[cfg(verus_keep_ghost)]
 #[path = "original.rs"]
 pub mod original;
