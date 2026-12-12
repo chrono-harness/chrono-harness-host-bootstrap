@@ -1115,51 +1115,14 @@ pub fn ci_install_component(request: &Path, args: &[std::ffi::OsString]) -> Resu
                     }
                 }
             }
-            let status = link_tools_at(
+            link_tools_at(
                 manager,
                 &tools,
                 requested,
                 false,
                 cleanup_line,
                 Some((&plan, directory, hosted)),
-            )?;
-            if status != 0 {
-                return Ok(status);
-            }
-            if let Some(binding) = &plan.rustc_binding {
-                use std::os::unix::ffi::OsStrExt;
-                use std::os::unix::process::ExitStatusExt;
-                *cleanup_line = binding.resolve_line;
-                let configured = |name| staged_command(name, hosted.then_some(directory));
-                let out = entry_output(
-                    configured("rustup")
-                        .env_remove("RUSTUP_TOOLCHAIN")
-                        .args(["which", "rustc"])
-                        .stderr(Stdio::inherit()),
-                    binding.resolve_line,
-                )?;
-                if !out.status.success() {
-                    return Ok(crate::verified_bindings::native_policy::shell_exit(
-                        out.status.code(),
-                        out.status.signal(),
-                    ));
-                }
-                *cleanup_line = binding.link_line;
-                let path =
-                    std::ffi::OsStr::from_bytes(&out.stdout[..command_path_end(&out.stdout)]);
-                let code = entry_run(
-                    configured("ln")
-                        .arg("-sfn")
-                        .arg(path)
-                        .arg(".chrono-harness/bin/rustc"),
-                    *cleanup_line,
-                )?;
-                if code != 0 {
-                    return Ok(code);
-                }
-                *cleanup_line = plan.lines.done;
-            }
-            Ok(0)
+            )
         },
     )
 }
@@ -1645,6 +1608,38 @@ fn link_tools_at(
             if status != 0 {
                 return Ok(status);
             }
+        }
+    }
+    // A missing fixed output can exit with status zero on macOS. Bind
+    // the compiler only after the entire tool loop has completed.
+    if let Some(binding) = component.and_then(|(plan, _, _)| plan.rustc_binding.as_ref()) {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::process::ExitStatusExt;
+        *cleanup_line = binding.resolve_line;
+        let out = entry_output(
+            configured(OsStr::new("rustup"))
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .args(["which", "rustc"])
+                .stderr(Stdio::inherit()),
+            binding.resolve_line,
+        )?;
+        if !out.status.success() {
+            return Ok(crate::verified_bindings::native_policy::shell_exit(
+                out.status.code(),
+                out.status.signal(),
+            ));
+        }
+        *cleanup_line = binding.link_line;
+        let path = std::ffi::OsStr::from_bytes(&out.stdout[..command_path_end(&out.stdout)]);
+        let code = entry_run(
+            configured(OsStr::new("ln"))
+                .arg("-sfn")
+                .arg(path)
+                .arg(".chrono-harness/bin/rustc"),
+            *cleanup_line,
+        )?;
+        if code != 0 {
+            return Ok(code);
         }
     }
     *cleanup_line = lines.map_or(76, |l| l.done);
