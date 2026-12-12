@@ -1,0 +1,45 @@
+name: Compare logged native checks
+on:
+  push:
+    branches: [fixture/190-logged-consumers]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        host:
+          - {name: test-git, ref: 'f2417b2f60b4ac276a5fd77dac3da4eb2686000b'}
+          - {name: judge-projects, ref: '0c30218d61d1b7c33799fb963576cb2e3d0e3e50'}
+          - {name: inputs, ref: '30bb1cee8f207af3ba8fcd1f45affd2bc8d120a0'}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-${{ matrix.host.name }}
+          ref: ${{ matrix.host.ref }}
+          path: original
+          persist-credentials: false
+      - name: Build the host's check executable and Rust command fixtures
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/native-cargo
+        run: |
+          cargo build --locked --manifest-path crates/host-bootstrap/Cargo.toml --bin chrono-host-bootstrap
+          rustc --edition 2024 qualification/mock.rs -o "$RUNNER_TEMP/mock"
+          rustc --edition 2024 qualification/compare.rs -o "$RUNNER_TEMP/compare"
+      - name: Replay the deployed check.sh and the Rust launcher in the same directory
+        run: |
+          "$RUNNER_TEMP/compare" original/check.sh qualification/check.sh "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/mock" qualification/${{ matrix.host.name }}.json "$RUNNER_TEMP/component-check" > cases.txt 2> errors.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: native-check-${{ matrix.host.name }}-${{ matrix.os }}
+          path: |
+            cases.txt
+            errors.txt
+          retention-days: 7

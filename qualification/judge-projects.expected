@@ -1,0 +1,2 @@
+test result_queries_keep_the_native_wire_shape_and_outcome ... ok
+test incomplete_collection_query_is_rejected_before_reading_the_checkout ... ok
