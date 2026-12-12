@@ -1,7 +1,7 @@
 name: Compare published Diagnostics check command
 on:
   push:
-    branches: [integration/135-diagnostics-release-command]
+    branches: [fixture/182-stable-install-action]
 permissions:
   contents: read
 jobs:
@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: chrono-harness/chrono-harness-diagnostics
-          ref: acff04158471b6986ff67f8adaa46a6187993cf9
+          ref: 192b7d0bb7d75795b376352c38aa61901ab7c4af
           path: diagnostics-candidate
           persist-credentials: false
       - name: Build the external-command fixture
@@ -33,11 +33,17 @@ jobs:
         run: |
           cargo build --locked --manifest-path crates/host-bootstrap-tests/Cargo.toml --bin chrono-test-bootstrap-tool
           rustc --edition 2024 qualification/compare.rs -o "$RUNNER_TEMP/compare"
+      - name: Install Host Bootstrap 0.1.21
+        id: stable
+        uses: chrono-harness/chrono-harness-host-bootstrap@b1acc3bd20e6baca32f9565ba4a495be40aef7ad
       - name: Replay both public commands with the shipped executable
         env:
+          STABLE: ${{ steps.stable.outputs.executable }}
           ASSET: ${{ runner.os == 'macOS' && 'chrono-host-bootstrap-macos-aarch64' || 'chrono-host-bootstrap-linux-x86_64' }}
         run: |
-          "$RUNNER_TEMP/compare" diagnostics-original/check.sh diagnostics-candidate/check.sh "diagnostics-candidate/.chrono-harness/ci/seeds/$ASSET" "$RUNNER_TEMP/native-cargo/debug/chrono-test-bootstrap-tool" diagnostics-candidate/.chrono-harness/ci/native-check.json "$RUNNER_TEMP/component-check" > cases.txt 2> errors.txt
+          cmp "$STABLE" "diagnostics-candidate/.chrono-harness/ci/seeds/$ASSET"
+          "$STABLE" --version
+          "$RUNNER_TEMP/compare" diagnostics-original/check.sh diagnostics-candidate/check.sh "$STABLE" "$RUNNER_TEMP/native-cargo/debug/chrono-test-bootstrap-tool" diagnostics-candidate/.chrono-harness/ci/native-check.json "$RUNNER_TEMP/component-check" > cases.txt 2> errors.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
