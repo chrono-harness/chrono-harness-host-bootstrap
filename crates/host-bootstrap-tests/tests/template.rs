@@ -108,8 +108,14 @@ const SYNC: &[&str] = &[
 #[test]
 fn component_recipe_preserves_the_host_sed_arguments() {
     use chrono_host_bootstrap::template::ci_recipe_substitution;
-    assert_eq!(ci_recipe_substitution(false), r#"s|url = "\(https://github\.com/[^"]*\)"|url = "\1?request="#);
-    assert_eq!(ci_recipe_substitution(true), r#"s|url = "\(https://github\.com/[^?" ]*\)\(\?[^"]*\)\{0,1\}"|url = "\1?request="#);
+    assert_eq!(
+        ci_recipe_substitution(false),
+        r#"s|url = "\(https://github\.com/[^"]*\)"|url = "\1?request="#
+    );
+    assert_eq!(
+        ci_recipe_substitution(true),
+        r#"s|url = "\(https://github\.com/[^?" ]*\)\(\?[^"]*\)\{0,1\}"|url = "\1?request="#
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
