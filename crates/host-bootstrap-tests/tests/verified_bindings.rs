@@ -99,6 +99,10 @@ mod release_observation {
     use vstd::prelude::*;
 
     verus! {
+    pub fn workflow() -> (source: &'static str) {
+        include_str!("../../../.github/workflows/release.yml")
+    }
+
     pub fn diagnostic() -> (value: &'static str)
         ensures value@ == "unknown native bootstrap command or arguments"@,
     { "unknown native bootstrap command or arguments" }
@@ -108,6 +112,32 @@ mod release_observation {
     {
         exit == 1 && version_ok && error_matches
     }
+    }
+
+    #[cfg(all(test, not(verus_keep_ghost)))]
+    #[test]
+    fn release_build_runs_the_observer_before_uploading_its_outputs() {
+        let workflow: serde_yaml::Value = serde_yaml::from_str(workflow()).unwrap();
+        let steps = workflow["jobs"]["build"]["steps"].as_sequence().unwrap();
+        let upload = steps
+            .iter()
+            .position(|step| {
+                step["uses"]
+                    .as_str()
+                    .is_some_and(|action| action.starts_with("actions/upload-artifact@"))
+            })
+            .expect("release asset upload");
+        let observer = "cargo run --quiet --release --locked --manifest-path crates/host-bootstrap-tests/Cargo.toml --example release_observation -- --build";
+        assert!(
+            steps[..upload].iter().any(|step| {
+                step["run"]
+                    .as_str()
+                    .is_some_and(|script| script.lines().any(|line| line.trim() == observer))
+                    && step["if"].is_null()
+                    && step["continue-on-error"].is_null()
+            }),
+            "run the release observer on each platform before publishing its outputs"
+        );
     }
 
     #[cfg(not(verus_keep_ghost))]
