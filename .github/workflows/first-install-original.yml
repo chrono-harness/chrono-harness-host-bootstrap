@@ -1,0 +1,64 @@
+name: Original CI installer entry
+on:
+  push:
+    branches: [fixture/161-boundaries-seeds-8814fcc2]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare publicly invoked unittest outcomes and emitted streams
+        shell: bash
+        run: |
+          set -euo pipefail
+          original="$RUNNER_TEMP/original/ci"
+          mkdir -p "$original"
+          for entry in install.sh test_install.py; do
+            git show "9654647652554dcde3568672a228515f7c872a60:.chrono-harness/ci/$entry" > "$original/$entry"
+          done
+          python3 "$original/test_install.py" -v > "$RUNNER_TEMP/before.out" 2> "$RUNNER_TEMP/before.err"
+          python3 .chrono-harness/ci/test_install.py -v > "$RUNNER_TEMP/after.out" 2> "$RUNNER_TEMP/after.err"
+          cmp "$RUNNER_TEMP/before.out" "$RUNNER_TEMP/after.out"
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          directory = Path(os.environ["RUNNER_TEMP"])
+          def normalized(name):
+              text = (directory/name).read_bytes()
+              return re.sub(rb"(?m)^Ran 2 tests in [0-9.]+s$", b"Ran 2 tests in <time>s", text)
+          assert normalized("before.err") == normalized("after.err")
+          print((directory/"after.err").read_text())
+          PY
+          git rev-parse HEAD^
+      - name: Run both public method selectors from an unrelated directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          checkout=$PWD
+          cd "$RUNNER_TEMP"
+          python3 "$checkout/.chrono-harness/ci/test_install.py" -v FirstInstall.test_available_manager_and_missing_local_manager
+          python3 "$checkout/.chrono-harness/ci/test_install.py" -v FirstInstall.test_two_registered_platforms_and_digest_failure
+
+      - name: Compare original installation failures and filesystem effects
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux) suffix=linux-x86_64 ;;
+            macOS) suffix=macos-aarch64 ;;
+            *) exit 2 ;;
+          esac
+          rustc --edition 2024 .github/first-install-boundaries.rs -o "$RUNNER_TEMP/compare-installers"
+
+          installer=".chrono-harness/ci/seeds/chrono-host-bootstrap-$suffix"
+
+          "$RUNNER_TEMP/compare-installers" "$RUNNER_TEMP/original/ci/install.sh" .chrono-harness/ci/install.sh "$installer" "$RUNNER_TEMP/replayed"
