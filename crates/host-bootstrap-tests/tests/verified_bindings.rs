@@ -111,31 +111,174 @@ mod release_observation {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    fn grep(mode: &str, pattern: &str, path: &str) -> Result<bool, String> {
-        // grep interprets its documented matching mode and reports the original matching lines.
-        std::process::Command::new("grep")
-            .args([mode, pattern, path])
-            .status()
-            .map(|result| result.success())
-            .map_err(|error| error.to_string())
+    fn matching_lines(mode: &str, pattern: &str, path: &str) -> Result<bool, String> {
+        use std::io::Write;
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let mut found = false;
+        let mut out = std::io::stdout().lock();
+        for line in bytes.split(|b| *b == 10) {
+            if if mode == "-Fx" {
+                line == pattern.as_bytes()
+            } else {
+                line.windows(pattern.len())
+                    .any(|part| part == pattern.as_bytes())
+            } {
+                out.write_all(line)
+                    .and_then(|_| out.write_all(b"\n"))
+                    .map_err(|e| e.to_string())?;
+                found = true;
+            }
+        }
+        Ok(found)
     }
 
     #[cfg(not(verus_keep_ghost))]
     pub(super) fn evaluate_observations() -> Result<(), String> {
         let arguments: Vec<_> = std::env::args().skip(1).collect();
-        let [exit, version, expected_version, error_file] = arguments.as_slice() else {
+        if arguments == ["--build"] {
+            return release_build::build().map_err(|e| e.to_string());
+        }
+        observe(&arguments)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    fn observe(arguments: &[String]) -> Result<(), String> {
+        let [exit, version, expected_version, error_file] = arguments else {
             return Err(
                 "usage: release_observation EXIT VERSION EXPECTED_VERSION ERROR_FILE".into(),
             );
         };
         let exit = exit.parse::<i32>().map_err(|e| e.to_string())?;
         let version_ok = super::policy::artifact_identity::equal_text(version, expected_version);
-        let error_matches = grep("-F", diagnostic(), error_file)?;
+        let error_matches = matching_lines("-F", diagnostic(), error_file)?;
         let admitted = accepts(exit, version_ok, error_matches);
         if admitted {
             Ok(())
         } else {
             Err(format!("unexpected release observation for {arguments:?}"))
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    mod release_build {
+        use std::{
+            env, fs,
+            io::Write,
+            path::{Path, PathBuf},
+            process::Command,
+        };
+        type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+        type Run<'a> = dyn FnMut(&mut Command, &[u8]) -> Result<(i32, Vec<u8>, Vec<u8>)> + 'a;
+        fn exercise(binary: &Path, temp: &Path, tag: &str, run: &mut Run<'_>) -> Result<()> {
+            let mut cmd = Command::new(binary);
+            cmd.arg("--version");
+            let (code, stdout, stderr) = run(&mut cmd, b"")?;
+            let version = std::str::from_utf8(&stdout)?
+                .trim_end_matches('\n')
+                .to_string();
+            std::io::stderr().write_all(&stderr)?;
+            if code != 0 {
+                return Err(format!("{cmd:?} exited {code}").into());
+            }
+            let mut cmd = Command::new(binary);
+            cmd.arg("--invalid");
+            let (code, stdout, stderr) = run(&mut cmd, b"")?;
+            fs::write(temp.join("out"), stdout)?;
+            fs::write(temp.join("error"), &stderr)?;
+            let core = tag
+                .strip_prefix('v')
+                .unwrap_or(tag)
+                .split('-')
+                .next()
+                .unwrap();
+            let path = |file: &str| {
+                temp.join(file)
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "release path must be UTF-8")
+            };
+            super::observe(&[
+                code.to_string(),
+                version,
+                format!("chrono-host-bootstrap {core}"),
+                path("error")?,
+            ])?;
+            Ok(())
+        }
+
+        pub(super) fn build() -> Result<()> {
+            let temp = PathBuf::from(env::var("RUNNER_TEMP")?);
+            let root = PathBuf::from(env::var("CARGO_TARGET_DIR")?).join("release");
+            let binary = root.join("chrono-host-bootstrap");
+            exercise(
+                &binary,
+                &temp,
+                &env::var("GITHUB_REF_NAME")?,
+                &mut |cmd, _| {
+                    let out = cmd.output()?;
+                    Ok((
+                        out.status.code().ok_or("child terminated by signal")?,
+                        out.stdout,
+                        out.stderr,
+                    ))
+                },
+            )?;
+            let dist = temp.join("dist");
+            fs::create_dir(&dist)?;
+            let platform = env::var("PLATFORM")?;
+            fs::copy(
+                binary,
+                dist.join(format!("chrono-host-bootstrap-{platform}")),
+            )?;
+            let maintenance = root.join("chrono-native-maintain");
+            let status = Command::new(&maintenance).arg("1_0").status()?;
+            if !status.success() {
+                return Err(format!("maintenance failed with {status}").into());
+            }
+            fs::copy(
+                maintenance,
+                dist.join(format!("chrono-native-maintain-{platform}")),
+            )?;
+            Ok(())
+        }
+
+        #[test]
+        fn release_calls_use_the_actual_sample_and_check_outputs() -> Result<()> {
+            let owner = tempfile::tempdir()?;
+            let temp = owner.path();
+            let binary = Path::new("/release/program");
+            let mut calls = 0;
+            let mut mock = |cmd: &mut Command, input: &[u8]| -> Result<_> {
+                calls += 1;
+                assert_eq!(cmd.get_program(), binary);
+                match calls {
+                    1 => {
+                        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--version"]);
+                        assert_eq!(input, b"");
+                        Ok((0, b"chrono-host-bootstrap 1.2.3\n".to_vec(), b"".to_vec()))
+                    }
+                    2 => {
+                        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--invalid"]);
+                        assert_eq!(input, b"");
+                        Ok((
+                            1,
+                            b"".to_vec(),
+                            b"unknown native bootstrap command or arguments\n".to_vec(),
+                        ))
+                    }
+                    _ => panic!("unexpected release process"),
+                }
+            };
+            exercise(binary, temp, "v1.2.3-rc.1", &mut mock)?;
+            assert_eq!(calls, 2);
+            let mut failed = 0;
+            let result = exercise(binary, temp, "v1.2.3-rc.1", &mut |_, _| {
+                failed += 1;
+                Ok((7, Vec::new(), Vec::new()))
+            });
+            assert!(result.is_err());
+            assert_eq!(failed, 1);
+            Ok(())
         }
     }
 }
