@@ -1,0 +1,40 @@
+{
+  "product": "crates/judge-workflow/Cargo.toml",
+  "tests": "crates/judge-workflow-tests/Cargo.toml",
+  "sources": [
+    "src/lib.rs",
+    "src/verified_branch.rs",
+    "src/verified_certificate.rs",
+    "src/verified_evidence.rs",
+    "src/verified_execution.rs",
+    "src/verified_response.rs",
+    "src/verified_transition.rs",
+    "src/branch.rs",
+    "src/certificate.rs",
+    "src/evidence.rs",
+    "src/transition.rs",
+    "src/registration.rs",
+    "src/routes.rs",
+    "src/projects.rs"
+  ],
+  "lines": {
+    "install": 5,
+    "runner": 8,
+    "scratch_owner": 14,
+    "scratch": 3,
+    "format_product": 6,
+    "format_tests": 9,
+    "build": 8,
+    "test": 10,
+    "select": 18,
+    "sources": 20
+  },
+  "inner": {
+    "path": ".chrono-harness/native-check.sh",
+    "missing": "expected the directory allocated by chrono-host-bootstrap",
+    "physical_test_binary": [
+      "CHRONO_WORKFLOW_TEST_CLI",
+      "chrono-judge-workflow"
+    ]
+  }
+}

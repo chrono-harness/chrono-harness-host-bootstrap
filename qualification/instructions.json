@@ -1,0 +1,59 @@
+{
+  "product": "crates/instructions/Cargo.toml",
+  "tests": "crates/instructions-tests/Cargo.toml",
+  "sources": [
+    "src/publication_decision.rs",
+    "src/transaction.rs",
+    "src/event_identity.rs",
+    "src/github_event.rs",
+    "src/signed_event.rs",
+    "src/rule_selection.rs",
+    "src/verified_bytes.rs",
+    "src/inherit.rs",
+    "src/catalog_admission.rs",
+    "src/catalog.rs"
+  ],
+  "lines": {
+    "install": 5,
+    "runner": 8,
+    "scratch_owner": 15,
+    "scratch": 3,
+    "format_product": 17,
+    "format_tests": 17,
+    "build": 20,
+    "test": 28,
+    "select": 47,
+    "sources": 49
+  },
+  "inner": {
+    "path": ".chrono-harness/ci/native.sh",
+    "missing": "missing owned native check directory"
+  },
+  "dependencies": {
+    "metadata_line": 8,
+    "format_each": true,
+    "source_failure": "native library differs from required sources"
+  },
+  "consumers": {
+    "required": [
+      "atomic::late_extra_output_failure_rolls_back_nested_directories_and_prior_outputs",
+      "guide_and_feed_share_the_exact_resolved_projection",
+      "a_deep_catalog_uses_the_same_order_on_a_small_thread_stack",
+      "atomic::graph_integrity_includes_unselected_atoms_and_diagnoses_chains",
+      "atomic::layout_rejects_invalid_placement_locale_and_depth_before_any_writes",
+      "atomic::invalid_skill_metadata_and_format_bindings_fail_without_writes",
+      "input_drift_before_commit_rolls_back_without_touching_the_external_edit",
+      "signed_identity_survives_account_switches_and_rejects_forgery_and_relocation",
+      "raw_event_reader_checks_every_captured_identity",
+      "live_rule_selection_follows_upstream_and_preserves_local_work",
+      "root_guides_follow_published_selection_without_losing_host_text",
+      "registered_guide_and_catalog_failures_preserve_the_entire_host",
+      "catalog_admission_preserves_unique_names_and_first_errors",
+      "cli_runtime_uses_the_selected_host_and_public_diagnostics_command",
+      "public_log_session_preserves_command_streams_and_joins_every_started_process"
+    ],
+    "failure": "",
+    "grep_line": 29,
+    "color_after_manifest": false
+  }
+}

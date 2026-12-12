@@ -1,0 +1,5 @@
+test adoption_selects_exact_destinations_and_preserves_the_prior_lock_on_first_error ... ok
+test adoption_reports_the_first_invalid_published_identity_before_writing_host_files ... ok
+test launcher_options_preserve_modes_and_first_failure ... ok
+test bootstrap_rejects_corrupt_installer_and_propagates_real_exit ... ok
+test pack_and_assemble_bind_real_source_and_declared_members ... ok
