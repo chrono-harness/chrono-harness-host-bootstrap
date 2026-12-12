@@ -199,6 +199,133 @@ fn component_native_check_keeps_argv_output_and_first_failure() {
         };
         assert_eq!(result.stderr, stderr);
     }
+    for tool in ["tee", "grep"] {
+        symlink(
+            env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+            bin.join(tool),
+        )
+        .unwrap();
+    }
+    let target = scratch.join("target with space");
+    fs::create_dir(&target).unwrap();
+    for (cargo, tee, missing, expected) in [
+        (17, 0, false, 17),
+        (17, 23, false, 23),
+        (0, 23, false, 23),
+        (0, 0, true, 1),
+        (0, 0, false, 0),
+    ] {
+        fs::remove_file(root.join("calls")).unwrap();
+        let mut logged = recipe.clone();
+        logged["consumers"] = json!({
+            "required": ["first", if missing {"absent"} else {"other"}, "first"],
+            "failure": "required evidence consumer did not execute",
+            "grep_line": 31,
+            "color_after_manifest": true,
+            "exports": {"TEST_BIN":"tool","PROFILE_BIN":"profile"}
+        });
+        fs::write(root.join("recipe.json"), logged.to_string()).unwrap();
+        let result = command(&["--native-in-directory"])
+            .env("CHRONO_NATIVE_SCRATCH", &scratch)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_RESULT", cargo.to_string())
+            .env("TEE_RESULT", tee.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(expected), "{result:?}");
+        assert_eq!(result.stdout, b"test first ... ok\ntest other ... ok\n");
+        assert_eq!(fs::read(scratch.join("tests.log")).unwrap(), result.stdout);
+        let rows: Vec<Value> = fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[1]["args"][0], "build");
+        assert_eq!(rows[2]["args"][0], "fmt");
+        let test = rows.iter().find(|row| row["args"][0] == "test").unwrap();
+        assert_eq!(
+            test["args"],
+            json!([
+                "test",
+                "--locked",
+                "--manifest-path",
+                "crates/t/Cargo.toml",
+                "--color",
+                "never",
+                "--",
+                "--format",
+                "pretty"
+            ])
+        );
+        for row in &rows[3..] {
+            assert_eq!(row["test_bin"], json!(target.join("debug/tool")));
+            assert_eq!(row["profile"], json!(target.join("debug/profile")));
+        }
+        if missing {
+            assert_eq!(
+                result.stderr,
+                b"E_VERUS_COVERAGE: required evidence consumer did not execute: absent\n"
+            );
+            assert_eq!(rows.len(), 7);
+        } else {
+            assert!(result.stderr.is_empty());
+            assert_eq!(rows.len(), if expected == 0 { 10 } else { 5 });
+        }
+    }
+    let alias = root.join("linked target");
+    symlink(&target, &alias).unwrap();
+    for physical in [true, false] {
+        let mut logged = recipe.clone();
+        logged["consumers"] = json!({
+            "required":["first","other"], "grep_line":31, "color_after_manifest":false,
+            "failure":"required snapshot consumer did not pass"
+        });
+        if physical {
+            logged["consumers"]["physical_test_binary"] = json!(["TEST_BIN", "tool"]);
+        }
+        fs::write(root.join("recipe.json"), logged.to_string()).unwrap();
+        fs::remove_file(root.join("calls")).unwrap();
+        let result = command(&["--native-in-directory"])
+            .env("CHRONO_NATIVE_SCRATCH", &scratch)
+            .env("CARGO_TARGET_DIR", &alias)
+            .env("CARGO_RESULT", "0")
+            .env("TEE_RESULT", "0")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let rows: Vec<Value> = fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 9);
+        for row in rows {
+            if row["args"][0] == "test" {
+                assert_eq!(
+                    row["args"],
+                    json!([
+                        "test",
+                        "--color",
+                        "never",
+                        "--locked",
+                        "--manifest-path",
+                        "crates/t/Cargo.toml",
+                        "--",
+                        "--format",
+                        "pretty"
+                    ])
+                );
+                if physical {
+                    assert_eq!(
+                        row["test_bin"],
+                        json!(target.canonicalize().unwrap().join("debug/tool"))
+                    );
+                    continue;
+                }
+            }
+            assert!(row["test_bin"].is_null());
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
