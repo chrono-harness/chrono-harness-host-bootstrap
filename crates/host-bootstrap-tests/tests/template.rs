@@ -466,27 +466,43 @@ fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
             "signal_line":49,"signal_command":"second proof"}
     ]);
     fs::write(root.join("recipe.json"), ordered.to_string()).unwrap();
-    for (stop, expected, proofs) in [(8, 1, 0), (9, 37, 1), (10, 37, 2), (0, 0, 2)] {
+    for (stop, expected, proofs, version, failure) in [
+        (8, 1, 0, "3", ""),
+        (9, 37, 1, "3", ""),
+        (10, 37, 2, "3", ""),
+        (0, 0, 2, "3", ""),
+        (0, 1, 0, "3", "disappear"),
+        (0, 127, 0, "5", "disappear"),
+    ] {
         fs::write(root.join("calls"), "").unwrap();
         let result = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"))
             .current_dir(&root)
             .env_clear()
             .env("PATH", &root)
             .env("COMPONENT_CHECK_CALLS", root.join("calls"))
-            .env("SCRATCH_FAILURE", "")
+            .env("SCRATCH_FAILURE", failure)
             .env("CLEANUP_RESULT", "0")
             .env("COMPONENT_CHECK_STOP", stop.to_string())
             .env("CARGO_TARGET_DIR", "my target/link")
             .args([
                 "component-check-v1",
                 "./check.sh",
-                "3",
+                version,
                 "recipe.json",
                 "--native",
             ])
             .output()
             .unwrap();
         assert_eq!(result.status.code(), Some(expected), "{stop}: {result:?}");
+        if failure == "disappear" {
+            let path = root.join("chrono-host-bootstrap");
+            let message = format!(
+                "./check.sh: line 44: {}: No such file or directory\n",
+                path.display()
+            );
+            assert_eq!(result.stderr, message.as_bytes());
+            symlink(env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"), path).unwrap();
+        }
         let rows: Vec<Value> = fs::read_to_string(root.join("calls"))
             .unwrap()
             .lines()

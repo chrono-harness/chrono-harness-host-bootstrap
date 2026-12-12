@@ -44,6 +44,9 @@ fn main() -> ExitCode {
             .write_all(format!("{row}\n").as_bytes())
             .unwrap();
         if let Ok(fail) = env::var("SCRATCH_FAILURE") {
+            if fail == "disappear" && args.get(1) == Some(&"native") {
+                fs::remove_file("chrono-host-bootstrap").unwrap();
+            }
             if next == 3 && name == Some("cargo") && fail.starts_with("signal/") {
                 let (_, signal, destination) = fail
                     .split_once('/')
