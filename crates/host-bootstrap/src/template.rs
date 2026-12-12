@@ -46,13 +46,14 @@ pub fn command_path_end(bytes: &[u8]) -> (end: usize)
     end
 }
 
-/// Select the tracked outputs this invocation may update.
+/// Preserve the platform shell status for failed command lookup.
 pub fn missing_command_status(missing: bool, macos: bool) -> (code: u8)
     ensures code == if missing || !macos {127u8} else {1u8},
 {
     if missing || !macos {127} else {1}
 }
 
+/// Select the tracked outputs this invocation may update.
 pub fn source_updates(ci: bool, instructions: bool) -> (writes: (bool, bool))
     ensures writes.0 == !ci, writes.1 == (!ci && instructions),
 {
@@ -975,7 +976,7 @@ pub fn ci_link_tools(
             };
             let Some(mut prefix) = std::env::var_os("RUNNER_TEMP") else {
                 if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() {
-                    return Ok(missing_parameter(64, "RUNNER_TEMP", None));
+                    return Ok(missing_parameter(63, "RUNNER_TEMP", None));
                 }
                 return Err("RUNNER_TEMP: parameter not set".into());
             };
@@ -1036,11 +1037,27 @@ pub fn ci_link_tools(
             return Ok(status);
         }
         if let Some(path) = &path_file {
-            let output = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map_err(|e| e.to_string())?;
+            let output = match fs::OpenOptions::new().create(true).append(true).open(path) {
+                Ok(file) => file,
+                Err(error) if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() => {
+                    let path = Path::new(path).display();
+                    let text = error.to_string();
+                    let reason = text.split(" (os error ").next().unwrap_or(&text);
+                    let (status, message) = if cfg!(target_os = "macos") {
+                        (1, format!("{path}: {reason}"))
+                    } else {
+                        let reason = if error.kind() == io::ErrorKind::NotFound {
+                            "Directory nonexistent"
+                        } else {
+                            reason
+                        };
+                        (2, format!("cannot create {path}: {reason}"))
+                    };
+                    eprintln!("{}", entry_message(73, &message));
+                    return Ok(status);
+                }
+                Err(error) => return Err(error.to_string()),
+            };
             let status = exit(
                 entry_output(
                     Command::new("dirname")
