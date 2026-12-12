@@ -32,17 +32,38 @@ fn main() -> ExitCode {
         use std::{fs, io::Write};
         let next = fs::read_to_string(&log).unwrap_or_default().lines().count() + 1;
         let row = serde_json::json!({"program":name, "args":arguments,
+            "test_bin":env::var("TEST_BIN").ok(),
+            "profile":env::var("PROFILE_BIN").ok(),
             "tmp":env::var_os("TMPDIR").map(std::path::PathBuf::from),
             "target":env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from)});
-        writeln!(
-            fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log)
-                .unwrap(),
-            "{row}"
-        )
-        .unwrap();
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .unwrap()
+            .write_all(format!("{row}\n").as_bytes())
+            .unwrap();
+        if name == Some("tee") {
+            use std::io::Read;
+            let mut data = Vec::new();
+            std::io::stdin().read_to_end(&mut data).unwrap();
+            fs::write(args[0], &data).unwrap();
+            std::io::stdout().write_all(&data).unwrap();
+            return env::var("TEE_RESULT")
+                .unwrap()
+                .parse::<u8>()
+                .unwrap()
+                .into();
+        }
+        if name == Some("grep") {
+            assert_eq!(args[0], "-Fxq");
+            let log = fs::read_to_string(args[2]).unwrap();
+            return u8::from(!log.lines().any(|line| line == args[1])).into();
+        }
+        if let (Some(&"test"), Ok(code)) = (args.first(), env::var("CARGO_RESULT")) {
+            println!("test first ... ok\ntest other ... ok");
+            return code.parse::<u8>().unwrap().into();
+        }
         match args.first().copied() {
             Some("build") => println!("cargo event"),
             Some("select-native-cargo-library") => print!("build/lib with spaces\n\n"),

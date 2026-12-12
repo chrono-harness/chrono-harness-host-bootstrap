@@ -40,12 +40,33 @@ pub fn failed_exec_code(legacy: bool, missing: bool, searched: bool) -> (status:
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step { FormatProduct, FormatTests, Build, Test, SelectLibrary, CheckSources }
 
-pub fn native_steps() -> (steps: [Step; 6])
-    ensures steps[0] is FormatProduct, steps[1] is FormatTests, steps[2] is Build,
+pub fn native_steps(logged: bool) -> (steps: [Step; 6])
+    ensures steps[0] is FormatProduct,
+        logged ==> (steps[1] is Build && steps[2] is FormatTests),
+        !logged ==> (steps[1] is FormatTests && steps[2] is Build),
         steps[3] is Test, steps[4] is SelectLibrary, steps[5] is CheckSources,
 {
     use self::Step::*;
-    [FormatProduct, FormatTests, Build, Test, SelectLibrary, CheckSources]
+    if logged {
+        [FormatProduct, Build, FormatTests, Test, SelectLibrary, CheckSources]
+    } else {
+        [FormatProduct, FormatTests, Build, Test, SelectLibrary, CheckSources]
+    }
+}
+
+pub fn pipeline_exit(test: u8, tee: u8) -> (out: u8)
+    ensures
+        (out == 0) == (test == 0 && tee == 0),
+        tee != 0 ==> out == tee,
+        tee == 0 ==> out == test,
+{
+    if tee == 0 { test } else { tee }
+}
+
+pub fn consumer_exit(grep: u8) -> (out: u8)
+    ensures (out == 0) == (grep == 0), grep != 0 ==> out == 1,
+{
+    if grep == 0 { 0 } else { 1 }
 }
 }
 
@@ -78,6 +99,19 @@ pub mod command {
         tests: PathBuf,
         sources: Vec<PathBuf>,
         lines: Lines,
+        consumers: Option<Consumers>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Consumers {
+        required: Vec<String>,
+        failure: String,
+        grep_line: usize,
+        color_after_manifest: bool,
+        #[serde(default)]
+        exports: std::collections::BTreeMap<String, String>,
+        physical_test_binary: Option<(String, String)>,
     }
 
     #[derive(Deserialize)]
@@ -199,6 +233,7 @@ pub mod command {
         scratch: PathBuf,
         target: OsString,
         library: OsString,
+        exports_active: bool,
     }
 
     impl Native<'_> {
@@ -207,6 +242,16 @@ pub mod command {
             command
                 .env("TMPDIR", &self.scratch)
                 .env("CARGO_TARGET_DIR", &self.target);
+            if let Some(consumers) = self
+                .recipe
+                .consumers
+                .as_ref()
+                .filter(|_| self.exports_active)
+            {
+                for (name, binary) in &consumers.exports {
+                    command.env(name, Path::new(&self.target).join("debug").join(binary));
+                }
+            }
             command
         }
 
@@ -240,6 +285,74 @@ pub mod command {
                     .arg(&self.recipe.product)
                     .stdout(output),
             )
+        }
+
+        fn test(&mut self) -> u8 {
+            let recipe = self.recipe;
+            let site = Site(self.entry, recipe.lines.test);
+            let Some(consumers) = &recipe.consumers else {
+                return site.run(
+                    self.child("cargo")
+                        .args(["test", "--locked", "--manifest-path"])
+                        .arg(&recipe.tests),
+                );
+            };
+            self.exports_active = !consumers.exports.is_empty();
+            let mut test = self.child("cargo");
+            test.arg("test");
+            if !consumers.color_after_manifest {
+                test.args(["--color", "never"]);
+            }
+            test.args(["--locked", "--manifest-path"])
+                .arg(&recipe.tests);
+            if consumers.color_after_manifest {
+                test.args(["--color", "never"]);
+            }
+            test.args(["--", "--format", "pretty"]);
+            if let Some((name, binary)) = &consumers.physical_test_binary {
+                let target = fs::canonicalize(&self.target).unwrap_or_else(|error| {
+                    let detail = error.to_string();
+                    let reason = detail.split(" (os error ").next().unwrap_or(&detail);
+                    site.report(
+                        1,
+                        format_args!("cd: {}: {reason}", self.target.to_string_lossy()),
+                    );
+                    PathBuf::from("/")
+                });
+                test.env(name, target.join("debug").join(binary));
+            }
+
+            let log = self.scratch.join("tests.log");
+            let (reader, writer) = match io::pipe() {
+                Ok(pipe) => pipe,
+                Err(error) => return site.report(1, error),
+            };
+            let cargo = test.stdout(writer).spawn();
+            drop(test);
+            let tee_status = site.run(self.child("tee").arg(&log).stdin(reader));
+            let test_status = match cargo {
+                Ok(mut child) => match child.wait() {
+                    Ok(status) => status_code(status),
+                    Err(error) => site.report(1, error),
+                },
+                Err(error) => site.launch_error(OsStr::new("cargo"), error),
+            };
+            let result = super::pipeline_exit(test_status, tee_status);
+            if result != 0 {
+                return result;
+            }
+            for name in &consumers.required {
+                let found = Site(self.entry, consumers.grep_line).run(
+                    self.child("grep")
+                        .arg("-Fxq")
+                        .arg(format!("test {name} ... ok"))
+                        .arg(&log),
+                );
+                if super::consumer_exit(found) != 0 {
+                    return coverage(&format!("{}: {name}", consumers.failure));
+                }
+            }
+            0
         }
 
         fn select(&mut self) -> u8 {
@@ -282,11 +395,7 @@ pub mod command {
                 Step::FormatProduct => self.format(&r.product, r.lines.format_product),
                 Step::FormatTests => self.format(&r.tests, r.lines.format_tests),
                 Step::Build => self.build(),
-                Step::Test => Site(self.entry, r.lines.test).run(
-                    self.child("cargo")
-                        .args(["test", "--locked", "--manifest-path"])
-                        .arg(&r.tests),
-                ),
+                Step::Test => self.test(),
                 Step::SelectLibrary => self.select(),
                 Step::CheckSources => {
                     let status = Site(self.entry, r.lines.sources).run(
@@ -351,13 +460,14 @@ pub mod command {
                 let target = nonempty("CARGO_TARGET_DIR")
                     .unwrap_or_else(|| scratch.join("cargo").into_os_string());
                 execute(
-                    &native_steps(),
+                    &native_steps(recipe.consumers.is_some()),
                     &mut Native {
                         recipe: &recipe,
                         entry,
                         scratch,
                         target,
                         library: OsString::new(),
+                        exports_active: false,
                     },
                 )
             }
