@@ -80,6 +80,7 @@ struct Receipt {
 
 #[cfg(not(verus_keep_ghost))]
 struct Original<'a> {
+    package: &'a str,
     artifact: Artifact,
     proof: &'a str,
 }
@@ -94,7 +95,7 @@ fn io_error(error: io::Error) -> String {
 #[cfg(not(verus_keep_ghost))]
 fn collect_records<'a>(
     mut bytes: &'a [u8],
-    libraries: &BTreeMap<String, Library>,
+    libraries: &'a BTreeMap<String, Library>,
 ) -> Result<BTreeMap<String, Original<'a>>, String> {
     let mut pending = None;
     let mut state = SerialProofs::new(libraries.len());
@@ -166,11 +167,18 @@ fn collect_records<'a>(
                         artifact.target.name, artifact.package_id
                     ));
                 }
-                if let Some((_, (name, _))) = requested {
+                if let Some((_, (name, library))) = requested {
                     let proof = pending
                         .take()
                         .ok_or_else(|| format!("missing verifier report for {name}"))?;
-                    results.insert(name.clone(), Original { artifact, proof });
+                    results.insert(
+                        name.clone(),
+                        Original {
+                            package: &library.package,
+                            artifact,
+                            proof,
+                        },
+                    );
                 }
             }
             other => {
@@ -236,12 +244,9 @@ impl Build {
     fn method(&self, packages: &[String]) -> Result<Method, String> {
         if packages.is_empty()
             || packages.iter().collect::<BTreeSet<_>>().len() != packages.len()
-            || packages.iter().any(|p| {
-                p.is_empty()
-                    || !p
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-            })
+            || packages
+                .iter()
+                .any(|p| !cargo::cargo_name(p.as_bytes(), true))
         {
             return Err("expected unique Cargo package names".into());
         }
@@ -287,13 +292,14 @@ impl Build {
         })
     }
 
-    fn output_paths(&self, artifact: &Artifact) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    fn output_paths(&self, original: &Original<'_>) -> Result<(PathBuf, Vec<PathBuf>), String> {
+        let artifact = &original.artifact;
         let debug = self.directory.join("target/debug");
         let [reported, metadata] = artifact.filenames.as_slice() else {
             return Err("unexpected Cargo library outputs".into());
         };
         let target = &artifact.target.name;
-        let (fingerprints, published_dir) = match artifact.target.kind.as_slice() {
+        let (legacy_dir, published_dir) = match artifact.target.kind.as_slice() {
             [kind] if kind == "lib" => (debug.join("deps"), debug.clone()),
             [kind] if kind == "example" => (debug.join("examples"), debug.join("examples")),
             _ => return Err(format!("unsupported Cargo target {target}")),
@@ -309,12 +315,22 @@ impl Build {
             library.to_str().ok_or("invalid library path")?.to_owned(),
             artifact.filenames[1].clone(),
         ];
-        let layout = crate::verified_cargo::compiler_library_paths(
-            fingerprints.as_os_str().as_encoded_bytes(),
-            target.as_bytes(),
-            &names,
-            artifact.executable.is_some(),
-        )
+        let layout = if metadata.parent() == Some(&legacy_dir) {
+            cargo::compiler_library_paths(
+                legacy_dir.as_os_str().as_encoded_bytes(),
+                target.as_bytes(),
+                &names,
+                artifact.executable.is_some(),
+            )
+        } else {
+            cargo::unit_library_paths(
+                debug.join("build").as_os_str().as_encoded_bytes(),
+                original.package.as_bytes(),
+                target.as_bytes(),
+                &names,
+                artifact.executable.is_some(),
+            )
+        }
         .ok_or_else(|| format!("invalid Cargo fingerprint paths for {target}"))?;
         let dependency =
             PathBuf::from(String::from_utf8(layout.dependency).map_err(|e| e.to_string())?);
@@ -325,13 +341,13 @@ impl Build {
         Ok((dependency, files))
     }
 
-    fn outputs(&self, artifact: &Artifact) -> Result<(PathBuf, Vec<PathBuf>), String> {
-        let (dependency, files) = self.output_paths(artifact)?;
+    fn outputs(&self, original: &Original<'_>) -> Result<(PathBuf, Vec<PathBuf>), String> {
+        let (dependency, files) = self.output_paths(original)?;
         if let [library, _, _, published] = files.as_slice() {
             if file_identity(published)? != file_identity(library)? {
                 return Err(format!(
                     "published library differs for {}",
-                    artifact.target.name
+                    original.artifact.target.name
                 ));
             }
         }
@@ -364,7 +380,7 @@ impl Build {
     ) -> Result<BTreeMap<PathBuf, Identity>, String> {
         let mut paths = Vec::new();
         for original in originals.values() {
-            let (dep, files) = self.outputs(&original.artifact)?;
+            let (dep, files) = self.outputs(original)?;
             paths.push(dep);
             paths.extend(files);
         }
@@ -585,7 +601,7 @@ impl Build {
         if !cargo::one_successful_proof(&proof_rows(contract, &[original.proof])?) {
             return Err(format!("unverified Cargo proof {package}"));
         }
-        let (dep, outputs) = self.outputs(&original.artifact)?;
+        let (dep, outputs) = self.outputs(original)?;
         let required = sources
             .iter()
             .map(|s| checked_path(&self.root, s))
@@ -759,7 +775,7 @@ impl Replay {
                 return Err("Cargo report differs from its serial target".into());
             }
             reports.push(original.proof);
-            let (dep, files) = build.output_paths(&original.artifact)?;
+            let (dep, files) = build.output_paths(original)?;
             if dep != row.dep_info.path
                 || files[0] != row.artifact.path
                 || self.receipt.files.get(&dep)
