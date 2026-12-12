@@ -173,9 +173,28 @@ fn main() {
         symlink(t, root.join("bin").join(n)).unwrap();
     }
     let mut failed = 0;
-    for case in 0..=33 {
+    let proofs = if recipe.ends_with("judge-ci.json") {
+        4
+    } else {
+        6
+    };
+    for case in 0..(34 + 2 * proofs) {
         let expected = observe(&root, original, case);
         let got = observe(&root, candidate, case);
+        if case >= 34 {
+            let proof = (case - 34) / 2;
+            let exit = expected.status.0.unwrap();
+            if case % 2 == 0 {
+                assert_ne!(exit, 0);
+            } else {
+                assert_eq!(exit, 40 + proof as i32);
+            }
+            assert!(expected.calls.last().unwrap().starts_with("rm "));
+            println!(
+                "proof {proof} exit={exit} error={:?}",
+                String::from_utf8_lossy(&expected.err)
+            );
+        }
         if got != expected {
             failed += 1;
             eprintln!("old {expected:?}\nnew {got:?}");

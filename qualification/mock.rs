@@ -13,6 +13,7 @@ fn main() -> ExitCode {
     let vars = [
         "CHRONO_TEST_MIXED",
         "CHRONO_TEST_ROUTES",
+        "CHRONO_TEST_CI",
         "PATH",
         "TMPDIR",
         "CARGO_TARGET_DIR",
@@ -88,6 +89,17 @@ fn main() -> ExitCode {
             println!("lib with spaces");
         }
         ("chrono-host-bootstrap", "check-compiler-sources") if case == 16 => return 32.into(),
+        ("chrono-host-bootstrap", "check-compiler-sources") if case >= 34 => {
+            // The native check is call eight. Remove this mock just before
+            // a selected proof, or return a distinct failure on that proof.
+            let proof = (case - 34) / 2;
+            if case % 2 == 0 && index == 8 + proof {
+                fs::remove_file("bin/chrono-host-bootstrap").unwrap();
+            }
+            if case % 2 != 0 && index == 9 + proof {
+                return (40 + proof as u8).into();
+            }
+        }
         _ => (),
     }
     ExitCode::SUCCESS

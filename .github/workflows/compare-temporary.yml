@@ -1,7 +1,7 @@
-name: Compare signal handling in native checks
+name: Compare native checks and proof inputs
 on:
   push:
-    branches: [fixture/193-native-interruption]
+    branches: [fixture/197-proof-inputs]
 permissions:
   contents: read
 jobs:
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: e8ea3a89b65cfd4f5aff9eb94397556e606adfc6
+          ref: e1173e5d52a3e0de082d469d0aee28adefbf12ca
           path: owner
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -23,27 +23,15 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: chrono-harness/chrono-harness-judge-cost
-          ref: ec0d97ed3096100dd55b356ae85e65a36fdc7b7d
-          path: original-judge-cost
+          repository: chrono-harness/chrono-harness-judge-ci
+          ref: e7abb99b0231ecc2b5a2ec4790de2ce8a3939fca
+          path: original-judge-ci
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: chrono-harness/chrono-harness-judge-mixed
-          ref: cf0e6f3209f15b7b79df9b9e7b79974cd5123ee8
-          path: original-judge-mixed
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: chrono-harness/chrono-harness-judge-routes
-          ref: 0f7a2105c0d549743e5994f68e790ca3fd919eb1
-          path: original-judge-routes
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: chrono-harness/chrono-harness-worktree
-          ref: 166da122d6bfac7e8745e99302ade9889d6c247b
-          path: original-worktree
+          repository: chrono-harness/chrono-harness-ci
+          ref: 99d670c0cd1b64085a851523864eb395df444595
+          path: original-ci
           persist-credentials: false
       - name: Build the host's check executable and Rust command fixtures
         id: build
@@ -52,27 +40,24 @@ jobs:
         run: |
           cargo build --locked --manifest-path owner/crates/host-bootstrap/Cargo.toml --bin chrono-host-bootstrap
           rustc --edition 2024 fixture/qualification/signals.rs -o "$RUNNER_TEMP/signals"
-      - name: Send SIGINT and SIGTERM to the judge-cost command, group and child
+          rustc --edition 2024 fixture/qualification/mock.rs -o "$RUNNER_TEMP/mock"
+          rustc --edition 2024 fixture/qualification/compare.rs -o "$RUNNER_TEMP/compare"
+      - name: Compare judge-ci proof input order, failures, signals and cleanup
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          "$RUNNER_TEMP/signals" original-judge-cost/check.sh fixture/qualification/check.sh fixture/qualification/judge-cost.json "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/check-judge-cost" > judge-cost-cases.txt 2> judge-cost-errors.txt
-      - name: Send SIGINT and SIGTERM to the judge-mixed command, group and child
+          "$RUNNER_TEMP/signals" original-judge-ci/check.sh fixture/qualification/check.sh fixture/qualification/judge-ci.json "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/interrupt-judge-ci" > judge-ci-signals.txt 2> judge-ci-signal-errors.txt
+          "$RUNNER_TEMP/compare" original-judge-ci/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/judge-ci.json "$RUNNER_TEMP/check-judge-ci" > judge-ci-cases.txt 2> judge-ci-errors.txt
+      - name: Compare ci proof input order, failures, signals and cleanup
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          "$RUNNER_TEMP/signals" original-judge-mixed/check.sh fixture/qualification/check.sh fixture/qualification/judge-mixed.json "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/check-judge-mixed" > judge-mixed-cases.txt 2> judge-mixed-errors.txt
-      - name: Send SIGINT and SIGTERM to the judge-routes command, group and child
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          "$RUNNER_TEMP/signals" original-judge-routes/check.sh fixture/qualification/check.sh fixture/qualification/judge-routes.json "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/check-judge-routes" > judge-routes-cases.txt 2> judge-routes-errors.txt
-      - name: Send SIGINT and SIGTERM to the worktree command, group and child
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          "$RUNNER_TEMP/signals" original-worktree/check.sh fixture/qualification/check.sh fixture/qualification/worktree.json "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/check-worktree" > worktree-cases.txt 2> worktree-errors.txt
+          "$RUNNER_TEMP/signals" original-ci/check.sh fixture/qualification/check.sh fixture/qualification/ci.json "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/interrupt-ci" > ci-signals.txt 2> ci-signal-errors.txt
+          "$RUNNER_TEMP/compare" original-ci/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/ci.json "$RUNNER_TEMP/check-ci" > ci-cases.txt 2> ci-errors.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: signals-${{ matrix.os }}
           path: |
+            *-signals.txt
             *-cases.txt
             *-errors.txt
           retention-days: 7
