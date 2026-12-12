@@ -699,6 +699,52 @@ fn ci_links_follow_installer_order_and_stop_on_manager_failure() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn hosted_component_requires_its_recipe_stage_even_with_mise_available() {
+    use std::{fs, os::unix::fs::symlink, process::Command};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    symlink(
+        env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+        dir.join("mise"),
+    )
+    .unwrap();
+    let request = serde_json::json!({
+        "stage_prefix": "component-mise.", "recipe": "mise.toml", "tools": [],
+        "fixed_lines": {},
+        "lines": {"stage": 22, "refresh": 27, "platform": 37, "platform_error": 38,
+            "download": 41, "checksum": 42, "chmod": 43, "bin": 52, "tool_loop": 53,
+            "fixed_path": 70, "invalid_path": 71, "install": 74, "which": 75,
+            "link": 77, "path": 79, "done": 82}
+    });
+    fs::write(dir.join("request.json"), request.to_string()).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"))
+        .current_dir(dir)
+        .args(["ci-install-component-v1", "request.json"])
+        .env("PATH", dir)
+        .env("GITHUB_ACTIONS", "true")
+        .env("CHRONO_PUBLIC_SH_ENTRY", ".chrono-harness/ci/install.sh")
+        .env_remove("RUNNER_TEMP")
+        .output()
+        .unwrap();
+    let (code, diagnostic) = if cfg!(target_os = "macos") {
+        (
+            1,
+            ".chrono-harness/ci/install.sh: line 22: RUNNER_TEMP: unbound variable\n",
+        )
+    } else {
+        (
+            2,
+            ".chrono-harness/ci/install.sh: 22: RUNNER_TEMP: parameter not set\n",
+        )
+    };
+    assert_eq!(run.status.code(), Some(code));
+    assert_eq!(run.stderr, diagnostic.as_bytes());
+    assert!(run.stdout.is_empty());
+    assert!(!dir.join(".chrono-harness/bin").exists());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn ci_install_manager_observes_platform_digest_and_external_failures() {
     use std::{env, fs, os::unix::fs::symlink, process::Command};
     let root = tempfile::tempdir().unwrap();

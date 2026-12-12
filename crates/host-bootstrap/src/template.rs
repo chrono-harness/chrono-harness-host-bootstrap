@@ -6,6 +6,10 @@ use crate::verified_bindings::byte_prefix;
 use vstd::prelude::*;
 
 verus! {
+pub fn stage_component_recipe(registered: bool, hosted: bool) -> (stage: bool)
+    ensures stage == (registered && hosted),
+{ registered && hosted }
+
 pub fn use_component_output(hosted: bool, mapped: bool) -> (used: bool)
     ensures used == (hosted && mapped),
 { hosted && mapped }
@@ -673,7 +677,9 @@ pub fn ci_install_tools(tools: &[std::ffi::OsString]) -> Result<u8, String> {
     with_ci_manager(
         "bootstrap-mise.",
         None,
-        |manager, _, hosted, cleanup_line| link_tools_at(manager, tools, hosted, cleanup_line),
+        |manager, _, hosted, cleanup_line| {
+            link_tools_at(manager, tools, hosted, cleanup_line, None)
+        },
     )
 }
 
@@ -763,11 +769,110 @@ fn missing_parameter(line: u32, name: &str, required: Option<&str>) -> u8 {
     if mac { 1 } else { 2 }
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComponentInstall {
+    stage_prefix: String,
+    recipe: PathBuf,
+    tools: Vec<String>,
+    lines: ComponentLines,
+    fixed_lines: std::collections::BTreeMap<String, u32>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComponentLines {
+    stage: u32,
+    refresh: u32,
+    platform: u32,
+    platform_error: u32,
+    download: u32,
+    checksum: u32,
+    chmod: u32,
+    bin: u32,
+    tool_loop: u32,
+    fixed_path: u32,
+    invalid_path: u32,
+    install: u32,
+    which: u32,
+    link: u32,
+    path: u32,
+    done: u32,
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn ci_install_component(request: &Path) -> Result<u8, String> {
+    let bytes = fs::read(request).map_err(|error| error.to_string())?;
+    let plan: ComponentInstall =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    if plan.stage_prefix.is_empty()
+        || !plan
+            .stage_prefix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    {
+        return Err("invalid CI stage prefix".into());
+    }
+    if !plan
+        .recipe
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+        || plan.recipe.as_os_str().is_empty()
+    {
+        return Err("expected a checkout-relative CI recipe".into());
+    }
+    let tools: Vec<std::ffi::OsString> = plan.tools.iter().map(Into::into).collect();
+    for declaration in &plan.tools {
+        if let Some((name, _)) = declaration.split_once('=') {
+            if !plan.fixed_lines.contains_key(name) {
+                return Err(format!("missing CI diagnostic line for {name}"));
+            }
+        }
+    }
+    let cwd = std::env::var_os("PWD")
+        .filter(|p| {
+            Path::new(p).metadata().is_ok_and(|m| {
+                use std::os::unix::fs::MetadataExt;
+                Path::new(".")
+                    .metadata()
+                    .is_ok_and(|c| c.dev() == m.dev() && c.ino() == m.ino())
+            })
+        })
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?);
+    run_ci_manager(
+        &plan.stage_prefix,
+        None,
+        Some(&plan),
+        |manager, stage, hosted, cleanup_line| {
+            link_tools_at(
+                manager,
+                &tools,
+                false,
+                cleanup_line,
+                Some((&plan, stage.unwrap_or(&cwd), hosted)),
+            )
+        },
+    )
+}
+
 /// Resolve the manager and retain its temporary directory throughout the installation.
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn with_ci_manager(
     stage_prefix: &str,
     data_directory: Option<&std::ffi::OsStr>,
+    install: impl FnOnce(&std::ffi::OsStr, Option<&Path>, bool, &mut u32) -> Result<u8, String>,
+) -> Result<u8, String> {
+    run_ci_manager(stage_prefix, data_directory, None, install)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn run_ci_manager(
+    stage_prefix: &str,
+    data_directory: Option<&std::ffi::OsStr>,
+    component: Option<&ComponentInstall>,
     install: impl FnOnce(&std::ffi::OsStr, Option<&Path>, bool, &mut u32) -> Result<u8, String>,
 ) -> Result<u8, String> {
     use crate::verified_bindings::{ci_manager, ci_mise_asset, ci_mise_digest};
@@ -784,12 +889,14 @@ pub(crate) fn with_ci_manager(
     });
     // The macOS shell attributes an EXIT trap to the active compound command.
     let mut cleanup_line = 20;
-    match ci_manager(available, hosted) {
-        "existing" => return install(OsStr::new("mise"), None, hosted, &mut cleanup_line),
-        "unavailable" => return Err("Install mise and run mise trust in the checkout".into()),
-        _ => (),
+    let manager_mode = ci_manager(available, hosted);
+    let staged_recipe = stage_component_recipe(component.is_some(), hosted);
+    if manager_mode == "unavailable" {
+        return Err("Install mise and run mise trust in the checkout".into());
     }
-
+    if manager_mode == "existing" && !staged_recipe {
+        return install(OsStr::new("mise"), None, hosted, &mut cleanup_line);
+    }
     let configured = |tool: &str| {
         let mut cmd = Command::new(tool);
         if let Some(directory) = data_directory {
@@ -797,24 +904,42 @@ pub(crate) fn with_ci_manager(
         }
         cmd
     };
-    let uname = |option| -> Result<String, String> {
-        let out = entry_output(configured("uname").arg(option).stderr(Stdio::inherit()), 25)?;
-        let end = command_path_end(&out.stdout);
-        Ok(String::from_utf8_lossy(&out.stdout[..end]).into_owned())
+    let platform_asset = |trusted: Option<&Path>| -> Result<(&str, &str), String> {
+        let uname = |option| -> Result<String, String> {
+            let mut command = configured("uname");
+            if let Some(directory) = trusted {
+                command.env("MISE_TRUSTED_CONFIG_PATHS", directory);
+            }
+            let out = entry_output(
+                command.arg(option).stderr(Stdio::inherit()),
+                component.map_or(25, |p| p.lines.platform),
+            )?;
+            let end = command_path_end(&out.stdout);
+            Ok(String::from_utf8_lossy(&out.stdout[..end]).into_owned())
+        };
+        let platform = format!("{}/{}", uname("-s")?, uname("-m")?);
+        let asset = ci_mise_asset(&platform).ok_or("Unsupported runner platform")?;
+        Ok((
+            asset,
+            ci_mise_digest(asset).ok_or("Unsupported runner platform")?,
+        ))
     };
-    let platform = format!("{}/{}", uname("-s")?, uname("-m")?);
-    let asset = ci_mise_asset(&platform).ok_or("Unsupported runner platform")?;
-    let digest = ci_mise_digest(asset).ok_or("Unsupported runner platform")?;
+    let early_asset = if staged_recipe {
+        None
+    } else {
+        Some(platform_asset(None)?)
+    };
+    let stage_line = component.map_or(28, |p| p.lines.stage);
     let public_entry =
         data_directory.is_none() && std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some();
     let Some(temp) = std::env::var_os("RUNNER_TEMP") else {
         if public_entry {
-            return Ok(missing_parameter(28, "RUNNER_TEMP", None));
+            return Ok(missing_parameter(stage_line, "RUNNER_TEMP", None));
         }
         return Err("RUNNER_TEMP: parameter not set".into());
     };
     let native_stage;
-    let stage = if public_entry {
+    let stage = if public_entry || staged_recipe {
         use std::os::unix::ffi::OsStringExt;
         let parent = PathBuf::from(temp);
         let out = entry_output(
@@ -822,7 +947,7 @@ pub(crate) fn with_ci_manager(
                 .arg("-d")
                 .arg(parent.join(format!("{stage_prefix}XXXXXXXX")))
                 .stderr(Stdio::inherit()),
-            28,
+            stage_line,
         )?;
         if !out.status.success() {
             return Ok(crate::verified_bindings::native_policy::shell_exit(
@@ -850,7 +975,48 @@ pub(crate) fn with_ci_manager(
             .map_err(|e| e.to_string())?;
         native_stage.path().to_owned()
     };
+    let mut exported = false;
     let install = || -> Result<u8, String> {
+        if let Some(plan) = component {
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+            let mut expression =
+                br#"s|url = "\(https://github\.com/[^"]*\)"|url = "\1?request="#.to_vec();
+            expression.extend_from_slice(stage.file_name().unwrap_or_default().as_bytes());
+            expression.extend_from_slice(br#""|"#);
+            let output = fs::File::create(stage.join("mise.toml")).map_err(|e| e.to_string())?;
+            cleanup_line = plan.lines.refresh;
+            let result = entry_output(
+                Command::new("sed")
+                    .arg(std::ffi::OsString::from_vec(expression))
+                    .arg(&plan.recipe)
+                    .stdin(Stdio::inherit())
+                    .stdout(output)
+                    .stderr(Stdio::inherit()),
+                cleanup_line,
+            )?;
+            if !result.status.success() {
+                return Ok(crate::verified_bindings::native_policy::shell_exit(
+                    result.status.code(),
+                    result.status.signal(),
+                ));
+            }
+            exported = true;
+            if manager_mode == "existing" {
+                return install(OsStr::new("mise"), Some(&stage), hosted, &mut cleanup_line);
+            }
+            cleanup_line = plan.lines.platform_error;
+        }
+        let configured = |name: &str| {
+            let mut command = configured(name);
+            if exported {
+                command.env("MISE_TRUSTED_CONFIG_PATHS", &stage);
+            }
+            command
+        };
+        let (asset, digest) = match early_asset {
+            Some(selected) => selected,
+            None => platform_asset(Some(&stage))?,
+        };
         let manager = stage.join("mise");
         let url = format!(
             "https://github.com/jdx/mise/releases/download/v2026.11.12/mise-v2026.11.12-{asset}"
@@ -868,7 +1034,11 @@ pub(crate) fn with_ci_manager(
                 "--output",
             ]);
         }
-        let code = entry_run(download.arg(&manager), 31)?;
+        let download_line = component.map_or(31, |p| p.lines.download);
+        if component.is_some() {
+            cleanup_line = download_line;
+        }
+        let code = entry_run(download.arg(&manager), download_line)?;
         if code != 0 {
             return Ok(code);
         }
@@ -877,6 +1047,10 @@ pub(crate) fn with_ci_manager(
         let mut input = tempfile::tempfile().map_err(|e| e.to_string())?;
         writeln!(input, "{digest}  mise").map_err(|e| e.to_string())?;
         input.rewind().map_err(|e| e.to_string())?;
+        let checksum_line = component.map_or(32, |p| p.lines.checksum);
+        if component.is_some() {
+            cleanup_line = checksum_line;
+        }
         let checksum = entry_output(
             configured("shasum")
                 .args(["-a", "256", "-c", "-"])
@@ -884,7 +1058,7 @@ pub(crate) fn with_ci_manager(
                 .stdin(input)
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit()),
-            32,
+            checksum_line,
         )?
         .status;
         let code =
@@ -893,7 +1067,11 @@ pub(crate) fn with_ci_manager(
             return Ok(code);
         }
         if public_entry {
-            let code = entry_run(Command::new("chmod").arg("700").arg(&manager), 33)?;
+            let chmod_line = component.map_or(33, |p| p.lines.chmod);
+            if component.is_some() {
+                cleanup_line = chmod_line;
+            }
+            let code = entry_run(configured("chmod").arg("700").arg(&manager), chmod_line)?;
             if code != 0 {
                 return Ok(code);
             }
@@ -904,7 +1082,7 @@ pub(crate) fn with_ci_manager(
         install(manager.as_os_str(), Some(&stage), hosted, &mut cleanup_line)
     };
     let mut result = install();
-    if public_entry {
+    if public_entry || staged_recipe {
         if let Err(message) = &result {
             eprintln!("{message}");
             result = Ok(1);
@@ -914,7 +1092,11 @@ pub(crate) fn with_ci_manager(
         } else {
             1
         };
-        let cleanup = entry_run(Command::new("rm").args(["-rf", "--"]).arg(stage), trap_line)?;
+        let mut remove = Command::new("rm");
+        if exported {
+            remove.env("MISE_TRUSTED_CONFIG_PATHS", &stage);
+        }
+        let cleanup = entry_run(remove.args(["-rf", "--"]).arg(stage), trap_line)?;
         if cleanup != 0 {
             return Ok(cleanup);
         }
@@ -928,7 +1110,7 @@ pub fn ci_link_tools(
     tools: &[std::ffi::OsString],
     trust_checkout: bool,
 ) -> Result<u8, String> {
-    link_tools_at(manager, tools, trust_checkout, &mut 0)
+    link_tools_at(manager, tools, trust_checkout, &mut 0, None)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -937,6 +1119,7 @@ fn link_tools_at(
     tools: &[std::ffi::OsString],
     trust_checkout: bool,
     cleanup_line: &mut u32,
+    component: Option<(&ComponentInstall, &Path, bool)>,
 ) -> Result<u8, String> {
     use std::ffi::{OsStr, OsString};
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -949,14 +1132,25 @@ fn link_tools_at(
     let hosted = std::env::var_os("GITHUB_ACTIONS").as_deref() == Some(OsStr::new("true"));
     let path_file = std::env::var_os("GITHUB_PATH").filter(|path| !path.is_empty());
     let links = Path::new(".chrono-harness/bin");
-    *cleanup_line = 45;
-    let status = entry_run(Command::new("mkdir").arg("-p").arg(links), 45)?;
+    let lines = component.map(|(p, _, _)| &p.lines);
+    let configured = |name: &OsStr| {
+        let mut cmd = Command::new(name);
+        if let Some((_, dir, true)) = component {
+            cmd.env("MISE_TRUSTED_CONFIG_PATHS", dir);
+        }
+        cmd
+    };
+    *cleanup_line = lines.map_or(45, |l| l.bin);
+    let status = entry_run(
+        configured(OsStr::new("mkdir")).arg("-p").arg(links),
+        *cleanup_line,
+    )?;
     if status != 0 {
         return Ok(status);
     }
 
     for declaration in tools {
-        *cleanup_line = 46;
+        *cleanup_line = lines.map_or(46, |l| l.tool_loop);
         let declaration = declaration.to_str().ok_or("invalid CI tool declaration")?;
         let (name, variable) = declaration.split_once('=').unwrap_or((declaration, ""));
         if name.is_empty()
@@ -972,6 +1166,13 @@ fn link_tools_at(
         let executable = if use_component_output(hosted, !variable.is_empty()) {
             let Some(value) = std::env::var_os(variable).filter(|v| !v.is_empty()) else {
                 let detail = format!("missing fixed {name} from the installation Action");
+                if let Some((p, _, _)) = component {
+                    *cleanup_line = p.fixed_lines[name];
+                    let status = missing_parameter(*cleanup_line, variable, Some(&detail));
+                    // The macOS shell uses its EXIT trap status for a failed
+                    // parameter expansion after the component stage exists.
+                    return Ok(if cfg!(target_os = "macos") { 0 } else { status });
+                }
                 if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() {
                     let order = [
                         "chrono-ci",
@@ -994,7 +1195,7 @@ fn link_tools_at(
             };
             let Some(mut prefix) = std::env::var_os("RUNNER_TEMP") else {
                 if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() {
-                    *cleanup_line = 63;
+                    *cleanup_line = lines.map_or(63, |l| l.fixed_path);
                     return Ok(missing_parameter(*cleanup_line, "RUNNER_TEMP", None));
                 }
                 return Err("RUNNER_TEMP: parameter not set".into());
@@ -1005,17 +1206,20 @@ fn link_tools_at(
                 prefix.as_bytes(),
                 format!("/{name}").as_bytes(),
             ) {
-                *cleanup_line = 65;
+                *cleanup_line = lines.map_or(65, |l| l.invalid_path);
                 return Err(format!("Invalid verified executable path for {name}"));
             }
             if rustix::fs::access(Path::new(&value), rustix::fs::Access::EXEC_OK).is_err() {
-                *cleanup_line = 63;
+                *cleanup_line = lines.map_or(63, |l| l.fixed_path);
                 return Ok(1);
             }
             value
         } else {
             let manager_command = || -> Result<Command, String> {
-                let mut command = Command::new(manager);
+                let mut command = configured(manager);
+                if let Some((_, directory, _)) = component {
+                    command.arg("-C").arg(directory);
+                }
                 if trust_checkout {
                     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
                     command.env("MISE_TRUSTED_CONFIG_PATHS", cwd);
@@ -1034,12 +1238,15 @@ fn link_tools_at(
             if !found.status.success() {
                 let status = entry_run(
                     manager_command()?.args(["install", &format!("http:{name}")]),
-                    68,
+                    lines.map_or(68, |l| l.install),
                 )?;
                 if status != 0 {
                     return Ok(status);
                 }
-                found = entry_output(which()?.stderr(Stdio::inherit()), 69)?;
+                found = entry_output(
+                    which()?.stderr(Stdio::inherit()),
+                    lines.map_or(69, |l| l.which),
+                )?;
                 if !found.status.success() {
                     return Ok(exit(found.status));
                 }
@@ -1048,11 +1255,11 @@ fn link_tools_at(
             OsString::from_vec(found.stdout)
         };
         let status = entry_run(
-            Command::new("ln")
+            configured(OsStr::new("ln"))
                 .arg("-sfn")
                 .arg(&executable)
                 .arg(links.join(name)),
-            71,
+            lines.map_or(71, |l| l.link),
         )?;
         if status != 0 {
             return Ok(status);
@@ -1074,19 +1281,19 @@ fn link_tools_at(
                         };
                         (2, format!("cannot create {path}: {reason}"))
                     };
-                    eprintln!("{}", entry_message(73, &message));
+                    eprintln!("{}", entry_message(lines.map_or(73, |l| l.path), &message));
                     return Ok(status);
                 }
                 Err(error) => return Err(error.to_string()),
             };
             let status = exit(
                 entry_output(
-                    Command::new("dirname")
+                    configured(OsStr::new("dirname"))
                         .arg(executable)
                         .stdin(Stdio::inherit())
                         .stdout(output)
                         .stderr(Stdio::inherit()),
-                    73,
+                    lines.map_or(73, |l| l.path),
                 )?
                 .status,
             );
@@ -1095,6 +1302,6 @@ fn link_tools_at(
             }
         }
     }
-    *cleanup_line = 76;
+    *cleanup_line = lines.map_or(76, |l| l.done);
     Ok(0)
 }
