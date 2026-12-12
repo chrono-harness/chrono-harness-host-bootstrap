@@ -38,6 +38,28 @@ pub fn failed_exec_code(legacy: bool, missing: bool, searched: bool) -> (status:
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field { Name, Line, Percent, Literal }
+
+// Only the string and integer positions from Bash's two gettext formats are substituted.
+pub fn diagnostic_field(token: &[u8]) -> (field: Field)
+    ensures
+        (field is Name) == (token@ == b"%s"@ || token@ == b"%1$s"@),
+        (field is Line) == (token@ == b"%d"@ || token@ == b"%2$d"@),
+        (field is Percent) == (token@ == b"%%"@),
+        (field is Literal) == (!(field is Name) && !(field is Line) && !(field is Percent)),
+{
+    assert(b"%s"@.len() == 2);
+    assert(b"%d"@.len() == 2);
+    assert(b"%%"@.len() == 2);
+    assert(b"%1$s"@.len() == 4);
+    assert(b"%2$d"@.len() == 4);
+    if equal_bytes(token, b"%s") || equal_bytes(token, b"%1$s") { Field::Name }
+    else if equal_bytes(token, b"%d") || equal_bytes(token, b"%2$d") { Field::Line }
+    else if equal_bytes(token, b"%%") { Field::Percent }
+    else { Field::Literal }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step { FormatProduct, FormatTests, Build, Test, SelectLibrary, CheckSources }
 
 pub fn native_steps(logged: bool) -> (steps: [Step; 6])
@@ -129,20 +151,74 @@ pub mod command {
         sources: usize,
     }
 
-    struct Site<'a>(&'a OsStr, usize);
+    struct Entry<'a> {
+        name: &'a OsStr,
+        line: &'a OsStr,
+        builtin: &'a OsStr,
+        missing: &'a OsStr,
+        exec_missing: &'a OsStr,
+    }
+
+    // Render translated bytes once. Program names are opaque, including percent signs.
+    fn translated(format: &OsStr, name: &OsStr, line: usize) -> Vec<u8> {
+        use super::{Field, diagnostic_field};
+        let mut bytes = format.as_bytes();
+        let mut output = Vec::new();
+        while let Some((&byte, rest)) = bytes.split_first() {
+            let len = if bytes.get(2) == Some(&b'$') { 4 } else { 2 };
+            if byte == b'%'
+                && let Some(token) = bytes.get(..len)
+            {
+                match diagnostic_field(token) {
+                    Field::Name => output.extend_from_slice(name.as_bytes()),
+                    Field::Line => output.extend_from_slice(line.to_string().as_bytes()),
+                    Field::Percent => output.push(b'%'),
+                    Field::Literal => {
+                        output.push(byte);
+                        bytes = rest;
+                        continue;
+                    }
+                }
+                bytes = &bytes[len..];
+            } else {
+                output.push(byte);
+                bytes = rest;
+            }
+        }
+        output
+    }
+
+    struct Site<'a>(&'a Entry<'a>, usize);
 
     impl Site<'_> {
         fn report(&self, code: u8, message: impl std::fmt::Display) -> u8 {
-            eprintln!("{}: line {}: {message}", self.0.to_string_lossy(), self.1);
+            let mut bytes = self.0.name.as_bytes().to_owned();
+            bytes.push(b':');
+            bytes.extend_from_slice(self.0.line.as_bytes());
+            bytes.extend_from_slice(format!("{}: {message}", self.1).as_bytes());
+            self.emit(code, bytes)
+        }
+
+        fn builtin(&self, code: u8, message: impl std::fmt::Display) -> u8 {
+            let mut bytes = translated(self.0.builtin, self.0.name, self.1);
+            bytes.extend_from_slice(message.to_string().as_bytes());
+            self.emit(code, bytes)
+        }
+
+        fn emit(&self, code: u8, mut bytes: Vec<u8>) -> u8 {
+            use io::Write;
+            bytes.push(b'\n');
+            let _ = io::stderr().lock().write_all(&bytes);
             code
         }
 
         fn launch_error(&self, program: &OsStr, err: io::Error) -> u8 {
             let name = program.to_string_lossy();
             match err.kind() {
-                io::ErrorKind::NotFound if !program.as_bytes().contains(&b'/') => {
-                    self.report(127, format_args!("{name}: command not found"))
-                }
+                io::ErrorKind::NotFound if !program.as_bytes().contains(&b'/') => self.report(
+                    127,
+                    format_args!("{name}: {}", self.0.missing.to_string_lossy()),
+                ),
                 _ => {
                     let detail = err.to_string();
                     let reason = detail.split(" (os error ").next().unwrap_or(&detail);
@@ -172,10 +248,10 @@ pub mod command {
             let missing = error.kind() == io::ErrorKind::NotFound;
             let code = failed_exec_code(bash_major == "3", missing, searched);
             if searched && missing {
-                return self.report(
-                    code,
-                    format_args!("exec: {}: not found", program.to_string_lossy()),
-                );
+                let mut bytes = translated(self.0.builtin, self.0.name, self.1);
+                bytes.extend_from_slice(b"exec: ");
+                bytes.extend(translated(self.0.exec_missing, program, self.1));
+                return self.emit(code, bytes);
             }
             let absolute = env::current_dir().unwrap_or_default().join(program);
             let detail = error.to_string();
@@ -198,7 +274,7 @@ pub mod command {
     }
 
     struct Local<'a> {
-        entry: &'a OsStr,
+        entry: &'a Entry<'a>,
         bash_major: &'a OsStr,
         lines: &'a Lines,
     }
@@ -229,7 +305,7 @@ pub mod command {
 
     struct Native<'a> {
         recipe: &'a Recipe,
-        entry: &'a OsStr,
+        entry: &'a Entry<'a>,
         scratch: PathBuf,
         target: OsString,
         library: OsString,
@@ -313,7 +389,7 @@ pub mod command {
                 let target = fs::canonicalize(&self.target).unwrap_or_else(|error| {
                     let detail = error.to_string();
                     let reason = detail.split(" (os error ").next().unwrap_or(&detail);
-                    site.report(
+                    site.builtin(
                         1,
                         format_args!("cd: {}: {reason}", self.target.to_string_lossy()),
                     );
@@ -414,7 +490,36 @@ pub mod command {
         }
     }
 
-    pub fn run(entry: &OsStr, bash_major: &OsStr, recipe_path: &Path, args: &[OsString]) -> u8 {
+    pub fn run(name: &OsStr, bash_major: &OsStr, recipe_path: &Path, args: &[OsString]) -> u8 {
+        let (entry, recipe_path, args) = match args {
+            [line, builtin, missing, exec_missing, recipe, rest @ ..]
+                if recipe_path.as_os_str() == "--bash-messages" =>
+            {
+                (
+                    Entry {
+                        name,
+                        line,
+                        builtin,
+                        missing,
+                        exec_missing,
+                    },
+                    Path::new(recipe),
+                    rest,
+                )
+            }
+            _ => (
+                Entry {
+                    name,
+                    line: OsStr::new(" line "),
+                    builtin: OsStr::new("%s: line %d: "),
+                    missing: OsStr::new("command not found"),
+                    exec_missing: OsStr::new("%s: not found"),
+                },
+                recipe_path,
+                args,
+            ),
+        };
+        let entry = &entry;
         let selected = mode(
             args.len(),
             args.first().map_or(&[], |value| value.as_bytes()),
