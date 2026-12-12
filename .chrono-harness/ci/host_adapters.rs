@@ -91,7 +91,7 @@ pub fn native_owner_check() -> (source: &'static str) {
 }
 
 pub fn deployed_tool_installer() -> (source: &'static str) {
-    include_str!("../install-tools.sh")
+    concat!(include_str!("../install-tools.sh"), "\0", include_str!("../installer/request.json"))
 }
 
 /// The public shell and Python launchers each select and check two deployed seeds.
@@ -100,9 +100,9 @@ pub fn first_install_launchers() -> (&'static str, &'static str) {
 }
 
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
-    ensures accepted == (digest@ == "ce137368284b8b8b65837c4d54114754b0e1edd2df6bee2eade02b01e91024f6"@),
+    ensures accepted == (digest@ == "821abfa1a0a8ea929c8bdedde89f6a256402e5804d340b490bdb7c4a9376cbf9"@),
 {
-    *digest == "ce137368284b8b8b65837c4d54114754b0e1edd2df6bee2eade02b01e91024f6".to_string()
+    *digest == "821abfa1a0a8ea929c8bdedde89f6a256402e5804d340b490bdb7c4a9376cbf9".to_string()
 }
 
 /// Both deployed files are inputs to this proof compilation and its native test.
@@ -192,7 +192,7 @@ mod native {
         let digest = sha256(deployed_tool_installer().as_bytes());
         assert!(
             installer_digest_matches(&digest),
-            "install-tools.sh differs from the selected template"
+            "the launcher or its request differs from the selected host installation"
         );
     }
 
