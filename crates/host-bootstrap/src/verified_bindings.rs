@@ -89,6 +89,8 @@ pub mod execution;
 pub mod files;
 #[path = "hosted_setup.rs"]
 pub mod hosted_setup;
+#[path = "managed_check.rs"]
+pub mod managed_check;
 #[cfg(verus_keep_ghost)]
 #[path = "original.rs"]
 pub mod original;

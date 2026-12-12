@@ -113,6 +113,25 @@ fn main() -> ExitCode {
             return code.parse::<u8>().unwrap().into();
         }
         match args.first().copied() {
+            Some("metadata") if args.contains(&"--filter-platform") => {
+                println!(
+                    "{}",
+                    serde_json::json!({"packages":[
+                    {"source":null,"manifest_path":env::current_dir().unwrap().join("one")},
+                    {"source":"registry","manifest_path":"external"}]})
+                );
+            }
+            Some("closure-v1") => {
+                let request: serde_json::Value = serde_json::from_reader(std::io::stdin()).unwrap();
+                assert_eq!(
+                    request["seeds"],
+                    serde_json::json!([{"id":"one","node":"file:one","reference":"one","reason":"local Cargo package"}])
+                );
+                assert_eq!(request["candidate"][0]["from"], "file:one");
+                assert_eq!(request["candidate"][1]["from"], "two");
+                assert_eq!(request["reachable_only"], false);
+                println!("{}", env::var("CLOSURE_REPLY").unwrap());
+            }
             Some("compiler-output-v1") => {
                 assert_eq!(
                     std::io::read_to_string(std::io::stdin()).unwrap(),
@@ -123,6 +142,9 @@ fn main() -> ExitCode {
             Some("-cn") => {
                 assert_eq!(&args[1..3], ["--arg", "path"]);
                 println!("{}", serde_json::json!(["/usr/bin/env", args[3]]));
+            }
+            Some("collect-compiler-proof") if env::var_os("PROOF_REPORT").is_some() => {
+                print!("{}", env::var("PROOF_REPORT").unwrap());
             }
             Some("metadata") => println!(
                 "{}",

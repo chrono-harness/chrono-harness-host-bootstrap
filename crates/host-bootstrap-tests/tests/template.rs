@@ -50,6 +50,418 @@ fn ci_uses_committed_sources_and_local_setup_honors_selection() {
 }
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn managed_cache_preserves_split_targets_and_two_phase_proof_order() {
+    use std::{fs, os::unix::fs::symlink, process::Command};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let target = path.join("actual target");
+    let log = path.join("calls");
+    fs::create_dir_all(target.join("debug")).unwrap();
+    symlink(&target, path.join("target")).unwrap();
+    for name in ["cargo", "chrono-host-bootstrap", "mkdir", "ln", "readlink"] {
+        symlink(
+            env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+            path.join(name),
+        )
+        .unwrap();
+    }
+    let recipe = serde_json::json!({
+        "product":"prod", "tests":"tests","sources":["src/one.rs"],
+        "lines":{"install":5,"runner":8,"scratch_owner":27,"scratch":12,"format_product":35,
+                 "format_tests":36,"build":38,"test":49,"select":71,"sources":73},
+        "managed":{"type":"split","links":["first","second"],"owner":"owner","mkdir":31,"physical":32,
+          "no_run":40,"readlink":43,"link":44,
+          "compiler":{"run":58,"collect":65,"version":"v","revision":"r",
+              "roots":[{"operation":"a","sources":["./src/a"]},{"operation":"b","sources":["../b","./src/a"]}]}}
+    });
+    fs::write(path.join("recipe"), recipe.to_string()).unwrap();
+    let run = |args: &[&str], set_target: bool, stop: usize| {
+        fs::write(&log, b"").unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"));
+        cmd.current_dir(&path)
+            .env_clear()
+            .env("PATH", &path)
+            .env("COMPONENT_CHECK_CALLS", &log)
+            .env("COMPONENT_CHECK_STOP", stop.to_string())
+            .env("CHRONO_NATIVE_SCRATCH", &path)
+            .args(["component-check-v1", "./check.sh", "3", "recipe"])
+            .args(args);
+        if set_target {
+            cmd.env("CARGO_TARGET_DIR", "target");
+        }
+        let result = cmd.output().unwrap();
+        let rows = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        (result, rows)
+    };
+    let (error, rows) = run(&["build"], false, 0);
+    assert_eq!(error.status.code(), Some(2));
+    assert_eq!(
+        error.stderr,
+        b"split native checks need a caller-owned CARGO_TARGET_DIR and a single phase\n"
+    );
+    assert!(rows.is_empty());
+    let (status, rows) = run(&["verify"], true, 0);
+    assert!(status.status.success());
+    assert_eq!(
+        rows[0]["args"],
+        serde_json::json!([
+            "native-scratch",
+            "run",
+            "/bin/bash",
+            "./check.sh",
+            "--native-in-directory",
+            "verify"
+        ])
+    );
+    let (status, rows) = run(&["--native-in-directory", "build"], true, 0);
+    assert!(status.status.success());
+    assert_eq!(rows.len(), 9);
+    assert_eq!(rows[0]["target"], "target");
+    assert_eq!(rows[1]["target"], serde_json::json!(target));
+    assert_eq!(rows[4]["args"][1], "--no-run");
+    assert_eq!(
+        rows[8]["args"],
+        serde_json::json!(["-s", "owner", target.join("debug/second")])
+    );
+    let (status, rows) = run(&["--native-in-directory", "--native"], true, 0);
+    assert!(status.status.success());
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[9]["args"][4], "--");
+    assert_eq!(rows[9]["args"][5], "--test-threads=2");
+    assert_eq!(
+        rows[9]["path"],
+        format!("{}/debug:{}", target.display(), path.display())
+    );
+    let args = ["--native-in-directory", "verify"];
+    let (status, rows) = run(&args, true, 0);
+    assert!(status.status.success());
+    assert_eq!(rows.len(), 9);
+    assert_eq!(rows[5]["args"][0], "run-compiler-proof");
+    assert_eq!(rows[6]["args"][2], "b");
+    assert_eq!(rows[7]["args"][0], "collect-compiler-proof");
+    assert_eq!(
+        rows[8]["args"],
+        serde_json::json!([
+            "collect-compiler-proof",
+            path,
+            "b",
+            "verus",
+            "v",
+            "r",
+            "../b",
+            "./src/a"
+        ])
+    );
+    for stop in 1..=9 {
+        let (status, rows) = run(&args, true, stop);
+        assert_eq!(rows.len(), stop);
+        assert_eq!(status.status.code(), Some(if stop <= 3 { 37 } else { 1 }));
+    }
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn managed_bootstrap_selects_this_build_before_running_or_collecting_proofs() {
+    use std::{fs, os::unix::fs::symlink, process::Command};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let log = path.join("calls");
+    fs::create_dir_all(path.join(".chrono-harness/ci")).unwrap();
+    fs::create_dir(path.join(".chrono-harness/bin")).unwrap();
+    for tool in [
+        "cargo",
+        "chrono-harness",
+        "candidate cli",
+        "mise",
+        ".chrono-harness/bin/chrono-harness",
+    ] {
+        symlink(
+            env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+            path.join(tool),
+        )
+        .unwrap();
+    }
+    let recipe = serde_json::json!({
+        "product":"prod", "tests":"tests","sources":["src/one.rs"],
+        "lines":{"install":15,"runner":18,"scratch_owner":21,"scratch":27,"format_product":30,
+                 "format_tests":33,"build":32,"test":34,"select":37,"sources":43},
+        "managed":{"type":"bootstrap","binary":"chrono-host-bootstrap","select_bin":36,
+          "compiler":{"run":46,"collect":51,"version":"v","revision":"r",
+              "roots":[{"operation":"a","sources":["./src/a"]},{"operation":"b","sources":["../b","./src/a"]},
+              {"operation":"c","sources":["./src/c"]}]}}
+    });
+    fs::write(path.join("recipe"), recipe.to_string()).unwrap();
+    fs::write(
+        path.join(".chrono-harness/ci/units.json"),
+        r#"{"collection":{"bootstrap":["bootstrap","ci-install","two words"]}}"#,
+    )
+    .unwrap();
+    let selected = path.join("candidate cli");
+    let run = |mode: &str, stop: usize, receipt: &str| {
+        fs::write(&log, b"").unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"));
+        cmd.current_dir(&path)
+            .env_clear()
+            .env("PATH", &path)
+            .env("COMPONENT_CHECK_CALLS", &log)
+            .env("COMPONENT_CHECK_STOP", stop.to_string())
+            .env("CHRONO_NATIVE_SCRATCH", &path)
+            .env("SELECTED_FILE", &selected)
+            .env("PROOF_REPORT", receipt)
+            .env("CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE", &selected)
+            .args(["component-check-v1", "./check.sh", "3", "recipe"]);
+        match mode {
+            "hosted" => {
+                cmd.env("GITHUB_ACTIONS", "true");
+            }
+            "local" => (),
+            _ => {
+                cmd.arg("--native-in-directory");
+            }
+        }
+        let output = cmd.output().unwrap();
+        let rows = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str::<serde_json::Value>(row).unwrap())
+            .collect::<Vec<_>>();
+        (output, rows)
+    };
+    let report = r#"{"other":1,"verification-results": {"success":true,"verified":7,"errors":0}}"#;
+    let (out, rows) = run("internal", 0, report);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(rows.len(), 13);
+    assert_eq!(
+        rows[1]["args"],
+        serde_json::json!([
+            "build",
+            "--locked",
+            "--bin",
+            "chrono-host-bootstrap",
+            "--message-format=json-render-diagnostics",
+            "--manifest-path",
+            "prod"
+        ])
+    );
+    assert_eq!(
+        rows[4]["args"],
+        serde_json::json!(["compiler-output-v1", "select-cargo-bin", path.join("prod")])
+    );
+    assert_eq!(
+        rows[5]["args"],
+        serde_json::json!([
+            "select-native-cargo-library",
+            path.join("prod"),
+            path.join("cargo.jsonl")
+        ])
+    );
+    assert_eq!(
+        rows[6]["args"],
+        serde_json::json!([
+            "check-compiler-sources",
+            "native",
+            "build/lib with spaces",
+            "src/one.rs"
+        ])
+    );
+    assert!(rows[5..].iter().all(|r| r["program"] == "candidate cli"));
+    assert!(
+        rows[7..10]
+            .iter()
+            .all(|r| r["args"][0] == "run-compiler-proof")
+    );
+    assert!(
+        rows[10..]
+            .iter()
+            .all(|r| r["args"][0] == "collect-compiler-proof")
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"success\": true, \"verified\": 7, \"errors\": 0}\n".repeat(3)
+    );
+    for stop in 1..=13 {
+        let (out, rows) = run("internal", stop, report);
+        assert_eq!(rows.len(), stop);
+        assert_eq!(out.status.code(), Some(if stop <= 10 { 37 } else { 1 }));
+        if stop > 10 {
+            let op = ["a", "b", "c"][stop - 11];
+            assert_eq!(out.stderr, format!("E_VERUS_COVERAGE: {op}\n").as_bytes());
+            assert_eq!(
+                out.stdout.iter().filter(|b| **b == b'\n').count(),
+                stop - 10
+            );
+        }
+    }
+    for bad in ["", "{", "{}"] {
+        let (out, rows) = run("internal", 0, bad);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(rows.len(), 11);
+        assert!(out.stderr.ends_with(b"E_VERUS_COVERAGE: a\n"));
+        assert!(out.stdout.is_empty());
+    }
+    let (out, rows) = run("local", 0, "");
+    assert!(out.status.success());
+    assert_eq!(rows[0]["program"], "mise");
+    assert_eq!(
+        rows[0]["args"],
+        serde_json::json!([
+            "exec",
+            "--",
+            "chrono-host-bootstrap",
+            "ci-install",
+            "two words"
+        ])
+    );
+    let (out, rows) = run("hosted", 0, "");
+    assert!(out.status.success());
+    assert_eq!(rows[0]["program"], "candidate cli");
+    assert_eq!(
+        rows[0]["args"],
+        serde_json::json!(["ci-install", "two words"])
+    );
+    assert_eq!(rows[1]["args"], serde_json::json!(["check"]));
+    let (out, rows) = run("hosted", 1, "");
+    assert_eq!(out.status.code(), Some(37));
+    assert_eq!(rows.len(), 1);
+    fs::write(
+        path.join(".chrono-harness/ci/units.json"),
+        r#"{"collection":{"bootstrap":["only"]}}"#,
+    )
+    .unwrap();
+    let (out, rows) = run("hosted", 0, "");
+    assert_eq!(out.status.code(), Some(4));
+    assert!(rows.is_empty());
+    let mut no_roots = recipe.clone();
+    no_roots["managed"]["compiler"]["roots"] = serde_json::json!([]);
+    let mut mixed = recipe.clone();
+    mixed["dependencies"] =
+        serde_json::json!({"metadata_line":1,"format_each":false,"source_failure":"conflict"});
+    for bad in [no_roots, mixed] {
+        fs::write(path.join("recipe"), bad.to_string()).unwrap();
+        let (out, rows) = run("internal", 0, report);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(rows.is_empty());
+    }
+    fs::write(path.join("recipe"), recipe.to_string()).unwrap();
+    fs::remove_file(&selected).unwrap();
+    let (out, rows) = run("internal", 0, report);
+    assert_eq!(out.status.code(), Some(127));
+    assert_eq!(rows.len(), 5);
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn managed_registration_rejects_empty_and_uncovered_inputs_before_build() {
+    use std::{fs, os::unix::fs::symlink, process::Command};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let decl = serde_json::json!({
+        "product":"prod","tests":"tests","sources":["src/lib.rs"],
+        "lines":{"install":5,"runner":8,"scratch_owner":11,"scratch":18,"format_product":22,"format_tests":23,"build":45,"test":55,"select":76,"sources":78},
+        "consumers":{"required":["first"],"failure":"missing","grep_line":64,"color_after_manifest":true,"exports":{"TEST_BIN":"under-test"}},
+        "managed":{"type":"closure","fixture":"fixture","fixture_fmt":21,
+            "metadata":28,"closure":34,"target":"test:consumer","mkdir":51,"link_git":52,
+            "link_cli":53,"test_cli":"test-program","source_failure":"source list mismatch"}
+    });
+    fs::write(path.join("recipe"), decl.to_string()).unwrap();
+    fs::create_dir(path.join(".chrono-harness")).unwrap();
+    fs::write(path.join(".chrono-harness/FILEMAP.json"),serde_json::json!({"files":[{"path":"one","edges":[{"kind":"link","to":"two"}]}],"project_edges":[{"from":"two","to":"test:consumer","kind":"test-execution"}]}).to_string()).unwrap();
+    for tool in [
+        "cargo",
+        "chrono-judge-filemap",
+        "chrono-host-bootstrap",
+        "mkdir",
+        "ln",
+        "chrono-test-git",
+        "tee",
+        "grep",
+    ] {
+        symlink(
+            env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+            path.join(tool),
+        )
+        .unwrap();
+    }
+    for (keys, target, code) in [
+        (serde_json::json!({}), "test:consumer", 5),
+        (serde_json::json!({"one":[]}), "test:other", 5),
+        (serde_json::json!({"one":[],"two":[]}), "test:consumer", 5),
+        (serde_json::json!({"one":[]}), "test:consumer", 0),
+    ] {
+        let log = path.join("calls");
+        fs::write(&log, b"").unwrap();
+        let reply = serde_json::json!({"closure":{"predecessors":keys,"traversed":[
+           {"edge":{"kind":"test-execution","to":target},"seeds":["one"]}]}});
+        let out = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"))
+            .env_clear()
+            .current_dir(&path)
+            .env("PATH", &path)
+            .env("CHRONO_NATIVE_SCRATCH", &path)
+            .env("COMPONENT_CHECK_CALLS", &log)
+            .env("TEE_RESULT", "0")
+            .env("CARGO_RESULT", "0")
+            .env("CLOSURE_REPLY", reply.to_string())
+            .args([
+                "component-check-v1",
+                "./check.sh",
+                "3",
+                "recipe",
+                "--native-in-directory",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows: Vec<serde_json::Value> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows[0]["args"][3], "fixture");
+        assert_eq!(rows[3]["args"][0], "metadata");
+        assert_eq!(rows[4]["program"], "chrono-judge-filemap");
+        if code == 0 {
+            assert_eq!(
+                rows[8]["args"][1],
+                serde_json::json!(path.join("cargo/debug/test-program"))
+            );
+            assert_eq!(
+                rows[9]["test_bin"],
+                serde_json::json!(path.join("cargo/debug/under-test"))
+            );
+            let cargo = rows.iter().find(|row| row["args"][0] == "test").unwrap();
+            assert_eq!(cargo["args"][4], "--config");
+            assert_eq!(
+                cargo["args"][5],
+                format!(
+                    r#"target.'cfg(all())'.runner=["/usr/bin/env","PATH={}/test-bin"]"#,
+                    path.display()
+                )
+            );
+        } else {
+            assert_eq!(rows.len(), 5);
+            assert!(String::from_utf8_lossy(&out.stderr).contains(
+                if keys.as_object().unwrap().is_empty() {
+                    "Cargo reported no local manifests"
+                } else {
+                    "E_INPUT_UNDECLARED"
+                }
+            ));
+        }
+    }
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn component_native_check_keeps_argv_output_and_first_failure() {
     use std::{fs, os::unix::fs::symlink, process::Command};
     let dir = tempfile::tempdir().unwrap();
