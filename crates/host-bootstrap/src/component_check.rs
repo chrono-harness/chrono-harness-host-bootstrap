@@ -1027,10 +1027,10 @@ pub mod command {
                 self.bash3,
                 || (proof.signal_line, proof.signal_command.clone()),
             );
-            if status != 0
-                && let Some(message) = &proof.failure
-            {
-                coverage(message);
+            if status != 0 {
+                if let Some(message) = &proof.failure {
+                    coverage(message);
+                }
             }
             let status = super::proof_exit(status, proof.failure.is_some());
             super::stop_after_wait(status, PENDING.load(Ordering::Relaxed))
