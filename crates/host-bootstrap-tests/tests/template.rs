@@ -164,6 +164,111 @@ fn managed_cache_preserves_split_targets_and_two_phase_proof_order() {
 }
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn managed_registration_rejects_empty_and_uncovered_inputs_before_build() {
+    use std::{fs, os::unix::fs::symlink, process::Command};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let decl = serde_json::json!({
+        "product":"prod","tests":"tests","sources":["src/lib.rs"],
+        "lines":{"install":5,"runner":8,"scratch_owner":11,"scratch":18,"format_product":22,"format_tests":23,"build":45,"test":55,"select":76,"sources":78},
+        "consumers":{"required":["first"],"failure":"missing","grep_line":64,"color_after_manifest":true,"exports":{"TEST_BIN":"under-test"}},
+        "managed":{"type":"closure","fixture":"fixture","fixture_fmt":21,
+            "metadata":28,"closure":34,"target":"test:consumer","mkdir":51,"link_git":52,
+            "link_cli":53,"test_cli":"test-program","source_failure":"source list mismatch"}
+    });
+    fs::write(path.join("recipe"), decl.to_string()).unwrap();
+    fs::create_dir(path.join(".chrono-harness")).unwrap();
+    fs::write(path.join(".chrono-harness/FILEMAP.json"),serde_json::json!({"files":[{"path":"one","edges":[{"kind":"link","to":"two"}]}],"project_edges":[{"from":"two","to":"test:consumer","kind":"test-execution"}]}).to_string()).unwrap();
+    for tool in [
+        "cargo",
+        "chrono-judge-filemap",
+        "chrono-host-bootstrap",
+        "mkdir",
+        "ln",
+        "chrono-test-git",
+        "tee",
+        "grep",
+    ] {
+        symlink(
+            env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+            path.join(tool),
+        )
+        .unwrap();
+    }
+    for (keys, target, code) in [
+        (serde_json::json!({}), "test:consumer", 5),
+        (serde_json::json!({"one":[]}), "test:other", 5),
+        (serde_json::json!({"one":[],"two":[]}), "test:consumer", 5),
+        (serde_json::json!({"one":[]}), "test:consumer", 0),
+    ] {
+        let log = path.join("calls");
+        fs::write(&log, b"").unwrap();
+        let reply = serde_json::json!({"closure":{"predecessors":keys,"traversed":[
+           {"edge":{"kind":"test-execution","to":target},"seeds":["one"]}]}});
+        let out = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"))
+            .env_clear()
+            .current_dir(&path)
+            .env("PATH", &path)
+            .env("CHRONO_NATIVE_SCRATCH", &path)
+            .env("COMPONENT_CHECK_CALLS", &log)
+            .env("TEE_RESULT", "0")
+            .env("CARGO_RESULT", "0")
+            .env("CLOSURE_REPLY", reply.to_string())
+            .args([
+                "component-check-v1",
+                "./check.sh",
+                "3",
+                "recipe",
+                "--native-in-directory",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows: Vec<serde_json::Value> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows[0]["args"][3], "fixture");
+        assert_eq!(rows[3]["args"][0], "metadata");
+        assert_eq!(rows[4]["program"], "chrono-judge-filemap");
+        if code == 0 {
+            assert_eq!(
+                rows[8]["args"][1],
+                serde_json::json!(path.join("cargo/debug/test-program"))
+            );
+            assert_eq!(
+                rows[9]["test_bin"],
+                serde_json::json!(path.join("cargo/debug/under-test"))
+            );
+            let cargo = rows.iter().find(|row| row["args"][0] == "test").unwrap();
+            assert_eq!(cargo["args"][4], "--config");
+            assert_eq!(
+                cargo["args"][5],
+                format!(
+                    r#"target.'cfg(all())'.runner=["/usr/bin/env","PATH={}/test-bin"]"#,
+                    path.display()
+                )
+            );
+        } else {
+            assert_eq!(rows.len(), 5);
+            assert!(String::from_utf8_lossy(&out.stderr).contains(
+                if keys.as_object().unwrap().is_empty() {
+                    "Cargo reported no local manifests"
+                } else {
+                    "E_INPUT_UNDECLARED"
+                }
+            ));
+        }
+    }
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn component_native_check_keeps_argv_output_and_first_failure() {
     use std::{fs, os::unix::fs::symlink, process::Command};
     let dir = tempfile::tempdir().unwrap();

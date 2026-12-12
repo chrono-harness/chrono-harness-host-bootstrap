@@ -239,6 +239,7 @@ pub fn consumer_exit(grep: u8) -> (out: u8)
 #[cfg(not(verus_keep_ghost))]
 pub mod command {
     use super::{LocalStep, Mode, Step, failed_exec_code, local_steps, mode, native_steps};
+    use crate::verified_bindings::managed_check::recipe::Managed;
     use crate::verified_bindings::{
         hosted_setup::{Operations, execute},
         native_policy::shell_exit,
@@ -835,6 +836,12 @@ pub mod command {
             }
             test.args(["--locked", "--manifest-path"])
                 .arg(&recipe.tests);
+            if matches!(recipe.managed, Some(Managed::Closure(_))) {
+                let path = format!("PATH={}", self.scratch.join("test-bin").display());
+                let runner = serde_json::json!(["/usr/bin/env", path]);
+                test.arg("--config")
+                    .arg(format!("target.'cfg(all())'.runner={runner}"));
+            }
             if consumers.color_after_manifest {
                 test.args(["--color", "never"]);
             }
@@ -1080,7 +1087,10 @@ pub mod command {
                     if status == 0 {
                         0
                     } else {
-                        coverage("native library differs from required sources")
+                        match &r.managed {
+                            Some(Managed::Closure(plan)) => coverage(&plan.source_failure),
+                            _ => coverage("native library differs from required sources"),
+                        }
                     }
                 }
             };
@@ -1108,6 +1118,9 @@ pub mod command {
             proof_program: PathBuf::from("chrono-host-bootstrap"),
             exports_active: false,
         };
+        if let Some(Managed::Closure(plan)) = &recipe.managed {
+            return native.registration(plan);
+        }
         let result = execute(
             &native_steps(recipe.consumers.is_some() || recipe.temporary.is_some()),
             &mut native,
@@ -1203,6 +1216,114 @@ pub mod command {
 
     mod managed {
         use super::*;
+        use crate::verified_bindings::managed_check::recipe::Registration;
+        impl Native<'_> {
+            pub(super) fn registration(&mut self, plan: &Registration) -> u8 {
+                use io::Write;
+                let code = self.format(&plan.fixture, plan.fixture_fmt);
+                if code != 0 {
+                    return code;
+                }
+                let code = execute(&[Step::FormatProduct, Step::FormatTests], self);
+                if code != 0 {
+                    return code;
+                }
+                let output = match self
+                    .child("cargo")
+                    .args([
+                        "metadata",
+                        "--locked",
+                        "--format-version",
+                        "1",
+                        "--filter-platform",
+                        "host-tuple",
+                        "--manifest-path",
+                    ])
+                    .arg(&self.recipe.tests)
+                    .stdin(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .output()
+                {
+                    Ok(out) => out,
+                    Err(e) => {
+                        return Site(self.entry, plan.metadata).launch_error(OsStr::new("cargo"), e);
+                    }
+                };
+                let request = if output.stdout.is_empty() {
+                    Vec::new()
+                } else {
+                    match plan.request(&output.stdout) {
+                        Ok(request) => request,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return 5;
+                        }
+                    }
+                };
+                let site = Site(self.entry, plan.closure);
+                let mut graph = match self
+                    .child("chrono-judge-filemap")
+                    .arg("closure-v1")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                {
+                    Ok(child) => child,
+                    Err(e) => return site.launch_error(OsStr::new("chrono-judge-filemap"), e),
+                };
+                let write = graph.stdin.take().unwrap().write_all(&request);
+                let result = match graph.wait_with_output() {
+                    Ok(out) => out,
+                    Err(e) => return site.report(1, e),
+                };
+                if !result.stdout.is_empty() {
+                    if let Err(e) = plan.assess(&result.stdout) {
+                        let line = result.stdout.split_inclusive(|byte| *byte == b'\n').count();
+                        eprintln!("jq: error (at <stdin>:{line}): {e}");
+                        return 5;
+                    }
+                }
+                let status = super::super::pipeline_exit(
+                    status_code(output.status),
+                    status_code(result.status),
+                );
+                if status != 0 {
+                    return status;
+                }
+                if let Err(error) = write {
+                    return site.report(1, error);
+                }
+                let status = self.build();
+                if status != 0 {
+                    return status;
+                }
+                self.exports_active = true;
+                let Some(git) = crate::verified_bindings::development::executable(OsStr::new(
+                    "chrono-test-git",
+                )) else {
+                    eprintln!("chrono-test-git is required by registration tests");
+                    return 1;
+                };
+                *self.test_git = Some(git.clone());
+                let bin = self.scratch.join("test-bin");
+                let status = Site(self.entry, plan.mkdir).run(self.child("mkdir").arg(&bin));
+                if status != 0 {
+                    return status;
+                }
+                let cli = Path::new(&self.target).join("debug").join(&plan.test_cli);
+                for (src, name, line) in [
+                    (git, "git", plan.link_git),
+                    (cli, "chrono-harness", plan.link_cli),
+                ] {
+                    let status = Site(self.entry, line)
+                        .run(self.child("ln").arg("-s").arg(src).arg(bin.join(name)));
+                    if status != 0 {
+                        return status;
+                    }
+                }
+                execute(&[Step::Test, Step::SelectLibrary, Step::CheckSources], self)
+            }
+        }
         use crate::verified_bindings::managed_check::{
             self as policy, Dispatch, Phase, ProofMode,
             recipe::{Compiler, Split},

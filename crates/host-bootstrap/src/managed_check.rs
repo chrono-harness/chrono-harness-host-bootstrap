@@ -42,6 +42,34 @@ pub fn cache_steps(phase: Phase) -> (steps: (bool, bool, bool))
     }
 }
 
+/// Keys are the closure's ordered predecessor identities. Each flag is derived
+/// from membership in the seeds of a test-execution edge to the required target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coverage { Empty, Missing, Complete }
+
+pub fn registration_coverage(covered: &[bool]) -> (result: Coverage)
+    ensures
+        (result is Empty) == (covered@.len() == 0),
+        (result is Complete) == (covered@.len() > 0 &&
+            forall|i: int| 0 <= i < covered@.len() ==> covered@[i]),
+        (result is Missing) == (exists|i: int| 0 <= i < covered@.len() && !covered@[i]),
+{
+    if covered.is_empty() { return Coverage::Empty; }
+    let mut i = 0;
+    while i < covered.len()
+        invariant i <= covered.len(),
+            forall|k: int| 0 <= k < i ==> covered@[k],
+        decreases covered.len() - i,
+    {
+        if !covered[i] {
+            assert(exists|k: int| 0 <= k < covered@.len() && !covered@[k]);
+            return Coverage::Missing;
+        }
+        i += 1;
+    }
+    Coverage::Complete
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProofMode { CacheRun, CandidateRun, Collect }
 /// A failed Cache prove command and a failed collect pipeline are mapped to 1.
@@ -65,6 +93,7 @@ pub mod recipe {
     #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
     pub enum Managed {
         Split(Split),
+        Closure(Registration),
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -92,5 +121,110 @@ pub mod recipe {
     pub struct Root {
         pub operation: String,
         pub sources: Vec<PathBuf>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Registration {
+        pub fixture: PathBuf,
+        pub fixture_fmt: usize,
+        pub metadata: usize,
+        pub closure: usize,
+        pub target: String,
+        pub mkdir: usize,
+        pub link_git: usize,
+        pub link_cli: usize,
+        pub test_cli: String,
+        pub source_failure: String,
+    }
+
+    impl Registration {
+        pub fn request(&self, metadata: &[u8]) -> Result<Vec<u8>, String> {
+            use serde_json::{Value, json};
+            let cargo: Value = serde_json::from_slice(metadata).map_err(|e| e.to_string())?;
+            let map: Value = serde_json::from_slice(
+                &std::fs::read(".chrono-harness/FILEMAP.json").map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut edges = Vec::new();
+            for file in map["files"].as_array().ok_or("missing files")? {
+                let path = file["path"].as_str().ok_or("missing path")?;
+                for edge in file["edges"].as_array().ok_or("missing file edges")? {
+                    let mut object = edge.as_object().ok_or("invalid file edge")?.clone();
+                    object.insert("from".into(), json!(format!("file:{path}")));
+                    edges.push(Value::Object(object));
+                }
+            }
+            if !map["project_edges"].is_null() {
+                edges.extend_from_slice(
+                    map["project_edges"]
+                        .as_array()
+                        .ok_or("invalid project_edges")?,
+                );
+            }
+            let root = format!(
+                "{}/",
+                std::env::current_dir()
+                    .map_err(|e| e.to_string())?
+                    .display()
+            );
+            let mut seeds = Vec::new();
+            for package in cargo["packages"].as_array().ok_or("missing packages")? {
+                if package["source"].is_null() {
+                    let path = package["manifest_path"]
+                        .as_str()
+                        .ok_or("missing manifest path")?;
+                    let id = path.strip_prefix(&root).unwrap_or(path);
+                    seeds.push(json!({"id":id,"node":format!("file:{id}"),"reference":id,"reason":"local Cargo package"}));
+                }
+            }
+            let mut bytes = serde_json::to_vec(
+                &json!({"base":[],"candidate":edges,"seeds":seeds,"reachable_only":false}),
+            )
+            .map_err(|e| e.to_string())?;
+            bytes.push(b'\n');
+            Ok(bytes)
+        }
+
+        pub fn assess(&self, data: &[u8]) -> Result<(), String> {
+            use super::{Coverage, registration_coverage};
+            use std::collections::BTreeSet;
+            let reply: serde_json::Value =
+                serde_json::from_slice(data).map_err(|e| e.to_string())?;
+            let closure = &reply["closure"];
+            let names = closure["predecessors"]
+                .as_object()
+                .ok_or("missing predecessors")?
+                .keys()
+                .collect::<BTreeSet<_>>();
+            let mut covered = BTreeSet::new();
+            for item in closure["traversed"].as_array().ok_or("missing traversed")? {
+                if item["edge"]["kind"] == "test-execution" && item["edge"]["to"] == self.target {
+                    for seed in item["seeds"].as_array().ok_or("missing seeds")? {
+                        covered.insert(seed.as_str().ok_or("invalid seed")?);
+                    }
+                }
+            }
+            let flags = names
+                .iter()
+                .map(|name| covered.contains(name.as_str()))
+                .collect::<Vec<_>>();
+            match registration_coverage(&flags) {
+                Coverage::Complete => Ok(()),
+                Coverage::Empty => Err("Cargo reported no local manifests".into()),
+                Coverage::Missing => {
+                    let missing = names
+                        .into_iter()
+                        .zip(flags)
+                        .filter_map(|(name, ok)| (!ok).then_some(name.as_str()))
+                        .collect::<Vec<_>>();
+                    Err(format!(
+                        "E_INPUT_UNDECLARED: local Cargo manifests missing a registered path to {}: {}",
+                        self.target,
+                        missing.join(", ")
+                    ))
+                }
+            }
+        }
     }
 }
