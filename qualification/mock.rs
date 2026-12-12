@@ -33,8 +33,19 @@ fn main() -> ExitCode {
         .create(true)
         .open(path)
         .unwrap();
+    let mut observed = argv.to_vec();
+    if name == "chrono-host-bootstrap" && first == "check-compiler-sources"
+        && observed.get(1).map(String::as_str) == Some("proof")
+        && observed[2].ends_with("-tests.rlib") {
+        let index = observed.iter().position(|arg|arg.ends_with("/check.sh")).unwrap();
+        let recipe = observed[index].strip_suffix("check.sh").unwrap().to_string()
+            + ".chrono-harness/ci/native-check.json";
+        if env::var_os("EXPECT_NATIVE_RECIPE").is_some() {
+            assert_eq!(observed.remove(index+1),recipe);
+        }
+    }
     calls
-        .write_all(format!("{name} {argv:?} {vars:?}\n").as_bytes())
+        .write_all(format!("{name} {observed:?} {vars:?}\n").as_bytes())
         .unwrap();
     if Some(index)
         == env::var("COMPONENT_CHECK_STOP")

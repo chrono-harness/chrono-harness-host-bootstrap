@@ -127,6 +127,9 @@ fn observe(root: &Path, source: &Path, case: usize) -> Seen {
             }
         }
     }
+    if source.parent().unwrap().ends_with("qualification") {
+        cmd.env("EXPECT_NATIVE_RECIPE","1");
+    }
     let res = cmd.output().unwrap();
     let mut rows: Vec<_> = fs::read_to_string(&calls)
         .unwrap_or_default()

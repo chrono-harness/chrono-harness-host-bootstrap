@@ -14,8 +14,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 698ff1bf1e153243434b3b60bab7e80ef35488eb
-          path: owner
+          repository: chrono-harness/chrono-harness-judge-filemap
+          ref: 52a0a43b73b480c3f89afa9a737cd1d5d23fc62f
+          path: old-judge-filemap
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-host-release
+          ref: c5e4b4ef365ee17066367711e09c074c0cd7abb3
+          path: old-host-release
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -33,25 +40,35 @@ jobs:
           ref: 8996f87edc61dbc27d5d13adfcb66da33cdd7689
           path: original-host-release
           persist-credentials: false
-      - name: Build the host's check executable and Rust command fixtures
+      - name: Verify the released binary and compare installer commands
         id: build
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/native-cargo
         run: |
-          cargo build --locked --manifest-path owner/crates/host-bootstrap/Cargo.toml --bin chrono-host-bootstrap
+          case "$RUNNER_OS" in
+            Linux) platform=linux-x86_64; digest=73ad893352ca7efdb3d4014534cb2a3cce6cd8412806473f882b573705e5c55d ;;
+            macOS) platform=macos-aarch64; digest=0575a4f4ca5e147d48dbf30c4a2da19cef65d179fe8f8d0172e9df9a94d6dd6f ;;
+          esac
+          binary="$RUNNER_TEMP/chrono-host-bootstrap"
+          curl -fsSL "https://github.com/chrono-harness/chrono-harness-host-bootstrap/releases/download/v0.1.25-alpha.1/chrono-host-bootstrap-$platform" -o "$binary"
+          echo "$digest  $binary" | shasum -a 256 -c -
+          chmod 700 "$binary"
+          "$binary" --version
+          rustc --edition 2021 fixture/qualification/install164.rs -o "$RUNNER_TEMP/install164"
+          "$RUNNER_TEMP/install164" old-judge-filemap/.chrono-harness/ci/install.sh "$binary" original-judge-filemap/.chrono-harness/ci/component.json original-judge-filemap/.chrono-harness/ci/install.sh "$RUNNER_TEMP/ci-judge-filemap" > judge-filemap-install-cases.txt 2> judge-filemap-install-errors.txt
+          rustc --edition 2021 fixture/qualification/install181.rs -o "$RUNNER_TEMP/install181"
+          "$RUNNER_TEMP/install181" old-host-release/.chrono-harness/ci/install.sh "$binary" original-host-release/.chrono-harness/ci/component.json original-host-release/.chrono-harness/ci/install.sh "$RUNNER_TEMP/ci-host-release" > host-release-install-cases.txt 2> host-release-install-errors.txt
           rustc --edition 2024 fixture/qualification/signals.rs -o "$RUNNER_TEMP/signals"
           rustc --edition 2024 fixture/qualification/mock.rs -o "$RUNNER_TEMP/mock"
           rustc --edition 2024 fixture/qualification/compare.rs -o "$RUNNER_TEMP/compare"
       - name: Compare judge-filemap proof input order, failures, signals and cleanup
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          "$RUNNER_TEMP/signals" original-judge-filemap/check.sh fixture/qualification/check.sh fixture/qualification/judge-filemap.json "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/interrupt-judge-filemap" > judge-filemap-signals.txt 2> judge-filemap-signal-errors.txt
-          "$RUNNER_TEMP/compare" original-judge-filemap/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/judge-filemap.json "$RUNNER_TEMP/check-judge-filemap" > judge-filemap-cases.txt 2> judge-filemap-errors.txt
+          "$RUNNER_TEMP/signals" original-judge-filemap/check.sh fixture/qualification/check.sh fixture/qualification/judge-filemap.json "$RUNNER_TEMP/chrono-host-bootstrap" "$RUNNER_TEMP/interrupt-judge-filemap" > judge-filemap-signals.txt 2> judge-filemap-signal-errors.txt
+          "$RUNNER_TEMP/compare" original-judge-filemap/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/judge-filemap.json "$RUNNER_TEMP/check-judge-filemap" > judge-filemap-cases.txt 2> judge-filemap-errors.txt
       - name: Compare host-release proof input order, failures, signals and cleanup
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          "$RUNNER_TEMP/signals" original-host-release/check.sh fixture/qualification/check.sh fixture/qualification/host-release.json "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/interrupt-host-release" > host-release-signals.txt 2> host-release-signal-errors.txt
-          "$RUNNER_TEMP/compare" original-host-release/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/host-release.json "$RUNNER_TEMP/check-host-release" > host-release-cases.txt 2> host-release-errors.txt
+          "$RUNNER_TEMP/signals" original-host-release/check.sh fixture/qualification/check.sh fixture/qualification/host-release.json "$RUNNER_TEMP/chrono-host-bootstrap" "$RUNNER_TEMP/interrupt-host-release" > host-release-signals.txt 2> host-release-signal-errors.txt
+          "$RUNNER_TEMP/compare" original-host-release/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/host-release.json "$RUNNER_TEMP/check-host-release" > host-release-cases.txt 2> host-release-errors.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

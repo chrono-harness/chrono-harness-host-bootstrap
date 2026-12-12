@@ -91,6 +91,7 @@
         "crates/judge-filemap-tests/tests/support/runner.rs",
         "crates/judge-filemap-tests/tests/../../../.chrono-harness/ci/host_adapters.rs",
         "crates/judge-filemap-tests/tests/../../../check.sh",
+        "crates/judge-filemap-tests/tests/../../../.chrono-harness/ci/native-check.json",
         "crates/judge-filemap-tests/tests/../../../.chrono-harness/ci/../../.config/mise/conf.d/chrono-harness.toml",
         "crates/judge-filemap-tests/tests/../../../.chrono-harness/ci/../../.config/mise/conf.d/selected-chrono-harness.toml",
         "crates/judge-filemap-tests/tests/../../../.chrono-harness/ci/install.sh",

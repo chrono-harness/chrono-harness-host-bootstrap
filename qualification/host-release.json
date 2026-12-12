@@ -144,7 +144,8 @@
         "crates/host-release-tests/tests/proof_support/host-release/support/frontend.rs",
         "crates/host-release-tests/tests/proof_support/host-release/staging.rs",
         "crates/host-release-tests/tests/proof_support/host-release/support/release_tool.rs",
-        "crates/host-release-tests/tests/proof_support/host-release/support/../../../../../../check.sh"
+        "crates/host-release-tests/tests/proof_support/host-release/support/../../../../../../check.sh",
+        "crates/host-release-tests/tests/proof_support/host-release/support/../../../../../../.chrono-harness/ci/native-check.json"
       ],
       "line": 56,
       "signal_line": 66,
