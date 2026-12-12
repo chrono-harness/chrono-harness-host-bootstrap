@@ -1,7 +1,7 @@
-name: Compare the component CI installer with Distribution
+name: Compare the component CI installer with Diagnostics
 on:
   push:
-    branches: [fixture/159-deployed-component-v0.1.20]
+    branches: [fixture/136-diagnostics-component-install]
 permissions:
   contents: read
 jobs:
@@ -16,21 +16,21 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: chrono-harness/chrono-harness-distribution
-          ref: 05d8966adcb78b98f9977eaaea6de7020fad9a0a
+          repository: chrono-harness/chrono-harness-diagnostics
+          ref: 192b7d0bb7d75795b376352c38aa61901ab7c4af
           path: original
           persist-credentials: false
-      - name: Run the released tool through the Distribution entry
+      - name: Run the released tool through the Diagnostics entry
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           case "$RUNNER_OS" in
-            Linux) asset=chrono-host-bootstrap-linux-x86_64; expected=bcec248ad1b902a169fa255b2196289ba38ff3cf23abef211e0231c494cabdaa ;;
-            macOS) asset=chrono-host-bootstrap-macos-aarch64; expected=63456bf1c13428a7604b5f933eb090107e355a30f8329edafe643e13057739ed ;;
+            Linux) asset=chrono-host-bootstrap-linux-x86_64; expected=598740a72c8400a6d4c11b6bc87005ba3d054e27257a1d4623325c731ece647c ;;
+            macOS) asset=chrono-host-bootstrap-macos-aarch64; expected=d81fac955cf55f2e3cfa7d922d4f74bd9e105793c1295d014217180da2eae7ce ;;
           esac
-          gh release download v0.1.20 --repo chrono-harness/chrono-harness-host-bootstrap --pattern "$asset" --dir "$RUNNER_TEMP"
+          gh release download v0.1.21-alpha.1 --repo chrono-harness/chrono-harness-host-bootstrap --pattern "$asset" --dir "$RUNNER_TEMP"
           echo "$expected  $RUNNER_TEMP/$asset" | shasum -a 256 -c -
           chmod +x "$RUNNER_TEMP/$asset"
           rustup toolchain install 1.95.0 --profile minimal --no-self-update

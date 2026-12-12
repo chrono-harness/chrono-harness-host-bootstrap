@@ -1,5 +1,6 @@
 {
-  "stage_prefix": "distribution-mise.",
+  "stage_prefix": "diagnostics-mise.",
+  "replace_existing_query": true,
   "recipe": ".config/mise/conf.d/chrono-harness.toml",
   "tools": [
     "chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE",

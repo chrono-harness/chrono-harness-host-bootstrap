@@ -34,7 +34,13 @@ fn main(){
  let args:Vec<_>=env::args().collect();let name=Path::new(&args[0]).file_name().unwrap().to_str().unwrap();
  if NAMES.contains(&name){mock(name,&args[1..]);return}
  assert_eq!(args.len(),6);let old=fs::read(&args[1]).unwrap();let binary=fs::canonicalize(&args[2]).unwrap();let plan=fs::canonicalize(&args[3]).unwrap();let launch=fs::read(&args[4]).unwrap();let root=PathBuf::from(&args[5]);fs::create_dir(&root).unwrap();let root=fs::canonicalize(root).unwrap();
- let fixed=[("chrono-harness","CHRONO_CI_HARNESS_EXECUTABLE"),("chrono-worktree","CHRONO_CI_WORKTREE_EXECUTABLE"),("chrono-diagnostics","CHRONO_CI_DIAGNOSTICS_EXECUTABLE"),("chrono-judge-ci","CHRONO_CI_JUDGE_CI_EXECUTABLE"),("chrono-judge-routes","CHRONO_CI_JUDGE_ROUTES_EXECUTABLE"),("chrono-judge-registration","CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE"),("chrono-judge-projects","CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE"),("chrono-judge-filemap","CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE"),("chrono-host-bootstrap","CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE")];
+ let old_text = std::str::from_utf8(&old).unwrap();
+ let fixed: Vec<(&str, &str)> = old_text.lines().filter_map(|line| {
+     let (tool, expression) = line.trim().split_once(") executable=${")?;
+     let (variable, _) = expression.split_once(":?")?;
+     Some((tool, variable))
+ }).collect();
+ assert!(fixed.len() >= 2);
  let mut count=0;let mut errors=0;
  for (case,hosted,mise,fail) in [("local",false,true,""),("local no mise",false,false,""),("hosted existing",true,true,""),("hosted downloaded",true,false,""),("no temp existing",true,true,"no-temp"),("no temp download",true,false,"no-temp"),("stage failure",true,true,"mktemp"),("sed failure",true,true,"sed"),("unsupported arch",true,false,"arch"),("curl",true,false,"curl"),("checksum",true,false,"shasum"),("chmod",true,false,"chmod"),("first fixed missing",true,true,"first"),("later fixed missing",true,true,"later"),("invalid fixed",true,true,"outside"),("non-executable fixed",true,true,"not-executable"),("mkdir",true,true,"mkdir"),("ln",true,true,"ln"),("dirname after link",true,true,"dirname"),("missing path parent",true,true,"bad-path"),("mise fallback",true,true,"fallback"),("mise install refusal",true,true,"install"),("mise failure after install",true,true,"after"),("cleanup failure",true,true,"rm"),("local fallback",false,true,"fallback"),("sed unavailable",true,true,"-sed"),("curl unavailable",true,false,"-curl"),("rm unavailable",true,true,"-rm")]{
  let replay=|new:bool|{
@@ -49,7 +55,7 @@ fn main(){
  let mut cmd=Command::new("/bin/sh");cmd.arg(ENTRY);
  cmd.current_dir(&dir).env("PWD",&dir).env("PATH",dir.join("path")).env("CH_TEST_TRACE",dir.join("calls")).env("CH_TEST_FAIL",fail).env("CH_TEST_STATE",dir.join("observed")).env("GITHUB_ACTIONS",if hosted{"true"}else{"false"}).env_remove("RUNNER_TEMP").env("MISE_TRUSTED_CONFIG_PATHS","incoming").env("GITHUB_PATH",if fail=="bad-path"{dir.join("not-existing/output")}else{dir.join("github_path")});
  if fail!="no-temp"{cmd.env("RUNNER_TEMP",dir.join("temp"));}
- for (tool,var) in fixed {cmd.env_remove(var);if (fail=="first"&&tool=="chrono-harness")||(fail=="later"&&tool=="chrono-worktree"){continue}
+ for &(tool,var) in &fixed {cmd.env_remove(var);if (fail=="first"&&tool=="chrono-harness")||(fail=="later"&&tool=="chrono-worktree"){continue}
  let folder=dir.join("temp/chrono-component.seed");fs::create_dir_all(&folder).unwrap();let path=folder.join(tool);fs::write(&path,b"fixed").unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(if fail=="not-executable"{0o644}else{0o755})).unwrap();
  cmd.env(var,if fail=="outside"{dir.join(tool)}else{path});}
  let out=cmd.output().unwrap();let trace=fs::read(dir.join("calls")).unwrap_or_default();let mut files=BTreeMap::new();
