@@ -33,7 +33,7 @@ fn snapshot(root:&Path,dir:&Path,out:&mut BTreeMap<PathBuf,Vec<u8>>){
 fn main(){
  let args:Vec<_>=env::args().collect();let name=Path::new(&args[0]).file_name().unwrap().to_str().unwrap();
  if NAMES.contains(&name){mock(name,&args[1..]);return}
- assert_eq!(args.len(),5);let old=fs::read(&args[1]).unwrap();let binary=fs::canonicalize(&args[2]).unwrap();let plan=fs::canonicalize(&args[3]).unwrap();let root=PathBuf::from(&args[4]);fs::create_dir(&root).unwrap();let root=fs::canonicalize(root).unwrap();
+ assert_eq!(args.len(),6);let old=fs::read(&args[1]).unwrap();let binary=fs::canonicalize(&args[2]).unwrap();let plan=fs::canonicalize(&args[3]).unwrap();let launch=fs::read(&args[4]).unwrap();let root=PathBuf::from(&args[5]);fs::create_dir(&root).unwrap();let root=fs::canonicalize(root).unwrap();
  let fixed=[("chrono-harness","CHRONO_CI_HARNESS_EXECUTABLE"),("chrono-worktree","CHRONO_CI_WORKTREE_EXECUTABLE"),("chrono-diagnostics","CHRONO_CI_DIAGNOSTICS_EXECUTABLE"),("chrono-judge-ci","CHRONO_CI_JUDGE_CI_EXECUTABLE"),("chrono-judge-routes","CHRONO_CI_JUDGE_ROUTES_EXECUTABLE"),("chrono-judge-registration","CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE"),("chrono-judge-projects","CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE"),("chrono-judge-filemap","CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE"),("chrono-host-bootstrap","CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE")];
  let mut count=0;let mut errors=0;
  for (case,hosted,mise,fail) in [("local",false,true,""),("local no mise",false,false,""),("hosted existing",true,true,""),("hosted downloaded",true,false,""),("no temp existing",true,true,"no-temp"),("no temp download",true,false,"no-temp"),("stage failure",true,true,"mktemp"),("sed failure",true,true,"sed"),("unsupported arch",true,false,"arch"),("curl",true,false,"curl"),("checksum",true,false,"shasum"),("chmod",true,false,"chmod"),("first fixed missing",true,true,"first"),("later fixed missing",true,true,"later"),("invalid fixed",true,true,"outside"),("non-executable fixed",true,true,"not-executable"),("mkdir",true,true,"mkdir"),("ln",true,true,"ln"),("dirname after link",true,true,"dirname"),("missing path parent",true,true,"bad-path"),("mise fallback",true,true,"fallback"),("mise install refusal",true,true,"install"),("mise failure after install",true,true,"after"),("cleanup failure",true,true,"rm"),("local fallback",false,true,"fallback"),("sed unavailable",true,true,"-sed"),("curl unavailable",true,false,"-curl"),("rm unavailable",true,true,"-rm")]{
@@ -42,8 +42,11 @@ fn main(){
  fs::create_dir_all(dir.join(".config/mise/conf.d")).unwrap();fs::write(dir.join(".config/mise/conf.d/chrono-harness.toml"),b"url = \"https://github.com/tool\"\n").unwrap();
  fs::create_dir(dir.join("path")).unwrap();fs::create_dir(dir.join("temp")).unwrap();fs::create_dir(dir.join("observed")).unwrap();
  let self_path=env::current_exe().unwrap();for tool in NAMES {if (*tool=="mise"&&!mise)||fail.strip_prefix('-')==Some(*tool){continue}symlink(&self_path,dir.join("path").join(tool)).unwrap()}
- fs::write(dir.join(ENTRY),&old).unwrap();
- let mut cmd=if new{let mut c=Command::new(&binary);c.args(["ci-install-component-v1"]).arg(&plan).env("CHRONO_PUBLIC_SH_ENTRY",ENTRY);c}else{let mut c=Command::new("/bin/sh");c.arg(ENTRY);c};
+ fs::write(dir.join(ENTRY),if new { &launch } else { &old }).unwrap();
+ fs::copy(&plan,dir.join(".chrono-harness/ci/component.json")).unwrap();
+ let seeds=dir.join(".chrono-harness/ci/seeds");fs::create_dir(&seeds).unwrap();
+ symlink(&binary,seeds.join(if cfg!(target_os="macos"){"chrono-host-bootstrap-macos-aarch64"}else{"chrono-host-bootstrap-linux-x86_64"})).unwrap();
+ let mut cmd=Command::new("/bin/sh");cmd.arg(ENTRY);
  cmd.current_dir(&dir).env("PWD",&dir).env("PATH",dir.join("path")).env("CH_TEST_TRACE",dir.join("calls")).env("CH_TEST_FAIL",fail).env("CH_TEST_STATE",dir.join("observed")).env("GITHUB_ACTIONS",if hosted{"true"}else{"false"}).env_remove("RUNNER_TEMP").env("MISE_TRUSTED_CONFIG_PATHS","incoming").env("GITHUB_PATH",if fail=="bad-path"{dir.join("not-existing/output")}else{dir.join("github_path")});
  if fail!="no-temp"{cmd.env("RUNNER_TEMP",dir.join("temp"));}
  for (tool,var) in fixed {cmd.env_remove(var);if (fail=="first"&&tool=="chrono-harness")||(fail=="later"&&tool=="chrono-worktree"){continue}
