@@ -62,7 +62,8 @@
       "chrono-inputs"
     ],
     "common_http_prefix": false,
-    "awk_line": 30
+    "awk_line": 27,
+    "awk_end_line": 30
   },
   "system_binutils": {
     "version": "2.42-4ubuntu2.11",

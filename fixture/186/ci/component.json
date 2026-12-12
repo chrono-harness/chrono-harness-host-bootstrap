@@ -58,7 +58,8 @@
       "chrono-judge-workflow"
     ],
     "common_http_prefix": true,
-    "awk_line": 30
+    "awk_line": 27,
+    "awk_end_line": 30
   },
   "coreutils_line": 56
 }
