@@ -143,9 +143,16 @@ mod native {
         );
     }
 
+    fn sha256(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     #[test]
     fn first_install_launchers_bind_the_shipped_seeds() {
-        use sha2::{Digest, Sha256};
         use std::path::Path;
 
         let seeds = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.chrono-harness/ci/seeds");
@@ -156,7 +163,7 @@ mod native {
         ] {
             let digest = |name: &str| {
                 let bytes = std::fs::read(seeds.join(name)).unwrap();
-                format!("{:x}", Sha256::digest(bytes))
+                sha256(&bytes)
             };
             let installer = format!("chrono-host-bootstrap-{suffix}");
             let shell_row = format!(
@@ -182,11 +189,7 @@ mod native {
 
     #[test]
     fn deployed_tool_installer_matches_the_selected_template() {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(deployed_tool_installer().as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let digest = sha256(deployed_tool_installer().as_bytes());
         assert!(
             installer_digest_matches(&digest),
             "install-tools.sh differs from the selected template"
