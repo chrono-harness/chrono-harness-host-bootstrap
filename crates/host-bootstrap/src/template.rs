@@ -670,9 +670,11 @@ pub fn ci_install_table(check_storage_and_links: bool) -> String {
 /// checksum-checked, short-lived manager from the hosted platform recipe.
 #[cfg(not(verus_keep_ghost))]
 pub fn ci_install_tools(tools: &[std::ffi::OsString]) -> Result<u8, String> {
-    with_ci_manager("bootstrap-mise.", None, |manager, _, hosted| {
-        ci_link_tools(manager, tools, hosted)
-    })
+    with_ci_manager(
+        "bootstrap-mise.",
+        None,
+        |manager, _, hosted, cleanup_line| link_tools_at(manager, tools, hosted, cleanup_line),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -766,7 +768,7 @@ fn missing_parameter(line: u32, name: &str, required: Option<&str>) -> u8 {
 pub(crate) fn with_ci_manager(
     stage_prefix: &str,
     data_directory: Option<&std::ffi::OsStr>,
-    install: impl FnOnce(&std::ffi::OsStr, Option<&Path>, bool) -> Result<u8, String>,
+    install: impl FnOnce(&std::ffi::OsStr, Option<&Path>, bool, &mut u32) -> Result<u8, String>,
 ) -> Result<u8, String> {
     use crate::verified_bindings::{ci_manager, ci_mise_asset, ci_mise_digest};
     use std::ffi::OsStr;
@@ -780,8 +782,10 @@ pub(crate) fn with_ci_manager(
         let path = dir.join("mise");
         path.is_file() && rustix::fs::access(&path, rustix::fs::Access::EXEC_OK).is_ok()
     });
+    // The macOS shell attributes an EXIT trap to the active compound command.
+    let mut cleanup_line = 20;
     match ci_manager(available, hosted) {
-        "existing" => return install(OsStr::new("mise"), None, hosted),
+        "existing" => return install(OsStr::new("mise"), None, hosted, &mut cleanup_line),
         "unavailable" => return Err("Install mise and run mise trust in the checkout".into()),
         _ => (),
     }
@@ -897,7 +901,7 @@ pub(crate) fn with_ci_manager(
             fs::set_permissions(&manager, fs::Permissions::from_mode(0o700))
                 .map_err(|e| e.to_string())?;
         }
-        install(manager.as_os_str(), Some(&stage), hosted)
+        install(manager.as_os_str(), Some(&stage), hosted, &mut cleanup_line)
     };
     let mut result = install();
     if public_entry {
@@ -905,7 +909,12 @@ pub(crate) fn with_ci_manager(
             eprintln!("{message}");
             result = Ok(1);
         }
-        let cleanup = entry_run(Command::new("rm").args(["-rf", "--"]).arg(stage), 29)?;
+        let trap_line = if cfg!(target_os = "macos") {
+            cleanup_line
+        } else {
+            1
+        };
+        let cleanup = entry_run(Command::new("rm").args(["-rf", "--"]).arg(stage), trap_line)?;
         if cleanup != 0 {
             return Ok(cleanup);
         }
@@ -919,6 +928,16 @@ pub fn ci_link_tools(
     tools: &[std::ffi::OsString],
     trust_checkout: bool,
 ) -> Result<u8, String> {
+    link_tools_at(manager, tools, trust_checkout, &mut 0)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn link_tools_at(
+    manager: &std::ffi::OsStr,
+    tools: &[std::ffi::OsString],
+    trust_checkout: bool,
+    cleanup_line: &mut u32,
+) -> Result<u8, String> {
     use std::ffi::{OsStr, OsString};
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::process::ExitStatusExt;
@@ -930,12 +949,14 @@ pub fn ci_link_tools(
     let hosted = std::env::var_os("GITHUB_ACTIONS").as_deref() == Some(OsStr::new("true"));
     let path_file = std::env::var_os("GITHUB_PATH").filter(|path| !path.is_empty());
     let links = Path::new(".chrono-harness/bin");
+    *cleanup_line = 45;
     let status = entry_run(Command::new("mkdir").arg("-p").arg(links), 45)?;
     if status != 0 {
         return Ok(status);
     }
 
     for declaration in tools {
+        *cleanup_line = 46;
         let declaration = declaration.to_str().ok_or("invalid CI tool declaration")?;
         let (name, variable) = declaration.split_once('=').unwrap_or((declaration, ""));
         if name.is_empty()
@@ -965,18 +986,16 @@ pub fn ci_link_tools(
                         "chrono-judge-filemap",
                     ];
                     if let Some(index) = order.iter().position(|tool| *tool == name) {
-                        return Ok(missing_parameter(
-                            50 + index as u32,
-                            variable,
-                            Some(&detail),
-                        ));
+                        *cleanup_line = 50 + index as u32;
+                        return Ok(missing_parameter(*cleanup_line, variable, Some(&detail)));
                     }
                 }
                 return Err(format!("{variable}: {detail}"));
             };
             let Some(mut prefix) = std::env::var_os("RUNNER_TEMP") else {
                 if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() {
-                    return Ok(missing_parameter(63, "RUNNER_TEMP", None));
+                    *cleanup_line = 63;
+                    return Ok(missing_parameter(*cleanup_line, "RUNNER_TEMP", None));
                 }
                 return Err("RUNNER_TEMP: parameter not set".into());
             };
@@ -986,9 +1005,11 @@ pub fn ci_link_tools(
                 prefix.as_bytes(),
                 format!("/{name}").as_bytes(),
             ) {
+                *cleanup_line = 65;
                 return Err(format!("Invalid verified executable path for {name}"));
             }
             if rustix::fs::access(Path::new(&value), rustix::fs::Access::EXEC_OK).is_err() {
+                *cleanup_line = 63;
                 return Ok(1);
             }
             value
@@ -1074,5 +1095,6 @@ pub fn ci_link_tools(
             }
         }
     }
+    *cleanup_line = 76;
     Ok(0)
 }

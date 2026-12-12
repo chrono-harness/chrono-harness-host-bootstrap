@@ -406,7 +406,7 @@ mod native {
         with_ci_manager(
             &request.stage_prefix,
             Some(data.as_os_str()),
-            |manager, stage, hosted| match batch(
+            |manager, stage, hosted, _| match batch(
                 &request,
                 &checkout,
                 &data,
