@@ -6,7 +6,7 @@
 
 开发分支为 `dev`。日常 PR 合入开发分支，正式版从 `main` 发布。
 
-首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓默认安装策略为 `pinned`。固定配方读取 [.config/mise/conf.d/chrono-harness.toml](../.config/mise/conf.d/chrono-harness.toml)。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版，也可以把 `preview` 换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。本仓 CI 用固定组件 Action 提供的 `chrono-host-bootstrap ci-install-tools-v1` 安装检查工具，顺序和组件映射登记在 `.chrono-harness/ci/units.json`。本地 `./check.sh` 通过 jq 读取同一登记。各分支、标签和 detached HEAD 使用相同规则。
+首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓默认安装策略为 `pinned`。固定配方读取 [.config/mise/conf.d/chrono-harness.toml](../.config/mise/conf.d/chrono-harness.toml)。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版，也可以把 `preview` 换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。本仓 CI 用固定组件 Action 提供的 `chrono-host-bootstrap ci-install-tools-v1` 安装检查工具，顺序和组件映射登记在 `.chrono-harness/ci/units.json`。本地 `./check.sh` 将参数交给仓内的 Rust 程序，它读取同一登记。各分支、标签和 detached HEAD 使用相同规则。
 
 独立 CI 安装入口为 `sh .chrono-harness/ci/install.sh`。从其他宿主目录运行时，传入脚本的绝对路径。它在调用方的当前目录安装或更新 15 个链接。启动器从相邻的 `seeds/` 选择固定版本 `v0.1.20-alpha.4` 的 Rust 安装器，可在尚未安装 mise 的宿主上启动。
 

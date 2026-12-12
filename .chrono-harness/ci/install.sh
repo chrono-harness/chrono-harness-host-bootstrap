@@ -1,7 +1,7 @@
 #!/bin/sh
 case "$(/usr/bin/uname -sm)" in
-    'Linux x86_64') asset=chrono-host-bootstrap-linux-x86_64; expected=9e992a0bc6dbb01675d51e659aa23c5cf676686c9eb2c7a9a7561e29a4be8381 ;;
-    'Darwin arm64') asset=chrono-host-bootstrap-macos-aarch64; expected=a5d989df2a5c290d9db1ac1eec6d611f281751c546f51f3ed1614717eee36710 ;;
+    'Linux x86_64') asset=chrono-host-bootstrap-linux-x86_64; expected=b39fa4cef32eafc5c3d943c2ea4d2aa6178e54e7c9c0340df501de226fe0d2ef ;;
+    'Darwin arm64') asset=chrono-host-bootstrap-macos-aarch64; expected=1256e644b42fe1470f6082a3f891d7b67469d38056331a451acb3c29d64935a4 ;;
     *) echo 'Unsupported runner platform' >&2; exit 1 ;;
 esac
 case $0 in */*) dir=${0%/*} ;; *) dir=. ;; esac
