@@ -94,6 +94,11 @@ pub fn deployed_tool_installer() -> (source: &'static str) {
     include_str!("../install-tools.sh")
 }
 
+/// The public shell and Python launchers each select and check two deployed seeds.
+pub fn first_install_launchers() -> (&'static str, &'static str) {
+    (include_str!("install.sh"), include_str!("test_install.py"))
+}
+
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
     ensures accepted == (digest@ == "ce137368284b8b8b65837c4d54114754b0e1edd2df6bee2eade02b01e91024f6"@),
 {
@@ -136,6 +141,31 @@ mod native {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn first_install_launchers_bind_the_shipped_seeds() {
+        use sha2::{Digest, Sha256};
+        use std::path::Path;
+
+        let seeds = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.chrono-harness/ci/seeds");
+        let (shell, python) = first_install_launchers();
+        for (system, machine, suffix) in [
+            ("Darwin", "arm64", "macos-aarch64"),
+            ("Linux", "x86_64", "linux-x86_64"),
+        ] {
+            let digest = |name: &str| {
+                let bytes = std::fs::read(seeds.join(name)).unwrap();
+                format!("{:x}", Sha256::digest(bytes))
+            };
+            let installer = format!("chrono-host-bootstrap-{suffix}");
+            let shell_row = format!("'{system} {machine}') asset={installer}; expected={} ;;", digest(&installer));
+            assert!(shell.lines().any(|line| line.trim() == shell_row), "{installer}");
+
+            let driver = format!("chrono-test-first-install-{suffix}");
+            let python_row = format!(r#"("{system}", "{machine}"): ("{suffix}", '{}'),"#, digest(&driver));
+            assert!(python.lines().any(|line| line.trim() == python_row), "{driver}");
+        }
     }
 
     #[test]
