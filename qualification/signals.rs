@@ -43,7 +43,15 @@ fn mock(name: &str) {
         fs::write(&argv[0], &input).unwrap();
         std::io::stdout().write_all(&input).unwrap();
     }
-    if name == "cargo" && argv[0] == "fmt" && !Path::new("sent").exists() {
+    let stage = if matches!(name, "tee" | "grep" | "rm") {
+        name
+    } else {
+        &argv[0]
+    };
+    if matches!(stage, "test" | "tee") {
+        fs::write(stage, std::process::id().to_string()).unwrap();
+    }
+    if stage == env::var("STAGE").unwrap() && !Path::new("sent").exists() {
         fs::write("sent", std::process::id().to_string()).unwrap();
         let parent = unsafe { getppid() };
         let group = unsafe { getpgrp() };
@@ -72,81 +80,91 @@ fn main() {
     fs::create_dir(&dir).unwrap();
     let dir = dir.canonicalize().unwrap();
     let mut mismatches = 0;
+    let mut cases = Vec::new();
     for sig in [15, 2] {
         for target in ["parent", "group", "child"] {
-            let mut observed = Vec::new();
-            for (side, script) in [("old", original), ("new", candidate)] {
-                let root = dir.join(format!("{sig}-{target}-{side}"));
-                let ci = root.join(".chrono-harness/ci");
-                let bin = root.join("bin");
-                fs::create_dir_all(ci.join("seeds")).unwrap();
-                fs::create_dir(&bin).unwrap();
-                fs::copy(script, root.join("check.sh")).unwrap();
-                fs::set_permissions(root.join("check.sh"), fs::Permissions::from_mode(0o755))
-                    .unwrap();
-                fs::copy(recipe, ci.join("native-check.json")).unwrap();
-                let platform = if cfg!(target_os = "macos") {
-                    "macos-aarch64"
-                } else {
-                    "linux-x86_64"
-                };
-                symlink(
-                    Path::new(seed).canonicalize().unwrap(),
-                    ci.join(format!("seeds/chrono-host-bootstrap-{platform}")),
-                )
+            cases.push(("fmt", sig, target));
+        }
+    }
+    for stage in ["build", "test", "check-compiler-sources", "rm"] {
+        cases.push((stage, 15, "child"));
+    }
+    if recipe.ends_with("judge-cost.json") {
+        cases.extend([("grep", 15, "child"), ("tee", 15, "child")]);
+    }
+    for (stage, sig, target) in cases {
+        let mut observed = Vec::new();
+        for (side, script) in [("old", original), ("new", candidate)] {
+            let root = dir.join(format!("{stage}-{sig}-{target}-{side}"));
+            let ci = root.join(".chrono-harness/ci");
+            let bin = root.join("bin");
+            fs::create_dir_all(ci.join("seeds")).unwrap();
+            fs::create_dir(&bin).unwrap();
+            fs::copy(script, root.join("check.sh")).unwrap();
+            fs::set_permissions(root.join("check.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+            fs::copy(recipe, ci.join("native-check.json")).unwrap();
+            let platform = if cfg!(target_os = "macos") {
+                "macos-aarch64"
+            } else {
+                "linux-x86_64"
+            };
+            symlink(
+                Path::new(seed).canonicalize().unwrap(),
+                ci.join(format!("seeds/chrono-host-bootstrap-{platform}")),
+            )
+            .unwrap();
+            for name in [
+                "mkdir",
+                "mktemp",
+                "cargo",
+                "rm",
+                "chrono-host-bootstrap",
+                "tee",
+                "grep",
+            ] {
+                symlink(env::current_exe().unwrap(), bin.join(name)).unwrap();
+            }
+            symlink("/bin/bash", bin.join("bash")).unwrap();
+            symlink("/usr/bin/dirname", bin.join("dirname")).unwrap();
+            let result = Command::new("./check.sh")
+                .arg("--native")
+                .current_dir(&root)
+                .process_group(0)
+                .env_clear()
+                .env("PATH", &bin)
+                .env("CARGO_TARGET_DIR", root.join("scratch/cargo"))
+                .env("SEND_SIG", sig.to_string())
+                .env("STAGE", stage)
+                .env("SEND_TO", target)
+                .output()
                 .unwrap();
-                for name in [
-                    "mkdir",
-                    "mktemp",
-                    "cargo",
-                    "rm",
-                    "chrono-host-bootstrap",
-                    "tee",
-                    "grep",
-                ] {
-                    symlink(env::current_exe().unwrap(), bin.join(name)).unwrap();
+            assert!(root.join("sent").exists(), "{:?}", result);
+            let calls = fs::read_to_string(root.join("calls"))
+                .unwrap()
+                .replace("tee log\ncargo test\n", "cargo test\ntee log\n");
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            let removed = !root.join("scratch").exists();
+            println!(
+                "{stage} {sig} {target} {side} exit={:?} signal={:?} removed={} calls={:?} stdout={:?} stderr={:?}",
+                result.status.code(),
+                result.status.signal(),
+                removed,
+                calls,
+                String::from_utf8_lossy(&result.stdout),
+                stderr
+            );
+            let mut normalized = stderr;
+            for key in ["tee", "test", "sent"] {
+                if let Ok(pid) = fs::read_to_string(root.join(key)) {
+                    normalized =
+                        normalized.replace(&format!(" {pid:>5} "), &format!(" <{key}-pid> "));
                 }
-                symlink("/bin/bash", bin.join("bash")).unwrap();
-                symlink("/usr/bin/dirname", bin.join("dirname")).unwrap();
-                let result = Command::new("./check.sh")
-                    .arg("--native")
-                    .current_dir(&root)
-                    .process_group(0)
-                    .env_clear()
-                    .env("PATH", &bin)
-                    .env("CARGO_TARGET_DIR", root.join("scratch/cargo"))
-                    .env("SEND_SIG", sig.to_string())
-                    .env("SEND_TO", target)
-                    .output()
-                    .unwrap();
-                assert!(root.join("sent").exists(), "{:?}", result);
-                let calls = fs::read_to_string(root.join("calls"))
-                    .unwrap()
-                    .replace("tee log\ncargo test\n", "cargo test\ntee log\n");
-                let stderr = String::from_utf8(result.stderr).unwrap();
-                let pid = fs::read_to_string(root.join("sent")).unwrap();
-                let removed = !root.join("scratch").exists();
-                println!(
-                    "{sig} {target} {side} exit={:?} signal={:?} removed={} calls={:?} stdout={:?} stderr={:?}",
-                    result.status.code(),
-                    result.status.signal(),
-                    removed,
-                    calls,
-                    String::from_utf8_lossy(&result.stdout),
-                    stderr
-                );
-                observed.push((
-                    result.status,
-                    removed,
-                    calls,
-                    result.stdout,
-                    stderr.replace(&format!(" {pid} "), " PID "),
-                ));
             }
-            if observed[0] != observed[1] {
-                eprintln!("signal={sig} target={target} differs");
-                mismatches += 1;
-            }
+            observed.push((result.status, removed, calls, result.stdout, normalized));
+        }
+        if observed[0] != observed[1] {
+            eprintln!("stage={stage} signal={sig} target={target} differs");
+            mismatches += 1;
         }
     }
     assert_eq!(mismatches, 0);
