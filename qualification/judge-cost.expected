@@ -1,0 +1,2 @@
+test report_command_publishes_the_warning_and_exact_supplied_binding ... ok
+test report_retains_endpoint_row_pointers_after_sorting_and_model_escaping ... ok

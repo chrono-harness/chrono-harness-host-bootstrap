@@ -1,0 +1,52 @@
+name: Compare temporary native checks
+on:
+  push:
+    branches: [fixture/193-check-directory-ownership]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        host:
+          - {name: judge-mixed, ref: 'b5596e9226b322fbdef29c35aebd5eb0c02ae160'}
+          - {name: judge-routes, ref: '72e62dd02f47012122c03132e86f0f402d8c77cd'}
+          - {name: judge-cost, ref: '2c214def26ee97629b9e2446acb1b248aea0d6eb'}
+          - {name: worktree, ref: '9e10912c877b9944e0d6d5a655a5acd7100b22f0'}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 86922ce22b33845f8aabc58e119dcb5c026e3301
+          path: owner
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: fixture
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-${{ matrix.host.name }}
+          ref: ${{ matrix.host.ref }}
+          path: original
+          persist-credentials: false
+      - name: Build the host's check executable and Rust command fixtures
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/native-cargo
+        run: |
+          cargo build --locked --manifest-path owner/crates/host-bootstrap/Cargo.toml --bin chrono-host-bootstrap
+          rustc --edition 2024 fixture/qualification/mock.rs -o "$RUNNER_TEMP/mock"
+          rustc --edition 2024 fixture/qualification/compare.rs -o "$RUNNER_TEMP/compare"
+      - name: Replay the deployed check.sh and the Rust launcher in the same directory
+        run: |
+          "$RUNNER_TEMP/compare" original/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/${{ matrix.host.name }}.json "$RUNNER_TEMP/component-check" > cases.txt 2> errors.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: native-check-${{ matrix.host.name }}-${{ matrix.os }}
+          path: |
+            cases.txt
+            errors.txt
+          retention-days: 7
