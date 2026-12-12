@@ -25,16 +25,21 @@ jobs:
           ref: ${{ matrix.host.ref }}
           path: original
           persist-credentials: false
-      - name: Build the host's check executable and Rust command fixtures
+      - name: Fetch the published installer and verify its digest
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/native-cargo
+          ASSET: ${{ runner.os == 'Linux' && 'chrono-host-bootstrap-linux-x86_64' || 'chrono-host-bootstrap-macos-aarch64' }}
+          DIGEST: ${{ runner.os == 'Linux' && 'fd263be3a543c35f8f53986e18f198dace0a082671ba1b19d88537aa279540e3' || 'c1102dde5f37ac1fbf186d6f79fd5b75e79b2fcd49ff335dfabad41624891b51' }}
         run: |
-          cargo build --locked --manifest-path crates/host-bootstrap/Cargo.toml --bin chrono-host-bootstrap
+          curl --fail --silent --show-error --location "https://github.com/chrono-harness/chrono-harness-host-bootstrap/releases/download/v0.1.23-alpha.1/$ASSET" -o "$RUNNER_TEMP/chrono-host-bootstrap"
+          printf '%s  %s\n' "$DIGEST" "$RUNNER_TEMP/chrono-host-bootstrap" | shasum -a 256 -c -
+          chmod 755 "$RUNNER_TEMP/chrono-host-bootstrap"
+      - name: Build Rust fixtures
+        run: |
           rustc --edition 2024 qualification/mock.rs -o "$RUNNER_TEMP/mock"
           rustc --edition 2024 qualification/compare.rs -o "$RUNNER_TEMP/compare"
       - name: Replay the deployed check.sh and the Rust launcher in the same directory
         run: |
-          "$RUNNER_TEMP/compare" original/check.sh qualification/check.sh "$RUNNER_TEMP/native-cargo/debug/chrono-host-bootstrap" "$RUNNER_TEMP/mock" qualification/${{ matrix.host.name }}.json "$RUNNER_TEMP/component-check" > cases.txt 2> errors.txt
+          "$RUNNER_TEMP/compare" original/check.sh qualification/check.sh "$RUNNER_TEMP/chrono-host-bootstrap" "$RUNNER_TEMP/mock" qualification/${{ matrix.host.name }}.json "$RUNNER_TEMP/component-check" > cases.txt 2> errors.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
