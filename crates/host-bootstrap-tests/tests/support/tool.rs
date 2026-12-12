@@ -416,7 +416,12 @@ fn mock_hosted_setup(root: &Path, program: &str, args: &[&str]) -> ExitCode {
                     "https://github.com/jdx/mise/releases/download/v2026.11.12/mise-v2026.11.12-{asset}"
                 )
             );
-            fs::copy(env::current_exe().unwrap(), target).unwrap();
+            // Install a fresh executable inode on each mock download. macOS may
+            // terminate a second execution of a file overwritten after launch.
+            let parent = Path::new(target).parent().unwrap();
+            let staged = tempfile::NamedTempFile::new_in(parent).unwrap();
+            fs::copy(env::current_exe().unwrap(), staged.path()).unwrap();
+            staged.persist(target).unwrap();
         }
         ("shasum", ["-a", "256", "-c", "-"]) => {
             let mut line = String::new();

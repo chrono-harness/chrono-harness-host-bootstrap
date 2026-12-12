@@ -1420,8 +1420,10 @@ fn hosted_setup_installs_the_declared_platform_and_rebinds_tools() {
             assert_eq!(
                 output.status.code(),
                 Some(0),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
+                "platform={platform} round={round} stdout={:?} stderr={:?} calls={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                host.calls()
             );
             assert_eq!(
                 output.stdout,
