@@ -1,11 +1,17 @@
 #!/bin/sh
 case "$(/usr/bin/uname -sm)" in
-    'Linux x86_64') asset=chrono-host-bootstrap-linux-x86_64 ;;
-    'Darwin arm64') asset=chrono-host-bootstrap-macos-aarch64 ;;
+    'Linux x86_64') asset=chrono-host-bootstrap-linux-x86_64; expected=9e992a0bc6dbb01675d51e659aa23c5cf676686c9eb2c7a9a7561e29a4be8381 ;;
+    'Darwin arm64') asset=chrono-host-bootstrap-macos-aarch64; expected=a5d989df2a5c290d9db1ac1eec6d611f281751c546f51f3ed1614717eee36710 ;;
     *) echo 'Unsupported runner platform' >&2; exit 1 ;;
 esac
 case $0 in */*) dir=${0%/*} ;; *) dir=. ;; esac
-CHRONO_PUBLIC_SH_ENTRY=$0 exec "$dir/seeds/$asset" ci-install-tools-v1 \
+program=$dir/seeds/$asset
+digest=$(/usr/bin/shasum -a 256 < "$program") || exit $?
+if [ "${digest%% *}" != "$expected" ]; then
+    echo 'Invalid host bootstrap installer checksum' >&2
+    exit 1
+fi
+CHRONO_PUBLIC_SH_ENTRY=$0 exec "$program" ci-install-tools-v1 \
     chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE \
     chrono-worktree=CHRONO_CI_WORKTREE_EXECUTABLE \
     chrono-diagnostics=CHRONO_CI_DIAGNOSTICS_EXECUTABLE \
