@@ -69,13 +69,13 @@ pub enum DirectoryStep { Create, Check, Remove }
 
 pub fn in_temporary_directory<T: super::hosted_setup::Operations<DirectoryStep>>(ops: &mut T) -> (status: u8)
     ensures ({
-        let start = old(ops).observations().len();
+        let start = old(ops).observations().len() as int;
         let trace = final(ops).observations();
-        &&& trace.take(start as int) == old(ops).observations()
+        &&& trace.take(start) == old(ops).observations()
         &&& trace.len() > start
-        &&& trace[start as int].0 is Create
-        &&& if trace[start as int].1 != 0 {
-            trace.len() == start + 1 && status == trace[start as int].1
+        &&& trace[start].0 is Create
+        &&& if trace[start].1 != 0 {
+            trace.len() == start + 1 && status == trace[start].1
         } else {
             &&& trace.len() == start + 3
             &&& trace[start + 1].0 is Check
