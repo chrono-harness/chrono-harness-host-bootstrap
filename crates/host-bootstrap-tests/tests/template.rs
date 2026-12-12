@@ -259,6 +259,23 @@ const SYNC: &[&str] = &[
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn checkout_installation_preserves_stage_argument_and_trap_choices() {
+    use chrono_host_bootstrap::template::{
+        fixed_output_status, stage_component_recipe, use_component_arguments,
+    };
+    assert!(!stage_component_recipe(false, true));
+    assert!(!stage_component_recipe(true, false));
+    assert!(stage_component_recipe(true, true));
+    assert!(!use_component_arguments(true, 0));
+    assert!(!use_component_arguments(false, 2));
+    assert!(use_component_arguments(true, 2));
+    assert_eq!(fixed_output_status(true, false, 1), 1);
+    assert_eq!(fixed_output_status(true, true, 1), 0);
+    assert_eq!(fixed_output_status(false, true, 2), 2);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn component_recipe_preserves_the_host_sed_arguments() {
     use chrono_host_bootstrap::template::ci_recipe_substitution;
     assert_eq!(
@@ -1403,8 +1420,10 @@ fn hosted_setup_installs_the_declared_platform_and_rebinds_tools() {
             assert_eq!(
                 output.status.code(),
                 Some(0),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
+                "platform={platform} round={round} stdout={:?} stderr={:?} calls={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                host.calls()
             );
             assert_eq!(
                 output.stdout,
