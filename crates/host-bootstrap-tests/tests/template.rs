@@ -50,6 +50,120 @@ fn ci_uses_committed_sources_and_local_setup_honors_selection() {
 }
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn managed_cache_preserves_split_targets_and_two_phase_proof_order() {
+    use std::{fs, os::unix::fs::symlink, process::Command};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let target = path.join("actual target");
+    let log = path.join("calls");
+    fs::create_dir_all(target.join("debug")).unwrap();
+    symlink(&target, path.join("target")).unwrap();
+    for name in ["cargo", "chrono-host-bootstrap", "mkdir", "ln", "readlink"] {
+        symlink(
+            env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+            path.join(name),
+        )
+        .unwrap();
+    }
+    let recipe = serde_json::json!({
+        "product":"prod", "tests":"tests","sources":["src/one.rs"],
+        "lines":{"install":5,"runner":8,"scratch_owner":27,"scratch":12,"format_product":35,
+                 "format_tests":36,"build":38,"test":49,"select":71,"sources":73},
+        "managed":{"type":"split","links":["first","second"],"owner":"owner","mkdir":31,"physical":32,
+          "no_run":40,"readlink":43,"link":44,
+          "compiler":{"run":58,"collect":65,"version":"v","revision":"r",
+              "roots":[{"operation":"a","sources":["./src/a"]},{"operation":"b","sources":["../b","./src/a"]}]}}
+    });
+    fs::write(path.join("recipe"), recipe.to_string()).unwrap();
+    let run = |args: &[&str], set_target: bool, stop: usize| {
+        fs::write(&log, b"").unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"));
+        cmd.current_dir(&path)
+            .env_clear()
+            .env("PATH", &path)
+            .env("COMPONENT_CHECK_CALLS", &log)
+            .env("COMPONENT_CHECK_STOP", stop.to_string())
+            .env("CHRONO_NATIVE_SCRATCH", &path)
+            .args(["component-check-v1", "./check.sh", "3", "recipe"])
+            .args(args);
+        if set_target {
+            cmd.env("CARGO_TARGET_DIR", "target");
+        }
+        let result = cmd.output().unwrap();
+        let rows = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        (result, rows)
+    };
+    let (error, rows) = run(&["build"], false, 0);
+    assert_eq!(error.status.code(), Some(2));
+    assert_eq!(
+        error.stderr,
+        b"split native checks need a caller-owned CARGO_TARGET_DIR and a single phase\n"
+    );
+    assert!(rows.is_empty());
+    let (status, rows) = run(&["verify"], true, 0);
+    assert!(status.status.success());
+    assert_eq!(
+        rows[0]["args"],
+        serde_json::json!([
+            "native-scratch",
+            "run",
+            "/bin/bash",
+            "./check.sh",
+            "--native-in-directory",
+            "verify"
+        ])
+    );
+    let (status, rows) = run(&["--native-in-directory", "build"], true, 0);
+    assert!(status.status.success());
+    assert_eq!(rows.len(), 9);
+    assert_eq!(rows[0]["target"], "target");
+    assert_eq!(rows[1]["target"], serde_json::json!(target));
+    assert_eq!(rows[4]["args"][1], "--no-run");
+    assert_eq!(
+        rows[8]["args"],
+        serde_json::json!(["-s", "owner", target.join("debug/second")])
+    );
+    let (status, rows) = run(&["--native-in-directory", "--native"], true, 0);
+    assert!(status.status.success());
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[9]["args"][4], "--");
+    assert_eq!(rows[9]["args"][5], "--test-threads=2");
+    assert_eq!(
+        rows[9]["path"],
+        format!("{}/debug:{}", target.display(), path.display())
+    );
+    let args = ["--native-in-directory", "verify"];
+    let (status, rows) = run(&args, true, 0);
+    assert!(status.status.success());
+    assert_eq!(rows.len(), 9);
+    assert_eq!(rows[5]["args"][0], "run-compiler-proof");
+    assert_eq!(rows[6]["args"][2], "b");
+    assert_eq!(rows[7]["args"][0], "collect-compiler-proof");
+    assert_eq!(
+        rows[8]["args"],
+        serde_json::json!([
+            "collect-compiler-proof",
+            path,
+            "b",
+            "verus",
+            "v",
+            "r",
+            "../b",
+            "./src/a"
+        ])
+    );
+    for stop in 1..=9 {
+        let (status, rows) = run(&args, true, stop);
+        assert_eq!(rows.len(), stop);
+        assert_eq!(status.status.code(), Some(if stop <= 3 { 37 } else { 1 }));
+    }
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn component_native_check_keeps_argv_output_and_first_failure() {
     use std::{fs, os::unix::fs::symlink, process::Command};
     let dir = tempfile::tempdir().unwrap();

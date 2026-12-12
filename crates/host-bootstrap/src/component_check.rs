@@ -337,6 +337,7 @@ pub mod command {
         sources: Vec<PathBuf>,
         lines: Lines,
         consumers: Option<Consumers>,
+        managed: Option<crate::verified_bindings::managed_check::recipe::Managed>,
         temporary: Option<Temporary>,
         #[serde(default)]
         proofs: Vec<Proof>,
@@ -1200,6 +1201,216 @@ pub mod command {
         }
     }
 
+    mod managed {
+        use super::*;
+        use crate::verified_bindings::managed_check::{
+            self as policy, Dispatch, Phase, ProofMode,
+            recipe::{Compiler, Split},
+        };
+
+        pub(super) fn split(
+            recipe: &Recipe,
+            plan: &Split,
+            entry: &Entry<'_>,
+            bash_major: &OsStr,
+            args: &[OsString],
+        ) -> u8 {
+            let internal = args.len() == 2 && args[0] == "--native-in-directory";
+            let params = if internal { &args[1..] } else { args };
+            let phase = match params.first().map(|s| s.as_bytes()) {
+                Some(b"--native") => Some(Phase::Native),
+                Some(b"build") => Some(Phase::Build),
+                Some(b"verify") => Some(Phase::Verify),
+                _ => None,
+            };
+            let scratch = nonempty("CHRONO_NATIVE_SCRATCH");
+            let target = nonempty("CARGO_TARGET_DIR");
+            match policy::cache_dispatch(
+                internal,
+                scratch.is_some(),
+                phase,
+                params.len() == 1,
+                target.is_some(),
+            ) {
+                Dispatch::Usage => {
+                    eprintln!("usage: ./check.sh [--native|build|verify]");
+                    2
+                }
+                Dispatch::SplitUsage => {
+                    eprintln!(
+                        "split native checks need a caller-owned CARGO_TARGET_DIR and a single phase"
+                    );
+                    2
+                }
+                Dispatch::MissingScratch => Site(entry, recipe.lines.scratch)
+                    .report(1, "CHRONO_NATIVE_SCRATCH: missing native check directory"),
+                Dispatch::Supervisor => Site(entry, recipe.lines.scratch_owner).exec(
+                    Command::new("chrono-host-bootstrap")
+                        .args([
+                            "native-scratch",
+                            "run",
+                            "/bin/bash",
+                            "./check.sh",
+                            "--native-in-directory",
+                        ])
+                        .arg(&params[0]),
+                    bash_major,
+                ),
+                Dispatch::Execute => {
+                    let scratch = PathBuf::from(scratch.unwrap());
+                    let mut test_git = None;
+                    let mut native = Native {
+                        entry,
+                        recipe,
+                        test_git: &mut test_git,
+                        bash3: None,
+                        target: target.unwrap_or_else(|| scratch.join("cargo").into_os_string()),
+                        scratch,
+                        library: OsString::new(),
+                        proof_program: "chrono-host-bootstrap".into(),
+                        exports_active: false,
+                    };
+                    native.split_steps(plan, phase.unwrap())
+                }
+            }
+        }
+
+        impl Native<'_> {
+            fn split_steps(&mut self, plan: &Split, phase: Phase) -> u8 {
+                let (prepare, test, verify) = policy::cache_steps(phase);
+                let status = Site(self.entry, plan.mkdir)
+                    .run(self.child("mkdir").arg("-p").arg(&self.target));
+                if status != 0 {
+                    return status;
+                }
+                self.target = match fs::canonicalize(&self.target) {
+                    Ok(path) if path.is_dir() => path.into_os_string(),
+                    result => {
+                        let error = result
+                            .err()
+                            .unwrap_or_else(|| io::Error::from_raw_os_error(libc::ENOTDIR));
+                        let detail = error.to_string();
+                        let reason = detail.split(" (os error ").next().unwrap_or(&detail);
+                        return Site(self.entry, plan.physical).builtin(
+                            1,
+                            format_args!("cd: {}: {reason}", self.target.to_string_lossy()),
+                        );
+                    }
+                };
+                if prepare {
+                    let code = execute(&[Step::FormatProduct, Step::FormatTests], self);
+                    if code != 0 {
+                        return code;
+                    }
+                }
+                let code = self.build();
+                if code != 0 {
+                    return code;
+                }
+                let debug = Path::new(&self.target).join("debug");
+                if prepare {
+                    let code = Site(self.entry, plan.no_run).run(
+                        self.child("cargo")
+                            .args(["test", "--no-run", "--locked", "--manifest-path"])
+                            .arg(&self.recipe.tests),
+                    );
+                    if code != 0 {
+                        return code;
+                    }
+                    for program in &plan.links {
+                        let link = debug.join(program);
+                        let mut current = match self
+                            .child("readlink")
+                            .arg(&link)
+                            .stdin(Stdio::inherit())
+                            .stderr(Stdio::inherit())
+                            .output()
+                        {
+                            Ok(out) => out.stdout,
+                            Err(error) => {
+                                Site(self.entry, plan.readlink)
+                                    .launch_error(OsStr::new("readlink"), error);
+                                Vec::new()
+                            }
+                        };
+                        current.truncate(crate::template::command_path_end(&current));
+                        if current != plan.owner.as_bytes() {
+                            let code = Site(self.entry, plan.link)
+                                .run(self.child("ln").arg("-s").arg(&plan.owner).arg(link));
+                            if code != 0 {
+                                return code;
+                            }
+                        }
+                    }
+                }
+                if test {
+                    let mut path = debug.into_os_string();
+                    path.push(":");
+                    path.push(env::var_os("PATH").unwrap_or_default());
+                    let code = Site(self.entry, self.recipe.lines.test).run(
+                        self.child("cargo")
+                            .args(["test", "--locked", "--manifest-path"])
+                            .arg(&self.recipe.tests)
+                            .args(["--", "--test-threads=2"])
+                            .env("PATH", path),
+                    );
+                    if code != 0 {
+                        return code;
+                    }
+                    let code = execute(&[Step::SelectLibrary, Step::CheckSources], self);
+                    if code != 0 {
+                        return code;
+                    }
+                }
+                if verify {
+                    self.compiler_receipts(&plan.compiler)
+                } else {
+                    0
+                }
+            }
+
+            // As in the original checks, run every root before admitting any receipt.
+            fn compiler_receipts(&self, compiler: &Compiler) -> u8 {
+                let verus = nonempty("VERUS").unwrap_or_else(|| "verus".into());
+                for root in &compiler.roots {
+                    let Some(source) = root.sources.first() else {
+                        return coverage("missing proof source");
+                    };
+                    let code = Site(self.entry, compiler.run).run(
+                        self.child(&self.proof_program)
+                            .arg("run-compiler-proof")
+                            .arg(&self.scratch)
+                            .arg(&root.operation)
+                            .arg(&verus)
+                            .arg(source),
+                    );
+                    if policy::proof_code(ProofMode::CacheRun, code) != 0 {
+                        return coverage(&format!("{}: verifier execution failed", root.operation));
+                    }
+                }
+                for root in &compiler.roots {
+                    let code = Site(self.entry, compiler.collect).run(
+                        self.child(&self.proof_program)
+                            .arg("collect-compiler-proof")
+                            .arg(&self.scratch)
+                            .arg(&root.operation)
+                            .arg(&verus)
+                            .arg(&compiler.version)
+                            .arg(&compiler.revision)
+                            .args(&root.sources),
+                    );
+                    if policy::proof_code(ProofMode::Collect, code) != 0 {
+                        return coverage(&format!(
+                            "{}: required proof execution was not admitted",
+                            root.operation
+                        ));
+                    }
+                }
+                0
+            }
+        }
+    }
+
     pub fn run(name: &OsStr, bash_major: &OsStr, recipe_path: &Path, args: &[OsString]) -> u8 {
         let (entry, recipe_path, args) = match args {
             [line, builtin, missing, exec_missing, recipe, rest @ ..]
@@ -1234,10 +1445,6 @@ pub mod command {
             args.len(),
             args.first().map_or(&[], |value| value.as_bytes()),
         );
-        if selected == Mode::Usage {
-            eprintln!("usage: ./check.sh [--native]");
-            return 2;
-        }
         let recipe: Recipe = match fs::read(recipe_path)
             .map_err(|e| e.to_string())
             .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
@@ -1248,7 +1455,14 @@ pub mod command {
                 return 1;
             }
         };
-        if !super::accepts_mode(selected, recipe.temporary.is_some()) {
+        if !args.is_empty() {
+            if let Some(crate::verified_bindings::managed_check::recipe::Managed::Split(plan)) =
+                &recipe.managed
+            {
+                return managed::split(&recipe, plan, entry, bash_major, args);
+            }
+        }
+        if selected == Mode::Usage || !super::accepts_mode(selected, recipe.temporary.is_some()) {
             eprintln!("usage: ./check.sh [--native]");
             return 2;
         }
