@@ -38,6 +38,31 @@ pub fn use_component_output(hosted: bool, mapped: bool) -> (used: bool)
     ensures used == (hosted && mapped),
 { hosted && mapped }
 
+pub fn component_recipe_prefix(plain_urls: bool, replace_query: bool) -> (prefix: &'static str)
+    ensures prefix@ == if plain_urls {
+        r#"s|url = "\(https://github\.com/[^"?#]*\)"|url = "\1?request="#@
+    } else if replace_query {
+        r#"s|url = "\(https://github\.com/[^?" ]*\)\(\?[^"]*\)\{0,1\}"|url = "\1?request="#@
+    } else {
+        r#"s|url = "\(https://github\.com/[^"]*\)"|url = "\1?request="#@
+    },
+{
+    if plain_urls {
+        r#"s|url = "\(https://github\.com/[^"?#]*\)"|url = "\1?request="#
+    } else {
+        ci_recipe_substitution(replace_query)
+    }
+}
+
+pub fn needs_coreutils(enabled: bool, mac: bool, unit_ci: bool, available: bool) -> (needed: bool)
+    ensures needed == (enabled && mac && unit_ci && !available),
+{ enabled && mac && unit_ci && !available }
+
+/// The hosted shells attribute a missing multiline command to different lines.
+pub fn filter_error_line(mac: bool, start: u32, end: u32) -> (line: u32)
+    ensures line == if mac { end } else { start },
+{ if mac { end } else { start } }
+
 /// The hosted shell requires a literal prefix and suffix separated by a wildcard.
 /// Wildcard matching in a shell case also admits slashes and an empty middle.
 pub fn component_path(path: &[u8], prefix: &[u8], suffix: &[u8]) -> (ok: bool)
@@ -801,6 +826,12 @@ struct ComponentInstall {
     replace_existing_query: bool,
     stage_prefix: String,
     recipe: Option<PathBuf>,
+    filter: Option<ComponentFilter>,
+    system_binutils: Option<ComponentBinutils>,
+    coreutils_line: Option<u32>,
+    rustc_binding: Option<CompilerBinding>,
+    #[serde(default)]
+    generic_fixed_tools: Vec<String>,
     #[serde(default)]
     generic_fixed_error: bool,
     #[serde(default)]
@@ -810,6 +841,186 @@ struct ComponentInstall {
     tools: Vec<String>,
     lines: ComponentLines,
     fixed_lines: std::collections::BTreeMap<String, u32>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComponentFilter {
+    tools: Vec<String>,
+    common_http_prefix: bool,
+    awk_line: u32,
+    awk_end_line: u32,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComponentBinutils {
+    version: String,
+    source: String,
+    platform_line: u32,
+    query_line: u32,
+    source_line: u32,
+    update_line: u32,
+    install_line: u32,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompilerBinding {
+    resolve_line: u32,
+    link_line: u32,
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn path_has_program(name: &str) -> bool {
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&paths).any(|dir| {
+        let path = dir.join(name);
+        path.is_file() && rustix::fs::access(&path, rustix::fs::Access::EXEC_OK).is_ok()
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn staged_command(name: &str, directory: Option<&Path>) -> Command {
+    let mut command = Command::new(name);
+    if let Some(directory) = directory {
+        command.env("MISE_TRUSTED_CONFIG_PATHS", directory);
+    }
+    command
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn refresh_component_recipe(
+    plan: &ComponentInstall,
+    recipe: &Path,
+    stage: &Path,
+) -> Result<u8, String> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::process::ExitStatusExt;
+    let mut expression =
+        component_recipe_prefix(plan.filter.is_some(), plan.replace_existing_query)
+            .as_bytes()
+            .to_vec();
+    expression.extend_from_slice(stage.file_name().unwrap_or_default().as_bytes());
+    expression.extend_from_slice(br#""|"#);
+    let file = fs::File::create(stage.join("mise.toml")).map_err(|e| e.to_string())?;
+    let mut sed = Command::new("sed");
+    sed.arg(std::ffi::OsString::from_vec(expression))
+        .stdout(file)
+        .stderr(Stdio::inherit());
+    let out = if let Some(filter) = &plan.filter {
+        let names = if filter.common_http_prefix {
+            format!("http:({})", filter.tools.join("|"))
+        } else {
+            let ids: Vec<_> = filter
+                .tools
+                .iter()
+                .map(|tool| format!("http:{tool}"))
+                .collect();
+            format!("({})", ids.join("|"))
+        };
+        let program = format!(
+            "\n        /^\\[tools\\./ {{ selected = ($0 ~ /^\\[tools\\.\"{names}\"(\\]|\\.)/) }}\n        selected {{ print }}\n    "
+        );
+        let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
+        // Both stages run concurrently. The original pipeline reports the last
+        // stage's status, also when awk prints an error and closes its writer.
+        std::thread::scope(|scope| {
+            let awk = scope.spawn(move || {
+                entry_output(
+                    Command::new("awk")
+                        .arg(program)
+                        .arg(recipe)
+                        .stdin(Stdio::inherit())
+                        .stdout(writer)
+                        .stderr(Stdio::inherit()),
+                    filter_error_line(
+                        cfg!(target_os = "macos"),
+                        filter.awk_line,
+                        filter.awk_end_line,
+                    ),
+                )
+            });
+            let result = entry_output(sed.stdin(reader), plan.lines.refresh);
+            drop(sed);
+            awk.join()
+                .map_err(|_| "awk worker did not finish".to_string())??;
+            result
+        })?
+    } else {
+        entry_output(sed.arg(recipe).stdin(Stdio::inherit()), plan.lines.refresh)?
+    };
+    Ok(crate::verified_bindings::native_policy::shell_exit(
+        out.status.code(),
+        out.status.signal(),
+    ))
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn prepare_component_binutils(
+    plan: &ComponentBinutils,
+    stage: &Path,
+    line: &mut u32,
+) -> Result<u8, String> {
+    use std::io::Write;
+    let command = |name| staged_command(name, Some(stage));
+    let platform = entry_output(
+        command("uname").arg("-s").stderr(Stdio::inherit()),
+        plan.platform_line,
+    )?;
+    if &platform.stdout[..command_path_end(&platform.stdout)] != b"Linux" {
+        return Ok(0);
+    }
+    let query = entry_output(
+        command("dpkg-query")
+            .args(["-W", "-f=${Version}", "binutils-x86-64-linux-gnu"])
+            .stderr(Stdio::inherit()),
+        plan.query_line,
+    )?;
+    if !crate::verified_bindings::hosted_setup::needs_package(
+        plan.version.as_bytes(),
+        &query.stdout[..command_path_end(&query.stdout)],
+    ) {
+        return Ok(0);
+    }
+    *line = plan.source_line;
+    let list = stage.join("binutils.list");
+    let mut file = fs::File::create(&list).map_err(|error| error.to_string())?;
+    writeln!(file, "{}", plan.source).map_err(|error| error.to_string())?;
+    drop(file);
+    let mut source_list = std::ffi::OsString::from("Dir::Etc::sourcelist=");
+    source_list.push(list);
+    let apt = || {
+        let mut cmd = command("sudo");
+        cmd.args(["apt-get", "-o"]).arg(&source_list).args([
+            "-o",
+            "Dir::Etc::sourceparts=-",
+            "-o",
+            "APT::Get::List-Cleanup=false",
+        ]);
+        cmd
+    };
+    *line = plan.update_line;
+    let status = entry_run(apt().arg("update"), *line)?;
+    if status != 0 {
+        return Ok(status);
+    }
+    *line = plan.install_line;
+    entry_run(
+        apt()
+            .args([
+                "install",
+                "--yes",
+                "--no-remove",
+                "--no-install-recommends",
+                "--allow-downgrades",
+            ])
+            .arg(format!("binutils={}", plan.version)),
+        *line,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -857,6 +1068,16 @@ pub fn ci_install_component(request: &Path, args: &[std::ffi::OsString]) -> Resu
             return Err("expected a checkout-relative CI recipe".into());
         }
     }
+    if let Some(filter) = &plan.filter {
+        if plan.recipe.is_none()
+            || filter.tools.is_empty()
+            || filter.tools.iter().any(|name| {
+                name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err("expected a recipe with named CI tool sections".into());
+        }
+    }
     let tools: Vec<std::ffi::OsString> = plan.tools.iter().map(Into::into).collect();
     let requested = use_component_arguments(plan.accept_tool_arguments, args.len()).then_some(args);
     for declaration in &plan.tools {
@@ -882,21 +1103,35 @@ pub fn ci_install_component(request: &Path, args: &[std::ffi::OsString]) -> Resu
         None,
         Some(&plan),
         |manager, stage, hosted, cleanup_line| {
+            let directory = if plan.recipe.is_some() {
+                stage.unwrap_or(&cwd)
+            } else {
+                &cwd
+            };
+            if let Some(line) = plan.coreutils_line {
+                let mac =
+                    std::env::var_os("RUNNER_OS").as_deref() == Some(std::ffi::OsStr::new("macOS"));
+                let unit = std::env::var_os("GITHUB_JOB").as_deref()
+                    == Some(std::ffi::OsStr::new("unit_ci"));
+                if mac && unit && needs_coreutils(true, mac, unit, path_has_program("gtimeout")) {
+                    *cleanup_line = line;
+                    let code = entry_run(
+                        staged_command("brew", hosted.then_some(directory))
+                            .args(["install", "coreutils"]),
+                        line,
+                    )?;
+                    if code != 0 {
+                        return Ok(code);
+                    }
+                }
+            }
             link_tools_at(
                 manager,
                 &tools,
                 requested,
                 false,
                 cleanup_line,
-                Some((
-                    &plan,
-                    if plan.recipe.is_some() {
-                        stage.unwrap_or(&cwd)
-                    } else {
-                        &cwd
-                    },
-                    hosted,
-                )),
+                Some((&plan, directory, hosted)),
             )
         },
     )
@@ -926,11 +1161,7 @@ fn run_ci_manager(
     use std::os::unix::process::ExitStatusExt;
 
     let hosted = std::env::var_os("GITHUB_ACTIONS").as_deref() == Some(OsStr::new("true"));
-    let paths = std::env::var_os("PATH").unwrap_or_default();
-    let available = std::env::split_paths(&paths).any(|dir| {
-        let path = dir.join("mise");
-        path.is_file() && rustix::fs::access(&path, rustix::fs::Access::EXEC_OK).is_ok()
-    });
+    let available = path_has_program("mise");
     // The macOS shell attributes an EXIT trap to the active compound command.
     let mut cleanup_line = 20;
     let manager_mode = ci_manager(available, hosted);
@@ -1023,30 +1254,18 @@ fn run_ci_manager(
     let mut exported: Option<PathBuf> = None;
     let install = || -> Result<u8, String> {
         if let (Some(plan), Some(recipe)) = (component, recipe) {
-            use std::os::unix::ffi::{OsStrExt, OsStringExt};
-            let mut expression = ci_recipe_substitution(plan.replace_existing_query)
-                .as_bytes()
-                .to_vec();
-            expression.extend_from_slice(stage.file_name().unwrap_or_default().as_bytes());
-            expression.extend_from_slice(br#""|"#);
-            let output = fs::File::create(stage.join("mise.toml")).map_err(|e| e.to_string())?;
             cleanup_line = plan.lines.refresh;
-            let result = entry_output(
-                Command::new("sed")
-                    .arg(std::ffi::OsString::from_vec(expression))
-                    .arg(recipe)
-                    .stdin(Stdio::inherit())
-                    .stdout(output)
-                    .stderr(Stdio::inherit()),
-                cleanup_line,
-            )?;
-            if !result.status.success() {
-                return Ok(crate::verified_bindings::native_policy::shell_exit(
-                    result.status.code(),
-                    result.status.signal(),
-                ));
+            let code = refresh_component_recipe(plan, recipe, &stage)?;
+            if code != 0 {
+                return Ok(code);
             }
             exported = Some(stage.clone());
+            if let Some(binutils) = &plan.system_binutils {
+                let code = prepare_component_binutils(binutils, &stage, &mut cleanup_line)?;
+                if code != 0 {
+                    return Ok(code);
+                }
+            }
             if manager_mode == "existing" {
                 return install(OsStr::new("mise"), Some(&stage), hosted, &mut cleanup_line);
             }
@@ -1064,9 +1283,13 @@ fn run_ci_manager(
             None => platform_asset(Some(&stage))?,
         };
         let manager = stage.join("mise");
-        let url = format!(
+        let mut url = format!(
             "https://github.com/jdx/mise/releases/download/v2026.11.12/mise-v2026.11.12-{asset}"
         );
+        if component.is_some_and(|p| p.filter.is_some()) {
+            url.push_str("?request=");
+            url.push_str(&stage.file_name().unwrap_or_default().to_string_lossy());
+        }
         let mut download = configured("curl");
         if data_directory.is_some() {
             download.args(["-fsSL", &url, "-o"]);
@@ -1241,7 +1464,10 @@ fn link_tools_at(
         };
         let executable = if use_component_output(fixed, !variable.is_empty()) {
             let Some(value) = std::env::var_os(variable).filter(|v| !v.is_empty()) else {
-                let subject = if component.is_some_and(|(plan, _, _)| plan.generic_fixed_error) {
+                let subject = if component.is_some_and(|(plan, _, _)| {
+                    plan.generic_fixed_error
+                        || plan.generic_fixed_tools.iter().any(|tool| tool == name)
+                }) {
                     "executable"
                 } else {
                     name
@@ -1392,6 +1618,38 @@ fn link_tools_at(
             if status != 0 {
                 return Ok(status);
             }
+        }
+    }
+    // A missing fixed output can exit with status zero on macOS. Bind
+    // the compiler only after the entire tool loop has completed.
+    if let Some(binding) = component.and_then(|(plan, _, _)| plan.rustc_binding.as_ref()) {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::process::ExitStatusExt;
+        *cleanup_line = binding.resolve_line;
+        let out = entry_output(
+            configured(OsStr::new("rustup"))
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .args(["which", "rustc"])
+                .stderr(Stdio::inherit()),
+            binding.resolve_line,
+        )?;
+        if !out.status.success() {
+            return Ok(crate::verified_bindings::native_policy::shell_exit(
+                out.status.code(),
+                out.status.signal(),
+            ));
+        }
+        *cleanup_line = binding.link_line;
+        let path = std::ffi::OsStr::from_bytes(&out.stdout[..command_path_end(&out.stdout)]);
+        let code = entry_run(
+            configured(OsStr::new("ln"))
+                .arg("-sfn")
+                .arg(path)
+                .arg(".chrono-harness/bin/rustc"),
+            *cleanup_line,
+        )?;
+        if code != 0 {
+            return Ok(code);
         }
     }
     *cleanup_line = lines.map_or(76, |l| l.done);
