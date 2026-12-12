@@ -33,6 +33,7 @@ fn main() -> ExitCode {
         let next = fs::read_to_string(&log).unwrap_or_default().lines().count() + 1;
         let row = serde_json::json!({"program":name, "args":arguments,
             "git":env::var("CHRONO_TEST_GIT").ok(),
+            "offline":env::var("CARGO_NET_OFFLINE").ok(),
             "path":env::var("PATH").ok(),
             "test_bin":env::var("TEST_BIN").ok(),
             "profile":env::var("PROFILE_BIN").ok(),
@@ -123,6 +124,15 @@ fn main() -> ExitCode {
                 assert_eq!(&args[1..3], ["--arg", "path"]);
                 println!("{}", serde_json::json!(["/usr/bin/env", args[3]]));
             }
+            Some("metadata") => println!(
+                "{}",
+                env::var(if args[4].contains("/t/") {
+                    "TEST_METADATA"
+                } else {
+                    "PRODUCT_METADATA"
+                })
+                .unwrap()
+            ),
             Some("build") => println!("cargo event"),
             Some("select-native-cargo-library") => print!("build/lib with spaces\n\n"),
             _ => {}
