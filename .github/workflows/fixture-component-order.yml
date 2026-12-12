@@ -1,7 +1,7 @@
-name: Compare the component CI installer with Distribution
+name: Compare component installers from both working directories
 on:
   push:
-    branches: [fixture/159-deployed-component-v0.1.20]
+    branches: [fixture/164-component-working-directory]
 permissions:
   contents: read
 jobs:
@@ -18,9 +18,57 @@ jobs:
         with:
           repository: chrono-harness/chrono-harness-distribution
           ref: 05d8966adcb78b98f9977eaaea6de7020fad9a0a
-          path: original
+          path: original-distribution
           persist-credentials: false
-      - name: Run the released tool through the Distribution entry
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-inputs
+          ref: f8a57e841c5677efeadab1f7504434566d5012dd
+          path: original-inputs
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-instructions
+          ref: c9d613e94be89a8785e68b367f0d9436cbe950d2
+          path: original-instructions
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-judge-cost
+          ref: d730bd06389abeb100c762121ed0b7488d02a329
+          path: original-judge-cost
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-judge-mixed
+          ref: afb1e0769774fd6c4a4c60479afa2497c404f48c
+          path: original-judge-mixed
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-judge-workflow
+          ref: 7f4fb4b3eb4a80c41967284ab967db41882aa376
+          path: original-judge-workflow
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-judge-filemap
+          ref: bd65992ef3d49d835284c034cb579223f3ee2234
+          path: original-judge-filemap
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-test-git
+          ref: 1efacbda7638730f6758643d647ef88593933704
+          path: original-test-git
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-diagnostics
+          ref: 726787772ea7f1a28ff0a0aed562c934f539a0d3
+          path: original-diagnostics
+          persist-credentials: false
+      - name: Run the released tool through the distribution entry
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -30,18 +78,139 @@ jobs:
             Linux) asset=chrono-host-bootstrap-linux-x86_64; expected=bcec248ad1b902a169fa255b2196289ba38ff3cf23abef211e0231c494cabdaa ;;
             macOS) asset=chrono-host-bootstrap-macos-aarch64; expected=63456bf1c13428a7604b5f933eb090107e355a30f8329edafe643e13057739ed ;;
           esac
-          gh release download v0.1.20 --repo chrono-harness/chrono-harness-host-bootstrap --pattern "$asset" --dir "$RUNNER_TEMP"
-          echo "$expected  $RUNNER_TEMP/$asset" | shasum -a 256 -c -
-          chmod +x "$RUNNER_TEMP/$asset"
+          mkdir -p "$RUNNER_TEMP/distribution-assets"
+          gh release download v0.1.20 --repo chrono-harness/chrono-harness-host-bootstrap --pattern "$asset" --dir "$RUNNER_TEMP/distribution-assets"
+          echo "$expected  $RUNNER_TEMP/distribution-assets/$asset" | shasum -a 256 -c -
+          chmod +x "$RUNNER_TEMP/distribution-assets/$asset"
           rustup toolchain install 1.95.0 --profile minimal --no-self-update
-          rustc +1.95.0 --edition 2021 fixture/170/replay.rs -o "$RUNNER_TEMP/replay"
-          "$RUNNER_TEMP/replay" original/.chrono-harness/ci/install.sh "$RUNNER_TEMP/$asset" fixture/170/request.json fixture/170/install.sh "$RUNNER_TEMP/scenarios" >"$RUNNER_TEMP/cases.txt" 2>"$RUNNER_TEMP/differences.txt"
+          rustc +1.95.0 --edition 2021 fixture/164/replay.rs -o "$RUNNER_TEMP/replay"
+          "$RUNNER_TEMP/replay" original-distribution/.chrono-harness/ci/install.sh "$RUNNER_TEMP/distribution-assets/$asset" fixture/164/distribution/component.json fixture/164/distribution/install.sh "$RUNNER_TEMP/scenarios-distribution" >"$RUNNER_TEMP/distribution-cases.txt" 2>"$RUNNER_TEMP/distribution-differences.txt"
+      - name: Run the released tool through the inputs entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          case "$RUNNER_OS" in
+            Linux) asset=chrono-host-bootstrap-linux-x86_64; expected=bcec248ad1b902a169fa255b2196289ba38ff3cf23abef211e0231c494cabdaa ;;
+            macOS) asset=chrono-host-bootstrap-macos-aarch64; expected=63456bf1c13428a7604b5f933eb090107e355a30f8329edafe643e13057739ed ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/inputs-assets"
+          gh release download v0.1.20 --repo chrono-harness/chrono-harness-host-bootstrap --pattern "$asset" --dir "$RUNNER_TEMP/inputs-assets"
+          echo "$expected  $RUNNER_TEMP/inputs-assets/$asset" | shasum -a 256 -c -
+          chmod +x "$RUNNER_TEMP/inputs-assets/$asset"
+          "$RUNNER_TEMP/replay" original-inputs/.chrono-harness/ci/install.sh "$RUNNER_TEMP/inputs-assets/$asset" fixture/164/inputs/component.json fixture/164/inputs/install.sh "$RUNNER_TEMP/scenarios-inputs" >"$RUNNER_TEMP/inputs-cases.txt" 2>"$RUNNER_TEMP/inputs-differences.txt"
+      - name: Run the released tool through the instructions entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          case "$RUNNER_OS" in
+            Linux) asset=chrono-host-bootstrap-linux-x86_64; expected=bcec248ad1b902a169fa255b2196289ba38ff3cf23abef211e0231c494cabdaa ;;
+            macOS) asset=chrono-host-bootstrap-macos-aarch64; expected=63456bf1c13428a7604b5f933eb090107e355a30f8329edafe643e13057739ed ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/instructions-assets"
+          gh release download v0.1.20 --repo chrono-harness/chrono-harness-host-bootstrap --pattern "$asset" --dir "$RUNNER_TEMP/instructions-assets"
+          echo "$expected  $RUNNER_TEMP/instructions-assets/$asset" | shasum -a 256 -c -
+          chmod +x "$RUNNER_TEMP/instructions-assets/$asset"
+          "$RUNNER_TEMP/replay" original-instructions/.chrono-harness/ci/install.sh "$RUNNER_TEMP/instructions-assets/$asset" fixture/164/instructions/component.json fixture/164/instructions/install.sh "$RUNNER_TEMP/scenarios-instructions" >"$RUNNER_TEMP/instructions-cases.txt" 2>"$RUNNER_TEMP/instructions-differences.txt"
+      - name: Run the released tool through the judge-cost entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          case "$RUNNER_OS" in
+            Linux) asset=chrono-host-bootstrap-linux-x86_64; expected=bcec248ad1b902a169fa255b2196289ba38ff3cf23abef211e0231c494cabdaa ;;
+            macOS) asset=chrono-host-bootstrap-macos-aarch64; expected=63456bf1c13428a7604b5f933eb090107e355a30f8329edafe643e13057739ed ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/judge-cost-assets"
+          gh release download v0.1.20 --repo chrono-harness/chrono-harness-host-bootstrap --pattern "$asset" --dir "$RUNNER_TEMP/judge-cost-assets"
+          echo "$expected  $RUNNER_TEMP/judge-cost-assets/$asset" | shasum -a 256 -c -
+          chmod +x "$RUNNER_TEMP/judge-cost-assets/$asset"
+          "$RUNNER_TEMP/replay" original-judge-cost/.chrono-harness/ci/install.sh "$RUNNER_TEMP/judge-cost-assets/$asset" fixture/164/judge-cost/component.json fixture/164/judge-cost/install.sh "$RUNNER_TEMP/scenarios-judge-cost" >"$RUNNER_TEMP/judge-cost-cases.txt" 2>"$RUNNER_TEMP/judge-cost-differences.txt"
+      - name: Run the released tool through the judge-mixed entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          case "$RUNNER_OS" in
+            Linux) asset=chrono-host-bootstrap-linux-x86_64; expected=bcec248ad1b902a169fa255b2196289ba38ff3cf23abef211e0231c494cabdaa ;;
+            macOS) asset=chrono-host-bootstrap-macos-aarch64; expected=63456bf1c13428a7604b5f933eb090107e355a30f8329edafe643e13057739ed ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/judge-mixed-assets"
+          gh release download v0.1.20 --repo chrono-harness/chrono-harness-host-bootstrap --pattern "$asset" --dir "$RUNNER_TEMP/judge-mixed-assets"
+          echo "$expected  $RUNNER_TEMP/judge-mixed-assets/$asset" | shasum -a 256 -c -
+          chmod +x "$RUNNER_TEMP/judge-mixed-assets/$asset"
+          "$RUNNER_TEMP/replay" original-judge-mixed/.chrono-harness/ci/install.sh "$RUNNER_TEMP/judge-mixed-assets/$asset" fixture/164/judge-mixed/component.json fixture/164/judge-mixed/install.sh "$RUNNER_TEMP/scenarios-judge-mixed" >"$RUNNER_TEMP/judge-mixed-cases.txt" 2>"$RUNNER_TEMP/judge-mixed-differences.txt"
+      - name: Run the released tool through the judge-workflow entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          case "$RUNNER_OS" in
+            Linux) asset=chrono-host-bootstrap-linux-x86_64; expected=bcec248ad1b902a169fa255b2196289ba38ff3cf23abef211e0231c494cabdaa ;;
+            macOS) asset=chrono-host-bootstrap-macos-aarch64; expected=63456bf1c13428a7604b5f933eb090107e355a30f8329edafe643e13057739ed ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/judge-workflow-assets"
+          gh release download v0.1.20 --repo chrono-harness/chrono-harness-host-bootstrap --pattern "$asset" --dir "$RUNNER_TEMP/judge-workflow-assets"
+          echo "$expected  $RUNNER_TEMP/judge-workflow-assets/$asset" | shasum -a 256 -c -
+          chmod +x "$RUNNER_TEMP/judge-workflow-assets/$asset"
+          "$RUNNER_TEMP/replay" original-judge-workflow/.chrono-harness/ci/install.sh "$RUNNER_TEMP/judge-workflow-assets/$asset" fixture/164/judge-workflow/component.json fixture/164/judge-workflow/install.sh "$RUNNER_TEMP/scenarios-judge-workflow" >"$RUNNER_TEMP/judge-workflow-cases.txt" 2>"$RUNNER_TEMP/judge-workflow-differences.txt"
+      - name: Run the released tool through the judge-filemap entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          case "$RUNNER_OS" in
+            Linux) asset=chrono-host-bootstrap-linux-x86_64; expected=bcec248ad1b902a169fa255b2196289ba38ff3cf23abef211e0231c494cabdaa ;;
+            macOS) asset=chrono-host-bootstrap-macos-aarch64; expected=63456bf1c13428a7604b5f933eb090107e355a30f8329edafe643e13057739ed ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/judge-filemap-assets"
+          gh release download v0.1.20 --repo chrono-harness/chrono-harness-host-bootstrap --pattern "$asset" --dir "$RUNNER_TEMP/judge-filemap-assets"
+          echo "$expected  $RUNNER_TEMP/judge-filemap-assets/$asset" | shasum -a 256 -c -
+          chmod +x "$RUNNER_TEMP/judge-filemap-assets/$asset"
+          "$RUNNER_TEMP/replay" original-judge-filemap/.chrono-harness/ci/install.sh "$RUNNER_TEMP/judge-filemap-assets/$asset" fixture/164/judge-filemap/component.json fixture/164/judge-filemap/install.sh "$RUNNER_TEMP/scenarios-judge-filemap" >"$RUNNER_TEMP/judge-filemap-cases.txt" 2>"$RUNNER_TEMP/judge-filemap-differences.txt"
+      - name: Run the released tool through the test-git entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          case "$RUNNER_OS" in
+            Linux) asset=chrono-host-bootstrap-linux-x86_64; expected=bcec248ad1b902a169fa255b2196289ba38ff3cf23abef211e0231c494cabdaa ;;
+            macOS) asset=chrono-host-bootstrap-macos-aarch64; expected=63456bf1c13428a7604b5f933eb090107e355a30f8329edafe643e13057739ed ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/test-git-assets"
+          gh release download v0.1.20 --repo chrono-harness/chrono-harness-host-bootstrap --pattern "$asset" --dir "$RUNNER_TEMP/test-git-assets"
+          echo "$expected  $RUNNER_TEMP/test-git-assets/$asset" | shasum -a 256 -c -
+          chmod +x "$RUNNER_TEMP/test-git-assets/$asset"
+          "$RUNNER_TEMP/replay" original-test-git/.chrono-harness/ci/install.sh "$RUNNER_TEMP/test-git-assets/$asset" fixture/164/test-git/component.json fixture/164/test-git/install.sh "$RUNNER_TEMP/scenarios-test-git" >"$RUNNER_TEMP/test-git-cases.txt" 2>"$RUNNER_TEMP/test-git-differences.txt"
+      - name: Run the released tool through the diagnostics entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          case "$RUNNER_OS" in
+            Linux) asset=chrono-host-bootstrap-linux-x86_64; expected=598740a72c8400a6d4c11b6bc87005ba3d054e27257a1d4623325c731ece647c ;;
+            macOS) asset=chrono-host-bootstrap-macos-aarch64; expected=d81fac955cf55f2e3cfa7d922d4f74bd9e105793c1295d014217180da2eae7ce ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/diagnostics-assets"
+          gh release download v0.1.21-alpha.1 --repo chrono-harness/chrono-harness-host-bootstrap --pattern "$asset" --dir "$RUNNER_TEMP/diagnostics-assets"
+          echo "$expected  $RUNNER_TEMP/diagnostics-assets/$asset" | shasum -a 256 -c -
+          chmod +x "$RUNNER_TEMP/diagnostics-assets/$asset"
+          "$RUNNER_TEMP/replay" original-diagnostics/.chrono-harness/ci/install.sh "$RUNNER_TEMP/diagnostics-assets/$asset" fixture/164/diagnostics/component.json fixture/164/diagnostics/install.sh "$RUNNER_TEMP/scenarios-diagnostics" >"$RUNNER_TEMP/diagnostics-cases.txt" 2>"$RUNNER_TEMP/diagnostics-differences.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: component-installer-${{ matrix.os }}
           path: |
-            ${{ runner.temp }}/cases.txt
-            ${{ runner.temp }}/differences.txt
+            ${{ runner.temp }}/*-cases.txt
+            ${{ runner.temp }}/*-differences.txt
           retention-days: 2
           if-no-files-found: warn
