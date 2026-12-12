@@ -217,7 +217,7 @@ fn git_observation(root: &Path, args: &[&OsStr]) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn executable(program: &OsStr) -> Option<PathBuf> {
+pub(crate) fn executable(program: &OsStr) -> Option<PathBuf> {
     let search = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/bin:/usr/bin"));
     if search.is_empty() {
         return None;

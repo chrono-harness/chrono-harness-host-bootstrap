@@ -497,6 +497,9 @@ pub mod command {
         ) -> u8 {
             let (pid, status) = match self.wait(cmd) {
                 Ok(observed) => observed,
+                Err(127) if bash3 == Some(true) && cmd.get_program().as_bytes().contains(&b'/') => {
+                    return failed_exec_code(true, true, false);
+                }
                 Err(code) => return code,
             };
             if let Some(legacy) = bash3 {
@@ -587,11 +590,12 @@ pub mod command {
         scratch: PathBuf,
         target: OsString,
         library: OsString,
+        proof_program: PathBuf,
         exports_active: bool,
     }
 
     impl Native<'_> {
-        fn child(&self, program: &str) -> Command {
+        fn child(&self, program: impl AsRef<OsStr>) -> Command {
             let mut command = Command::new(program);
             command
                 .env("TMPDIR", &self.scratch)
@@ -820,7 +824,7 @@ pub mod command {
         fn apply(&mut self, index: usize) -> u8 {
             let proof = &self.recipe.proofs[index];
             let status = Site(self.entry, proof.line).foreground(
-                self.child("chrono-host-bootstrap")
+                self.child(&self.proof_program)
                     .args(["check-compiler-sources", "proof"])
                     .arg(&proof.artifact)
                     .args(&proof.sources),
@@ -845,8 +849,17 @@ pub mod command {
                 Step::Test => self.test(),
                 Step::SelectLibrary => self.select(),
                 Step::CheckSources => {
+                    // Bash remembers the lookup from the first foreground call,
+                    // including the symlink name if the tool later disappears.
+                    if !r.proofs.is_empty() {
+                        if let Some(path) = super::super::development::executable(OsStr::new(
+                            "chrono-host-bootstrap",
+                        )) {
+                            self.proof_program = path;
+                        }
+                    }
                     let status = Site(self.entry, r.lines.sources).foreground(
-                        self.child("chrono-host-bootstrap")
+                        self.child(&self.proof_program)
                             .args(["check-compiler-sources", "native"])
                             .arg(&self.library)
                             .args(&r.sources),
@@ -882,6 +895,7 @@ pub mod command {
             scratch,
             target,
             library: OsString::new(),
+            proof_program: PathBuf::from("chrono-host-bootstrap"),
             exports_active: false,
         };
         let result = execute(
