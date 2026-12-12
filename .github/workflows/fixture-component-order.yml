@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: chrono-harness/chrono-harness-ci
-          ref: e7b95414437e285f8f636652db4c9929baa9a51e
+          ref: 2eae0120c33aef6286e6bd150d92468d8f982a58
           path: original-ci
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
