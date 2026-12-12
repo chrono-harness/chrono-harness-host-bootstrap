@@ -500,22 +500,26 @@ pub open spec fn crate_name_byte(byte: u8) -> bool {
     (65 <= byte <= 90) || (97 <= byte <= 122) || (48 <= byte <= 57) || byte == 95
 }
 
-pub fn library_name(name: &[u8]) -> (valid: bool)
-    ensures valid == (name@.len() > 0 && forall|i: int| 0 <= i < name@.len() ==> crate_name_byte(name@[i])),
+pub fn cargo_name(name: &[u8], allow_hyphen: bool) -> (valid: bool)
+    ensures valid == (name@.len() > 0 && forall|i: int| 0 <= i < name@.len() ==> crate_name_byte(name@[i]) || (allow_hyphen && name@[i] == 45)),
 {
     if name.len() == 0 { return false; }
     let mut i = 0;
     while i < name.len()
         invariant 0 <= i <= name.len(), name.len() > 0,
-            forall|j: int| 0 <= j < i ==> crate_name_byte(name@[j]),
+            forall|j: int| 0 <= j < i ==> crate_name_byte(name@[j]) || (allow_hyphen && name@[j] == 45),
         decreases name.len() - i,
     {
         if !((65 <= name[i] && name[i] <= 90) || (97 <= name[i] && name[i] <= 122)
-            || (48 <= name[i] && name[i] <= 57) || name[i] == 95) { return false; }
+            || (48 <= name[i] && name[i] <= 57) || name[i] == 95 || (allow_hyphen && name[i] == 45)) { return false; }
         i += 1;
     }
     true
 }
+
+pub fn library_name(name: &[u8]) -> (valid: bool)
+    ensures valid == (name@.len() > 0 && forall|i: int| 0 <= i < name@.len() ==> crate_name_byte(name@[i])),
+{ cargo_name(name, false) }
 
 pub open spec fn fingerprint_byte(byte: u8) -> bool { (48 <= byte <= 57) || (97 <= byte <= 102) }
 
@@ -666,6 +670,18 @@ pub fn compiler_library_paths(directory: &[u8], name: &[u8], filenames: &Vec<Str
             && out.unwrap().outputs[0]@ == vstd::utf8::encode_utf8(filenames[0]@)
             && out.unwrap().outputs[1]@ == vstd::utf8::encode_utf8(filenames[1]@),
 {
+    matched_library_paths(directory, name, filenames, executable, None)
+}
+
+fn matched_library_paths(directory: &[u8], name: &[u8], filenames: &Vec<String>, executable: bool, required_hash: Option<&[u8]>) -> (out: Option<LibraryPaths>)
+    ensures out.is_some() == (library_shape(directory@, name@, filenames@, executable)
+            && (required_hash matches Some(h) ==> h@ == library_hash(directory@, name@, filenames@))),
+        out.is_some() ==> out.unwrap().dependency@ == directory@ + seq![47u8] + name@ + seq![45u8]
+            + library_hash(directory@, name@, filenames@) + seq![46u8, 100u8],
+        out.is_some() ==> out.unwrap().outputs.len() == 2
+            && out.unwrap().outputs[0]@ == vstd::utf8::encode_utf8(filenames[0]@)
+            && out.unwrap().outputs[1]@ == vstd::utf8::encode_utf8(filenames[1]@),
+{
     if executable || filenames.len() != 2 || !library_name(name) { return None; }
     let mut prefix = Vec::new();
     extend(&mut prefix, directory);
@@ -679,6 +695,9 @@ pub fn compiler_library_paths(directory: &[u8], name: &[u8], filenames: &Vec<Str
     let hash = slice_subrange(first, prefix.len(), first.len() - 5);
     assert(hash@ == library_hash(directory@, name@, filenames@));
     if !fingerprint(hash) { return None; }
+    if let Some(wanted) = required_hash {
+        if !equal_bytes(hash, wanted) { return None; }
+    }
     let mut expected_first = prefix.clone();
     extend(&mut expected_first, hash);
     extend(&mut expected_first, &[46u8, 114u8, 108u8, 105u8, 98u8]);
@@ -697,6 +716,38 @@ pub fn compiler_library_paths(directory: &[u8], name: &[u8], filenames: &Vec<Str
     outputs.push(slice_to_vec(first));
     outputs.push(slice_to_vec(second));
     Some(LibraryPaths { dependency, outputs })
+}
+
+/// Cargo 1.100 includes the package and the rlib's 16-digit fingerprint in the unit directory.
+pub fn unit_library_paths(build: &[u8], package: &[u8], name: &[u8], filenames: &Vec<String>, executable: bool)
+    -> (out: Option<LibraryPaths>)
+    ensures ({
+        let first = vstd::utf8::encode_utf8(filenames@[0]@);
+        let hash = first.subrange(first.len() - 21, first.len() - 5);
+        let directory = build@ + seq![47u8] + package@ + seq![47u8] + hash + seq![47u8, 111, 117, 116];
+        &&& out.is_some() == (filenames.len() == 2 && first.len() >= 21 && package.len() > 0
+            && (forall|i: int| 0 <= i < package.len() ==> crate_name_byte(package@[i]) || package@[i] == 45)
+            && library_hash(directory, name@, filenames@) == hash
+            && library_shape(directory, name@, filenames@, executable))
+        &&& out.is_some() ==> out.unwrap().dependency@ == directory + seq![47u8] + name@ + seq![45u8] + hash + seq![46u8, 100]
+    }),
+{
+    if filenames.len() != 2 || !cargo_name(package, true) { return None; }
+    // Read the fingerprint immediately before ".rlib". The parser below checks both full names.
+    let library = filenames[0].as_str().as_bytes();
+    if library.len() < 21 { return None; }
+    let hash = slice_subrange(library, library.len() - 21, library.len() - 5);
+    let mut directory = slice_to_vec(build);
+    directory.push(47u8);
+    extend(&mut directory, package);
+    directory.push(47u8);
+    extend(&mut directory, hash);
+    extend(&mut directory, &[47u8, 111, 117, 116]);
+    let result = matched_library_paths(directory.as_slice(), name, filenames, executable, Some(hash));
+    proof {
+        assert(directory@ == build@ + seq![47u8] + package@ + seq![47u8] + hash@ + seq![47u8, 111, 117, 116]);
+    }
+    result
 }
 
 /// A single-job cargo-verus invocation prints an anonymous proof immediately

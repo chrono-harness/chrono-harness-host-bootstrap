@@ -251,6 +251,34 @@ fn compiler_library_paths_require_one_directory_and_one_fingerprint() {
     expect(!cargo::compiler_library_paths(&[100u8], &[110u8], &empty, false).is_some());
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn unit_paths_bind_the_selected_package_target_and_directory_hash() {
+    let build = "/target/debug/build";
+    let hash = "0123456789abcdef";
+    let directory = format!("{build}/proof-layout/{hash}/out");
+    for target in ["proof_layout", "another_root"] {
+        let files = |dir: &str, fingerprint: &str| vec![
+            format!("{dir}/lib{target}-{fingerprint}.rlib"),
+            format!("{dir}/lib{target}-{fingerprint}.rmeta"),
+        ];
+        let parse = |package: &str, name: &str, names: &Vec<String>| cargo::unit_library_paths(
+            build.as_bytes(), package.as_bytes(), name.as_bytes(), names, false,
+        );
+        let names = files(&directory, hash);
+        let result = parse("proof-layout", target, &names).unwrap();
+        assert_eq!(result.dependency, format!("{directory}/{target}-{hash}.d").as_bytes());
+        assert!(parse("other-package", target, &names).is_none());
+        assert!(parse("proof-layout", "other_target", &names).is_none());
+        assert!(parse("proof-layout", target, &files(&directory, "0123456789abcdee")).is_none());
+        for invalid in ["f0123456789abcdef", "123456789abcdef", "0123456789abcdeF"] {
+            let dir = format!("{build}/proof-layout/{invalid}/out");
+            assert!(parse("proof-layout", target, &files(&dir, invalid)).is_none());
+        }
+        assert!(parse("../elsewhere", target, &files(&format!("{build}/../elsewhere/{hash}/out"), hash)).is_none());
+    }
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn library_names_and_fingerprints_cannot_escape_the_declared_output_directory() {
     expect(cargo::library_name(&[97u8, 90, 48, 95]));
