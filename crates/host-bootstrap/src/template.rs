@@ -10,6 +10,20 @@ pub fn stage_component_recipe(registered: bool, hosted: bool) -> (stage: bool)
     ensures stage == (registered && hosted),
 { registered && hosted }
 
+pub fn ci_recipe_substitution(replace_existing_query: bool) -> (prefix: &'static str)
+    ensures prefix@ == if replace_existing_query {
+        r#"s|url = "\(https://github\.com/[^?" ]*\)\(\?[^"]*\)\{0,1\}"|url = "\1?request="#@
+    } else {
+        r#"s|url = "\(https://github\.com/[^"]*\)"|url = "\1?request="#@
+    },
+{
+    if replace_existing_query {
+        r#"s|url = "\(https://github\.com/[^?" ]*\)\(\?[^"]*\)\{0,1\}"|url = "\1?request="#
+    } else {
+        r#"s|url = "\(https://github\.com/[^"]*\)"|url = "\1?request="#
+    }
+}
+
 pub fn use_component_output(hosted: bool, mapped: bool) -> (used: bool)
     ensures used == (hosted && mapped),
 { hosted && mapped }
@@ -773,6 +787,8 @@ fn missing_parameter(line: u32, name: &str, required: Option<&str>) -> u8 {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ComponentInstall {
+    #[serde(default)]
+    replace_existing_query: bool,
     stage_prefix: String,
     recipe: PathBuf,
     tools: Vec<String>,
@@ -979,8 +995,9 @@ fn run_ci_manager(
     let install = || -> Result<u8, String> {
         if let Some(plan) = component {
             use std::os::unix::ffi::{OsStrExt, OsStringExt};
-            let mut expression =
-                br#"s|url = "\(https://github\.com/[^"]*\)"|url = "\1?request="#.to_vec();
+            let mut expression = ci_recipe_substitution(plan.replace_existing_query)
+                .as_bytes()
+                .to_vec();
             expression.extend_from_slice(stage.file_name().unwrap_or_default().as_bytes());
             expression.extend_from_slice(br#""|"#);
             let output = fs::File::create(stage.join("mise.toml")).map_err(|e| e.to_string())?;
