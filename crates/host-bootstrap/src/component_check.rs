@@ -1,0 +1,367 @@
+//! Dispatch the component's original check command and select its native build steps.
+use super::artifact_identity::equal_bytes;
+use vstd::prelude::*;
+
+verus! {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode { Local, Scratch, Native, Usage }
+
+pub fn mode(count: usize, first: &[u8]) -> (out: Mode)
+    ensures
+        (out is Local) == (count == 0),
+        (out is Scratch) == (count == 1 && first@ == b"--native"@),
+        (out is Native) == (count == 1 && first@ == b"--native-in-directory"@),
+        (out is Usage) == (count > 1 || (count == 1
+            && first@ != b"--native"@ && first@ != b"--native-in-directory"@)),
+{
+    assert(b"--native"@.len() == 8);
+    assert(b"--native-in-directory"@.len() == 21);
+    if count == 0 { Mode::Local }
+    else if count != 1 { Mode::Usage }
+    else if equal_bytes(first, b"--native") { Mode::Scratch }
+    else if equal_bytes(first, b"--native-in-directory") { Mode::Native }
+    else { Mode::Usage }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalStep { Install, Run }
+
+pub fn local_steps() -> (steps: [LocalStep; 2])
+    ensures steps[0] is Install, steps[1] is Run,
+{ [LocalStep::Install, LocalStep::Run] }
+
+pub fn failed_exec_code(legacy: bool, missing: bool, searched: bool) -> (status: u8)
+    ensures status == (if missing && searched { 127u8 }
+        else if legacy { 1u8 } else if missing { 127u8 } else { 126u8 }),
+{
+    if missing && searched { 127 } else if legacy { 1 } else if missing { 127 } else { 126 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step { FormatProduct, FormatTests, Build, Test, SelectLibrary, CheckSources }
+
+pub fn native_steps() -> (steps: [Step; 6])
+    ensures steps[0] is FormatProduct, steps[1] is FormatTests, steps[2] is Build,
+        steps[3] is Test, steps[4] is SelectLibrary, steps[5] is CheckSources,
+{
+    use self::Step::*;
+    [FormatProduct, FormatTests, Build, Test, SelectLibrary, CheckSources]
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub mod command {
+    use super::{LocalStep, Mode, Step, failed_exec_code, local_steps, mode, native_steps};
+    use crate::verified_bindings::{
+        hosted_setup::{Operations, execute},
+        native_policy::shell_exit,
+    };
+    use serde::Deserialize;
+    use std::{
+        env,
+        ffi::{OsStr, OsString},
+        fs::{self, File},
+        io,
+        os::unix::{
+            ffi::{OsStrExt, OsStringExt},
+            process::{CommandExt, ExitStatusExt},
+        },
+        path::{Path, PathBuf},
+        process::{Command, ExitStatus, Stdio},
+    };
+
+    // Source positions belong to the host whose original Bash diagnostics callers see.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Recipe {
+        product: PathBuf,
+        tests: PathBuf,
+        sources: Vec<PathBuf>,
+        lines: Lines,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Lines {
+        install: usize,
+        runner: usize,
+        scratch_owner: usize,
+        scratch: usize,
+        format_product: usize,
+        format_tests: usize,
+        build: usize,
+        test: usize,
+        select: usize,
+        sources: usize,
+    }
+
+    struct Site<'a>(&'a OsStr, usize);
+
+    impl Site<'_> {
+        fn report(&self, code: u8, message: impl std::fmt::Display) -> u8 {
+            eprintln!("{}: line {}: {message}", self.0.to_string_lossy(), self.1);
+            code
+        }
+
+        fn launch_error(&self, program: &OsStr, err: io::Error) -> u8 {
+            let name = program.to_string_lossy();
+            match err.kind() {
+                io::ErrorKind::NotFound if !program.as_bytes().contains(&b'/') => {
+                    self.report(127, format_args!("{name}: command not found"))
+                }
+                _ => {
+                    let detail = err.to_string();
+                    let reason = detail.split(" (os error ").next().unwrap_or(&detail);
+                    self.report(
+                        if err.kind() == io::ErrorKind::NotFound {
+                            127
+                        } else {
+                            126
+                        },
+                        format_args!("{name}: {reason}"),
+                    )
+                }
+            }
+        }
+
+        fn run(&self, cmd: &mut Command) -> u8 {
+            match cmd.status() {
+                Ok(status) => status_code(status),
+                Err(error) => self.launch_error(cmd.get_program(), error),
+            }
+        }
+
+        fn exec(&self, cmd: &mut Command, bash_major: &OsStr) -> u8 {
+            let error = cmd.exec();
+            let program = cmd.get_program();
+            let searched = !program.as_bytes().contains(&b'/');
+            let missing = error.kind() == io::ErrorKind::NotFound;
+            let code = failed_exec_code(bash_major == "3", missing, searched);
+            if searched && missing {
+                return self.report(
+                    code,
+                    format_args!("exec: {}: not found", program.to_string_lossy()),
+                );
+            }
+            let absolute = env::current_dir().unwrap_or_default().join(program);
+            let detail = error.to_string();
+            let reason = detail.split(" (os error ").next().unwrap_or(&detail);
+            self.report(code, format_args!("{}: {reason}", absolute.display()))
+        }
+    }
+
+    fn status_code(status: ExitStatus) -> u8 {
+        shell_exit(status.code(), status.signal())
+    }
+
+    fn nonempty(name: &str) -> Option<OsString> {
+        env::var_os(name).filter(|v| !v.is_empty())
+    }
+
+    fn coverage(message: &str) -> u8 {
+        eprintln!("E_VERUS_COVERAGE: {message}");
+        1
+    }
+
+    struct Local<'a> {
+        entry: &'a OsStr,
+        bash_major: &'a OsStr,
+        lines: &'a Lines,
+    }
+
+    impl Operations<LocalStep> for Local<'_> {
+        fn apply(&mut self, step: LocalStep) -> u8 {
+            match step {
+                LocalStep::Install => Site(self.entry, self.lines.install)
+                    .run(Command::new("/bin/sh").arg(".chrono-harness/ci/install.sh")),
+                LocalStep::Run => {
+                    let mut path = env::var_os("PWD").unwrap_or_default();
+                    path.push("/.chrono-harness/bin:");
+                    path.push(env::var_os("PATH").unwrap_or_default());
+                    Site(self.entry, self.lines.runner).exec(
+                        Command::new(".chrono-harness/bin/chrono-harness")
+                            .arg("check")
+                            .env("PATH", path)
+                            .env(
+                                "CHRONO_CHECK_SOURCE",
+                                nonempty("CHRONO_CHECK_SOURCE").unwrap_or_else(|| "local".into()),
+                            ),
+                        self.bash_major,
+                    )
+                }
+            }
+        }
+    }
+
+    struct Native<'a> {
+        recipe: &'a Recipe,
+        entry: &'a OsStr,
+        scratch: PathBuf,
+        target: OsString,
+        library: OsString,
+    }
+
+    impl Native<'_> {
+        fn child(&self, program: &str) -> Command {
+            let mut command = Command::new(program);
+            command
+                .env("TMPDIR", &self.scratch)
+                .env("CARGO_TARGET_DIR", &self.target);
+            command
+        }
+
+        fn format(&self, manifest: &Path, line: usize) -> u8 {
+            Site(self.entry, line).run(
+                self.child("cargo")
+                    .args(["fmt", "--check", "--manifest-path"])
+                    .arg(manifest),
+            )
+        }
+
+        fn build(&self) -> u8 {
+            let path = self.scratch.join("build.jsonl");
+            let site = Site(self.entry, self.recipe.lines.build);
+            let output = match File::create(&path) {
+                Ok(file) => file,
+                Err(error) => {
+                    let detail = error.to_string();
+                    let reason = detail.split(" (os error ").next().unwrap_or(&detail);
+                    return site.report(1, format_args!("{}: {reason}", path.display()));
+                }
+            };
+            site.run(
+                self.child("cargo")
+                    .args([
+                        "build",
+                        "--locked",
+                        "--message-format=json-render-diagnostics",
+                        "--manifest-path",
+                    ])
+                    .arg(&self.recipe.product)
+                    .stdout(output),
+            )
+        }
+
+        fn select(&mut self) -> u8 {
+            let mut cmd = self.child("chrono-host-bootstrap");
+            let cwd = match env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return coverage("native library was not identified");
+                }
+            };
+            cmd.arg("select-native-cargo-library")
+                .arg(cwd.join(&self.recipe.product))
+                .arg(self.scratch.join("build.jsonl"))
+                .stdin(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            match cmd.output() {
+                Ok(result) if result.status.success() => {
+                    let mut value = result.stdout;
+                    value.truncate(crate::template::command_path_end(&value));
+                    value.retain(|b| *b != 0);
+                    self.library = OsString::from_vec(value);
+                    0
+                }
+                result => {
+                    if let Err(error) = result {
+                        Site(self.entry, self.recipe.lines.select)
+                            .launch_error(cmd.get_program(), error);
+                    }
+                    coverage("native library was not identified")
+                }
+            }
+        }
+    }
+
+    impl Operations<Step> for Native<'_> {
+        fn apply(&mut self, step: Step) -> u8 {
+            let r = self.recipe;
+            match step {
+                Step::FormatProduct => self.format(&r.product, r.lines.format_product),
+                Step::FormatTests => self.format(&r.tests, r.lines.format_tests),
+                Step::Build => self.build(),
+                Step::Test => Site(self.entry, r.lines.test).run(
+                    self.child("cargo")
+                        .args(["test", "--locked", "--manifest-path"])
+                        .arg(&r.tests),
+                ),
+                Step::SelectLibrary => self.select(),
+                Step::CheckSources => {
+                    let status = Site(self.entry, r.lines.sources).run(
+                        self.child("chrono-host-bootstrap")
+                            .args(["check-compiler-sources", "native"])
+                            .arg(&self.library)
+                            .args(&r.sources),
+                    );
+                    if status == 0 {
+                        0
+                    } else {
+                        coverage("native library differs from required sources")
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn run(entry: &OsStr, bash_major: &OsStr, recipe_path: &Path, args: &[OsString]) -> u8 {
+        let selected = mode(
+            args.len(),
+            args.first().map_or(&[], |value| value.as_bytes()),
+        );
+        if selected == Mode::Usage {
+            eprintln!("usage: ./check.sh [--native]");
+            return 2;
+        }
+        let recipe: Recipe = match fs::read(recipe_path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
+        {
+            Ok(recipe) => recipe,
+            Err(error) => {
+                eprintln!("{}: {error}", recipe_path.display());
+                return 1;
+            }
+        };
+        match selected {
+            Mode::Local => execute(
+                &local_steps(),
+                &mut Local {
+                    entry,
+                    bash_major,
+                    lines: &recipe.lines,
+                },
+            ),
+            Mode::Scratch => Site(entry, recipe.lines.scratch_owner).exec(
+                Command::new("chrono-host-bootstrap").args([
+                    "native-scratch",
+                    "run",
+                    "/bin/bash",
+                    "./check.sh",
+                    "--native-in-directory",
+                ]),
+                bash_major,
+            ),
+            Mode::Native => {
+                let Some(scratch) = nonempty("CHRONO_NATIVE_SCRATCH").map(PathBuf::from) else {
+                    return Site(entry, recipe.lines.scratch)
+                        .report(1, "CHRONO_NATIVE_SCRATCH: missing native check directory");
+                };
+                let target = nonempty("CARGO_TARGET_DIR")
+                    .unwrap_or_else(|| scratch.join("cargo").into_os_string());
+                execute(
+                    &native_steps(),
+                    &mut Native {
+                        recipe: &recipe,
+                        entry,
+                        scratch,
+                        target,
+                        library: OsString::new(),
+                    },
+                )
+            }
+            Mode::Usage => unreachable!(),
+        }
+    }
+}

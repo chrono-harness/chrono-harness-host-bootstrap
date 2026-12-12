@@ -403,6 +403,15 @@ fn logged(root: &Path, operation: &str) -> Result<u8, String> {
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.as_slice() {
+        [command, entry, bash_major, recipe, rest @ ..] if command == "component-check-v1" => {
+            return chrono_host_bootstrap::verified_bindings::component_check::command::run(
+                entry,
+                bash_major,
+                Path::new(recipe),
+                rest,
+            )
+            .into();
+        }
         [command, entry, target, runner, rest @ ..] if command == "development-check" => {
             let base = match rest {
                 [] => None,

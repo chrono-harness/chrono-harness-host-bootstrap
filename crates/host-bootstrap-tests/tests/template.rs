@@ -49,6 +49,159 @@ fn ci_uses_committed_sources_and_local_setup_honors_selection() {
 }
 }
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn component_native_check_keeps_argv_output_and_first_failure() {
+    use std::{fs, os::unix::fs::symlink, process::Command};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bin = root.join("bin");
+    let scratch = root.join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    fs::create_dir(&bin).unwrap();
+    for tool in ["cargo", "chrono-host-bootstrap"] {
+        symlink(
+            env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+            bin.join(tool),
+        )
+        .unwrap();
+    }
+    let recipe = serde_json::json!({
+        "product": "crates/p/Cargo.toml", "tests": "crates/t/Cargo.toml",
+        "sources": ["src/verified.rs", "src/p.rs"],
+        "lines": {"install":5, "runner":8, "scratch_owner":11, "scratch":17,
+            "format_product":20,"format_tests":21,"build":23,"test":24,"select":32,"sources":35}
+    });
+    fs::write(root.join("recipe.json"), recipe.to_string()).unwrap();
+    let command = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"));
+        cmd.current_dir(root)
+            .env_clear()
+            .env("PATH", &bin)
+            .env("COMPONENT_CHECK_CALLS", root.join("calls"))
+            .arg("component-check-v1")
+            .arg("./check.sh")
+            .arg("3")
+            .arg("recipe.json")
+            .args(args);
+        cmd
+    };
+    for args in [&["--unknown"][..], &["--native", "additional"]] {
+        let result = command(args).output().unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert_eq!(result.stderr, b"usage: ./check.sh [--native]\n");
+        assert!(result.stdout.is_empty());
+        assert!(!root.join("calls").exists());
+    }
+    let missing = command(&["--native-in-directory"]).output().unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(
+        missing.stderr,
+        b"./check.sh: line 17: CHRONO_NATIVE_SCRATCH: missing native check directory\n"
+    );
+    let lease = command(&["--native"]).output().unwrap();
+    assert!(lease.status.success());
+    let row: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("calls")).unwrap()).unwrap();
+    assert_eq!(
+        row["args"],
+        serde_json::json!([
+            "native-scratch",
+            "run",
+            "/bin/bash",
+            "./check.sh",
+            "--native-in-directory"
+        ])
+    );
+    let expected = vec![
+        vec!["fmt", "--check", "--manifest-path", "crates/p/Cargo.toml"],
+        vec!["fmt", "--check", "--manifest-path", "crates/t/Cargo.toml"],
+        vec![
+            "build",
+            "--locked",
+            "--message-format=json-render-diagnostics",
+            "--manifest-path",
+            "crates/p/Cargo.toml",
+        ],
+        vec!["test", "--locked", "--manifest-path", "crates/t/Cargo.toml"],
+        vec!["select-native-cargo-library"],
+        vec![
+            "check-compiler-sources",
+            "native",
+            "build/lib with spaces",
+            "src/verified.rs",
+            "src/p.rs",
+        ],
+    ];
+    for stop in 0..=6 {
+        fs::remove_file(root.join("calls")).unwrap();
+        let build = scratch.join("build.jsonl");
+        if build.exists() {
+            fs::remove_file(&build).unwrap();
+        }
+        let mut cmd = command(&["--native-in-directory"]);
+        cmd.env("CHRONO_NATIVE_SCRATCH", &scratch)
+            .env("COMPONENT_CHECK_STOP", stop.to_string());
+        if stop == 6 {
+            cmd.env("CARGO_TARGET_DIR", "override");
+        }
+        let result = cmd.output().unwrap();
+        let expected_code = match stop {
+            0 => 0,
+            5 | 6 => 1,
+            _ => 37,
+        };
+        assert_eq!(result.status.code(), Some(expected_code));
+        let rows: Vec<serde_json::Value> = fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(rows.len(), if stop == 0 { 6 } else { stop });
+        for (i, row) in rows.iter().enumerate() {
+            if i == 4 {
+                assert_eq!(
+                    row["args"],
+                    serde_json::json!([
+                        "select-native-cargo-library",
+                        root.canonicalize().unwrap().join("crates/p/Cargo.toml"),
+                        build
+                    ])
+                );
+            } else {
+                assert_eq!(row["args"], serde_json::json!(expected[i]));
+            }
+            assert_eq!(
+                row["program"],
+                if i < 4 {
+                    "cargo"
+                } else {
+                    "chrono-host-bootstrap"
+                }
+            );
+            assert_eq!(row["tmp"], serde_json::json!(scratch));
+            assert_eq!(
+                row["target"],
+                if stop == 6 {
+                    serde_json::json!("override")
+                } else {
+                    serde_json::json!(scratch.join("cargo"))
+                }
+            );
+        }
+        assert_eq!(build.is_file(), stop == 0 || stop >= 3);
+        if build.is_file() {
+            assert_eq!(fs::read(&build).unwrap(), b"cargo event\n");
+        }
+        let stderr: &[u8] = match stop {
+            5 => b"E_VERUS_COVERAGE: native library was not identified\n",
+            6 => b"E_VERUS_COVERAGE: native library differs from required sources\n",
+            _ => b"",
+        };
+        assert_eq!(result.stderr, stderr);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
 use std::{fs, path::Path};

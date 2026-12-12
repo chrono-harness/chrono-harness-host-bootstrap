@@ -28,6 +28,34 @@ fn main() -> ExitCode {
     let arguments: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = arguments.iter().map(String::as_str).collect();
 
+    if let Some(log) = env::var_os("COMPONENT_CHECK_CALLS") {
+        use std::{fs, io::Write};
+        let next = fs::read_to_string(&log).unwrap_or_default().lines().count() + 1;
+        let row = serde_json::json!({"program":name, "args":arguments,
+            "tmp":env::var_os("TMPDIR").map(std::path::PathBuf::from),
+            "target":env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from)});
+        writeln!(
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .unwrap(),
+            "{row}"
+        )
+        .unwrap();
+        match args.first().copied() {
+            Some("build") => println!("cargo event"),
+            Some("select-native-cargo-library") => print!("build/lib with spaces\n\n"),
+            _ => {}
+        }
+        return if env::var("COMPONENT_CHECK_STOP").ok().as_deref()
+            == Some(next.to_string().as_str())
+        {
+            37.into()
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
     if let Some(root) = env::var_os("HOSTED_SETUP_MODEL") {
         return mock_hosted_setup(Path::new(&root), name.unwrap(), &args);
     }
