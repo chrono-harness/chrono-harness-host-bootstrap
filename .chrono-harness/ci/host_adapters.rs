@@ -159,12 +159,24 @@ mod native {
                 format!("{:x}", Sha256::digest(bytes))
             };
             let installer = format!("chrono-host-bootstrap-{suffix}");
-            let shell_row = format!("'{system} {machine}') asset={installer}; expected={} ;;", digest(&installer));
-            assert!(shell.lines().any(|line| line.trim() == shell_row), "{installer}");
+            let shell_row = format!(
+                "'{system} {machine}') asset={installer}; expected={} ;;",
+                digest(&installer)
+            );
+            assert!(
+                shell.lines().any(|line| line.trim() == shell_row),
+                "{installer}"
+            );
 
             let driver = format!("chrono-test-first-install-{suffix}");
-            let python_row = format!(r#"("{system}", "{machine}"): ("{suffix}", '{}'),"#, digest(&driver));
-            assert!(python.lines().any(|line| line.trim() == python_row), "{driver}");
+            let python_row = format!(
+                r#"("{system}", "{machine}"): ("{suffix}", '{}'),"#,
+                digest(&driver)
+            );
+            assert!(
+                python.lines().any(|line| line.trim() == python_row),
+                "{driver}"
+            );
         }
     }
 
