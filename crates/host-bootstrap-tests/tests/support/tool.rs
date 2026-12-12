@@ -142,6 +142,9 @@ fn main() -> ExitCode {
                 assert_eq!(&args[1..3], ["--arg", "path"]);
                 println!("{}", serde_json::json!(["/usr/bin/env", args[3]]));
             }
+            Some("collect-compiler-proof") if env::var_os("PROOF_REPORT").is_some() => {
+                print!("{}", env::var("PROOF_REPORT").unwrap());
+            }
             Some("build") => println!("cargo event"),
             Some("select-native-cargo-library") => print!("build/lib with spaces\n\n"),
             _ => {}

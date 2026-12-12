@@ -71,6 +71,20 @@ pub fn registration_coverage(covered: &[bool]) -> (result: Coverage)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installer { Hosted, Mise, Missing }
+
+pub fn installer(actions: bool, configured: bool, mise: bool) -> (selected: Installer)
+    ensures
+        (selected is Hosted) == (actions && configured),
+        (selected is Mise) == (!(actions && configured) && mise),
+        (selected is Missing) == (!(actions && configured) && !mise),
+{
+    if actions && configured { Installer::Hosted }
+    else if mise { Installer::Mise }
+    else { Installer::Missing }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProofMode { CacheRun, CandidateRun, Collect }
 /// A failed Cache prove command and a failed collect pipeline are mapped to 1.
 /// Candidate proof engine failures are passed through. The argument to Collect
@@ -94,6 +108,111 @@ pub mod recipe {
     pub enum Managed {
         Split(Split),
         Closure(Registration),
+        Bootstrap(Bootstrap),
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Bootstrap {
+        pub binary: String,
+        pub select_bin: usize,
+        pub compiler: Compiler,
+    }
+
+    // The CLI emits the original JSON. Preserve its field order and match the
+    // one-line, ASCII-escaped result consumed by the existing native checks.
+    struct ReportFormat;
+    use std::io::{self, Write};
+    impl serde_json::ser::Formatter for ReportFormat {
+        fn begin_object_key<W: ?Sized + Write>(
+            &mut self,
+            writer: &mut W,
+            first: bool,
+        ) -> io::Result<()> {
+            if first {
+                Ok(())
+            } else {
+                writer.write_all(b", ")
+            }
+        }
+        fn begin_object_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+            writer.write_all(b": ")
+        }
+        fn begin_array_value<W: ?Sized + Write>(
+            &mut self,
+            writer: &mut W,
+            first: bool,
+        ) -> io::Result<()> {
+            if first {
+                Ok(())
+            } else {
+                writer.write_all(b", ")
+            }
+        }
+        fn write_string_fragment<W: ?Sized + Write>(
+            &mut self,
+            writer: &mut W,
+            fragment: &str,
+        ) -> io::Result<()> {
+            for unit in fragment.encode_utf16() {
+                if unit < 0x7f {
+                    writer.write_all(&[unit as u8])?;
+                } else {
+                    write!(writer, "\\u{unit:04x}")?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub fn project(bytes: &[u8]) -> Result<(), String> {
+        use serde::Serialize;
+        #[derive(Deserialize)]
+        struct Report {
+            // Deserialize directly from JSON into the existing ordered map type.
+            #[serde(rename = "verification-results")]
+            result: serde_yaml_ng::Value,
+        }
+        let report: Report = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let mut stdout = io::stdout().lock();
+        report
+            .result
+            .serialize(&mut serde_json::Serializer::with_formatter(
+                &mut stdout,
+                ReportFormat,
+            ))
+            .map_err(|e| e.to_string())?;
+        writeln!(stdout).map_err(|e| e.to_string())
+    }
+
+    pub fn declaration() -> Result<Vec<String>, u8> {
+        #[derive(Deserialize)]
+        struct Units {
+            collection: Collection,
+        }
+        #[derive(Deserialize)]
+        struct Collection {
+            bootstrap: Vec<String>,
+        }
+        let file = ".chrono-harness/ci/units.json";
+        let units: Units = serde_json::from_slice(&std::fs::read(file).map_err(|e| {
+            eprintln!("{file}: {e}");
+            2u8
+        })?)
+        .map_err(|e| {
+            eprintln!("{file}: {e}");
+            5u8
+        })?;
+        let arguments = units
+            .collection
+            .bootstrap
+            .into_iter()
+            .skip(1)
+            .collect::<Vec<_>>();
+        if arguments.is_empty() {
+            Err(4)
+        } else {
+            Ok(arguments)
+        }
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]

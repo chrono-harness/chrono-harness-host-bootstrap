@@ -610,11 +610,16 @@ pub mod command {
         entry: &'a Entry<'a>,
         bash_major: &'a OsStr,
         lines: &'a Lines,
+        bootstrap: Option<&'a crate::verified_bindings::managed_check::recipe::Bootstrap>,
     }
 
     impl Operations<LocalStep> for Local<'_> {
         fn apply(&mut self, step: LocalStep) -> u8 {
             match step {
+                LocalStep::Install if self.bootstrap.is_some() => managed::install(
+                    Site(self.entry, self.lines.install),
+                    self.bootstrap.unwrap(),
+                ),
                 LocalStep::Install => Site(self.entry, self.lines.install)
                     .run(Command::new("/bin/sh").arg(".chrono-harness/ci/install.sh")),
                 LocalStep::Run => {
@@ -686,7 +691,14 @@ pub mod command {
         }
 
         fn build(&self) -> u8 {
-            let path = self.scratch.join("build.jsonl");
+            let mut build = self.child("cargo");
+            build.args(["build", "--locked"]);
+            let path = if let Some(Managed::Bootstrap(plan)) = &self.recipe.managed {
+                build.arg("--bin").arg(&plan.binary);
+                self.scratch.join("cargo.jsonl")
+            } else {
+                self.scratch.join("build.jsonl")
+            };
             let site = Site(self.entry, self.recipe.lines.build);
             let output = match File::create(&path) {
                 Ok(file) => file,
@@ -697,13 +709,7 @@ pub mod command {
                 }
             };
             site.foreground(
-                self.child("cargo")
-                    .args([
-                        "build",
-                        "--locked",
-                        "--message-format=json-render-diagnostics",
-                        "--manifest-path",
-                    ])
+                build.args(["--message-format=json-render-diagnostics","--manifest-path"])
                     .arg(&self.recipe.product)
                     .stdout(output),
                 self.bash3,
@@ -914,6 +920,9 @@ pub mod command {
         }
 
         fn select(&mut self) -> u8 {
+            if let Some(Managed::Bootstrap(plan)) = &self.recipe.managed {
+                return self.select_candidate(plan);
+            }
             let mut cmd = self.child("chrono-host-bootstrap");
             let cwd = match env::current_dir() {
                 Ok(dir) => dir,
@@ -1089,6 +1098,7 @@ pub mod command {
                     } else {
                         match &r.managed {
                             Some(Managed::Closure(plan)) => coverage(&plan.source_failure),
+                            Some(Managed::Bootstrap(_)) => status,
                             _ => coverage("native library differs from required sources"),
                         }
                     }
@@ -1120,6 +1130,10 @@ pub mod command {
         };
         if let Some(Managed::Closure(plan)) = &recipe.managed {
             return native.registration(plan);
+        }
+        if let Some(Managed::Bootstrap(plan)) = &recipe.managed {
+            let code = execute(&native_steps(true), &mut native);
+            return native.compiler_receipts(&plan.compiler, code, true);
         }
         let result = execute(
             &native_steps(recipe.consumers.is_some() || recipe.temporary.is_some()),
@@ -1246,7 +1260,8 @@ pub mod command {
                 {
                     Ok(out) => out,
                     Err(e) => {
-                        return Site(self.entry, plan.metadata).launch_error(OsStr::new("cargo"), e);
+                        return Site(self.entry, plan.metadata)
+                            .launch_error(OsStr::new("cargo"), e);
                     }
                 };
                 let request = if output.stdout.is_empty() {
@@ -1325,9 +1340,94 @@ pub mod command {
             }
         }
         use crate::verified_bindings::managed_check::{
-            self as policy, Dispatch, Phase, ProofMode,
-            recipe::{Compiler, Split},
+            self as policy, Dispatch, Installer, Phase, ProofMode,
+            recipe::{self, Bootstrap, Compiler, Split},
         };
+
+        pub(super) fn install(site: Site<'_>, plan: &Bootstrap) -> u8 {
+            let explicit = nonempty("CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE");
+            let actions = env::var_os("GITHUB_ACTIONS").as_deref() == Some(OsStr::new("true"));
+            let mise =
+                || crate::verified_bindings::development::executable(OsStr::new("mise")).is_some();
+            let mut program = match policy::installer(
+                actions,
+                explicit.is_some(),
+                !(actions && explicit.is_some()) && mise(),
+            ) {
+                Installer::Hosted => Command::new(explicit.unwrap()),
+                Installer::Mise => {
+                    let mut command = Command::new("mise");
+                    command.args(["exec", "--", &plan.binary]);
+                    command
+                }
+                Installer::Missing => {
+                    eprintln!("Install mise and run mise trust in the checkout");
+                    return 1;
+                }
+            };
+            match recipe::declaration() {
+                Ok(arguments) => site.run(program.args(arguments)),
+                Err(status) => status,
+            }
+        }
+
+        fn capture(site: Site<'_>, command: &mut Command) -> Result<OsString, u8> {
+            let output = command
+                .stderr(Stdio::inherit())
+                .output()
+                .map_err(|e| site.launch_error(command.get_program(), e))?;
+            if !output.status.success() {
+                return Err(status_code(output.status));
+            }
+            let mut value = output.stdout;
+            value.truncate(crate::template::command_path_end(&value));
+            value.retain(|b| *b != 0);
+            Ok(OsString::from_vec(value))
+        }
+
+        impl Native<'_> {
+            pub(super) fn select_candidate(&mut self, plan: &Bootstrap) -> u8 {
+                let site = Site(self.entry, plan.select_bin);
+                let product = match env::current_dir() {
+                    Ok(cwd) => cwd.join(&self.recipe.product),
+                    Err(e) => return site.report(1, e),
+                };
+                let log = self.scratch.join("cargo.jsonl");
+                let input = match File::open(&log) {
+                    Ok(file) => file,
+                    Err(e) => return site.report(1, format_args!("{}: {e}", log.display())),
+                };
+                self.proof_program = match capture(
+                    site,
+                    self.child("chrono-harness")
+                        .args(["compiler-output-v1", "select-cargo-bin"])
+                        .arg(&product)
+                        .stdin(input),
+                ) {
+                    Ok(value) => PathBuf::from(value),
+                    Err(code) => return code,
+                };
+                self.library = match capture(
+                    Site(self.entry, self.recipe.lines.select),
+                    self.child(&self.proof_program)
+                        .arg("select-native-cargo-library")
+                        .arg(&product)
+                        .arg(log)
+                        .stdin(Stdio::inherit()),
+                ) {
+                    Ok(value) => value,
+                    Err(code) => return code,
+                };
+                0
+            }
+        }
+
+        struct Receipts<'a, 'b> {
+            native: &'a Native<'b>,
+            compiler: &'a Compiler,
+            candidate: bool,
+            mode: ProofMode,
+        }
 
         pub(super) fn split(
             recipe: &Recipe,
@@ -1484,50 +1584,99 @@ pub mod command {
                     }
                 }
                 if verify {
-                    self.compiler_receipts(&plan.compiler)
+                    self.compiler_receipts(&plan.compiler, 0, false)
                 } else {
                     0
                 }
             }
 
-            // As in the original checks, run every root before admitting any receipt.
-            fn compiler_receipts(&self, compiler: &Compiler) -> u8 {
-                let verus = nonempty("VERUS").unwrap_or_else(|| "verus".into());
-                for root in &compiler.roots {
-                    let Some(source) = root.sources.first() else {
-                        return coverage("missing proof source");
-                    };
-                    let code = Site(self.entry, compiler.run).run(
-                        self.child(&self.proof_program)
-                            .arg("run-compiler-proof")
-                            .arg(&self.scratch)
-                            .arg(&root.operation)
-                            .arg(&verus)
-                            .arg(source),
-                    );
-                    if policy::proof_code(ProofMode::CacheRun, code) != 0 {
-                        return coverage(&format!("{}: verifier execution failed", root.operation));
+            // The second pass is admitted only if the first pass succeeded for every root.
+            pub(super) fn compiler_receipts(
+                &self,
+                compiler: &Compiler,
+                native: u8,
+                candidate: bool,
+            ) -> u8 {
+                use super::super::check_proofs;
+                let mut ops = Receipts {
+                    native: self,
+                    compiler,
+                    candidate,
+                    mode: if candidate {
+                        ProofMode::CandidateRun
+                    } else {
+                        ProofMode::CacheRun
+                    },
+                };
+                let status = check_proofs(native, compiler.roots.len(), &mut ops);
+                ops.mode = ProofMode::Collect;
+                check_proofs(status, compiler.roots.len(), &mut ops)
+            }
+        }
+
+        impl Operations<usize> for Receipts<'_, '_> {
+            fn apply(&mut self, index: usize) -> u8 {
+                let native = self.native;
+                let compiler = self.compiler;
+                let root = &compiler.roots[index];
+                let Some(source) = root.sources.first() else {
+                    return coverage("missing proof source");
+                };
+                let mut program = native.child(&native.proof_program);
+                let collect = self.mode == ProofMode::Collect;
+                program
+                    .arg(if collect {
+                        "collect-compiler-proof"
+                    } else {
+                        "run-compiler-proof"
+                    })
+                    .arg(&native.scratch)
+                    .arg(&root.operation)
+                    .arg(nonempty("VERUS").unwrap_or_else(|| "verus".into()));
+                let code = if !collect {
+                    Site(native.entry, compiler.run).run(program.arg(source))
+                } else {
+                    let site = Site(native.entry, compiler.collect);
+                    program
+                        .arg(&compiler.version)
+                        .arg(&compiler.revision)
+                        .args(&root.sources);
+                    if self.candidate {
+                        match program
+                            .stdin(Stdio::inherit())
+                            .stderr(Stdio::inherit())
+                            .output()
+                        {
+                            Ok(out) => match recipe::project(&out.stdout) {
+                                Ok(()) => status_code(out.status),
+                                Err(e) => {
+                                    if out.status.success() {
+                                        eprintln!("{e}");
+                                    }
+                                    1
+                                }
+                            },
+                            Err(e) => site.launch_error(program.get_program(), e),
+                        }
+                    } else {
+                        site.run(&mut program)
                     }
+                };
+                let status = policy::proof_code(self.mode, code);
+                if status == 0 {
+                    return 0;
                 }
-                for root in &compiler.roots {
-                    let code = Site(self.entry, compiler.collect).run(
-                        self.child(&self.proof_program)
-                            .arg("collect-compiler-proof")
-                            .arg(&self.scratch)
-                            .arg(&root.operation)
-                            .arg(&verus)
-                            .arg(&compiler.version)
-                            .arg(&compiler.revision)
-                            .args(&root.sources),
-                    );
-                    if policy::proof_code(ProofMode::Collect, code) != 0 {
-                        return coverage(&format!(
-                            "{}: required proof execution was not admitted",
-                            root.operation
-                        ));
+                match self.mode {
+                    ProofMode::CandidateRun => status,
+                    ProofMode::CacheRun => {
+                        coverage(&format!("{}: verifier execution failed", root.operation))
                     }
+                    ProofMode::Collect if self.candidate => coverage(&root.operation),
+                    ProofMode::Collect => coverage(&format!(
+                        "{}: required proof execution was not admitted",
+                        root.operation
+                    )),
                 }
-                0
             }
         }
     }
@@ -1594,6 +1743,10 @@ pub mod command {
                     entry,
                     bash_major,
                     lines: &recipe.lines,
+                    bootstrap: match &recipe.managed {
+                        Some(Managed::Bootstrap(plan)) => Some(plan),
+                        _ => None,
+                    },
                 },
             ),
             Mode::Scratch => {

@@ -164,6 +164,179 @@ fn managed_cache_preserves_split_targets_and_two_phase_proof_order() {
 }
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn managed_bootstrap_selects_this_build_before_running_or_collecting_proofs() {
+    use std::{fs, os::unix::fs::symlink, process::Command};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let log = path.join("calls");
+    fs::create_dir_all(path.join(".chrono-harness/ci")).unwrap();
+    fs::create_dir(path.join(".chrono-harness/bin")).unwrap();
+    for tool in [
+        "cargo",
+        "chrono-harness",
+        "candidate cli",
+        "mise",
+        ".chrono-harness/bin/chrono-harness",
+    ] {
+        symlink(
+            env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
+            path.join(tool),
+        )
+        .unwrap();
+    }
+    let recipe = serde_json::json!({
+        "product":"prod", "tests":"tests","sources":["src/one.rs"],
+        "lines":{"install":15,"runner":18,"scratch_owner":21,"scratch":27,"format_product":30,
+                 "format_tests":33,"build":32,"test":34,"select":37,"sources":43},
+        "managed":{"type":"bootstrap","binary":"chrono-host-bootstrap","select_bin":36,
+          "compiler":{"run":46,"collect":51,"version":"v","revision":"r",
+              "roots":[{"operation":"a","sources":["./src/a"]},{"operation":"b","sources":["../b","./src/a"]},
+              {"operation":"c","sources":["./src/c"]}]}}
+    });
+    fs::write(path.join("recipe"), recipe.to_string()).unwrap();
+    fs::write(
+        path.join(".chrono-harness/ci/units.json"),
+        r#"{"collection":{"bootstrap":["bootstrap","ci-install","two words"]}}"#,
+    )
+    .unwrap();
+    let selected = path.join("candidate cli");
+    let run = |mode: &str, stop: usize, receipt: &str| {
+        fs::write(&log, b"").unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chrono-test-bootstrap-cli"));
+        cmd.current_dir(&path)
+            .env_clear()
+            .env("PATH", &path)
+            .env("COMPONENT_CHECK_CALLS", &log)
+            .env("COMPONENT_CHECK_STOP", stop.to_string())
+            .env("CHRONO_NATIVE_SCRATCH", &path)
+            .env("SELECTED_FILE", &selected)
+            .env("PROOF_REPORT", receipt)
+            .env("CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE", &selected)
+            .args(["component-check-v1", "./check.sh", "3", "recipe"]);
+        match mode {
+            "hosted" => {
+                cmd.env("GITHUB_ACTIONS", "true");
+            }
+            "local" => (),
+            _ => {
+                cmd.arg("--native-in-directory");
+            }
+        }
+        let output = cmd.output().unwrap();
+        let rows = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str::<serde_json::Value>(row).unwrap())
+            .collect::<Vec<_>>();
+        (output, rows)
+    };
+    let report = r#"{"other":1,"verification-results": {"success":true,"verified":7,"errors":0}}"#;
+    let (out, rows) = run("internal", 0, report);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(rows.len(), 13);
+    assert_eq!(
+        rows[1]["args"],
+        serde_json::json!([
+            "build",
+            "--locked",
+            "--bin",
+            "chrono-host-bootstrap",
+            "--message-format=json-render-diagnostics",
+            "--manifest-path",
+            "prod"
+        ])
+    );
+    assert_eq!(
+        rows[4]["args"],
+        serde_json::json!(["compiler-output-v1", "select-cargo-bin", path.join("prod")])
+    );
+    assert_eq!(
+        rows[5]["args"],
+        serde_json::json!([
+            "select-native-cargo-library",
+            path.join("prod"),
+            path.join("cargo.jsonl")
+        ])
+    );
+    assert_eq!(
+        rows[6]["args"],
+        serde_json::json!([
+            "check-compiler-sources",
+            "native",
+            "build/lib with spaces",
+            "src/one.rs"
+        ])
+    );
+    assert!(rows[5..].iter().all(|r| r["program"] == "candidate cli"));
+    assert!(
+        rows[7..10]
+            .iter()
+            .all(|r| r["args"][0] == "run-compiler-proof")
+    );
+    assert!(
+        rows[10..]
+            .iter()
+            .all(|r| r["args"][0] == "collect-compiler-proof")
+    );
+    assert_eq!(
+        out.stdout,
+        b"{\"success\": true, \"verified\": 7, \"errors\": 0}\n".repeat(3)
+    );
+    for stop in 1..=13 {
+        let (out, rows) = run("internal", stop, report);
+        assert_eq!(rows.len(), stop);
+        assert_eq!(out.status.code(), Some(if stop <= 10 { 37 } else { 1 }));
+        if stop > 10 {
+            let op = ["a", "b", "c"][stop - 11];
+            assert_eq!(out.stderr, format!("E_VERUS_COVERAGE: {op}\n").as_bytes());
+            assert_eq!(
+                out.stdout.iter().filter(|b| **b == b'\n').count(),
+                stop - 10
+            );
+        }
+    }
+    for bad in ["", "{", "{}"] {
+        let (out, rows) = run("internal", 0, bad);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(rows.len(), 11);
+        assert!(out.stderr.ends_with(b"E_VERUS_COVERAGE: a\n"));
+        assert!(out.stdout.is_empty());
+    }
+    let (out, rows) = run("local", 0, "");
+    assert!(out.status.success());
+    assert_eq!(rows[0]["program"], "mise");
+    assert_eq!(
+        rows[0]["args"],
+        serde_json::json!([
+            "exec",
+            "--",
+            "chrono-host-bootstrap",
+            "ci-install",
+            "two words"
+        ])
+    );
+    let (out, rows) = run("hosted", 0, "");
+    assert!(out.status.success());
+    assert_eq!(rows[0]["program"], "candidate cli");
+    assert_eq!(
+        rows[0]["args"],
+        serde_json::json!(["ci-install", "two words"])
+    );
+    assert_eq!(rows[1]["args"], serde_json::json!(["check"]));
+    let (out, rows) = run("hosted", 1, "");
+    assert_eq!(out.status.code(), Some(37));
+    assert_eq!(rows.len(), 1);
+    fs::remove_file(&selected).unwrap();
+    let (out, rows) = run("internal", 0, report);
+    assert_eq!(out.status.code(), Some(127));
+    assert_eq!(rows.len(), 5);
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn managed_registration_rejects_empty_and_uncovered_inputs_before_build() {
     use std::{fs, os::unix::fs::symlink, process::Command};
     let root = tempfile::tempdir().unwrap();
