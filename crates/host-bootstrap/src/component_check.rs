@@ -67,6 +67,12 @@ pub fn accepts_mode(selected: Mode, temporary: bool) -> (ok: bool)
 #[derive(Clone, Copy, Debug)]
 pub enum DirectoryStep { Create, Check, Remove }
 
+pub fn trap_line(legacy: bool, end_line: usize) -> (line: usize)
+    ensures line == (if legacy { end_line } else { 1usize }),
+{
+    if legacy { end_line } else { 1 }
+}
+
 pub fn in_temporary_directory<T: super::hosted_setup::Operations<DirectoryStep>>(ops: &mut T) -> (status: u8)
     ensures ({
         let start = old(ops).observations().len() as int;
@@ -501,6 +507,7 @@ pub mod command {
         recipe: &'a Recipe,
         entry: &'a OsStr,
         temporary: &'a Temporary,
+        bash3: bool,
         scratch: PathBuf,
     }
 
@@ -513,7 +520,11 @@ pub mod command {
                 Remove => {
                     let target = nonempty("CARGO_TARGET_DIR")
                         .unwrap_or_else(|| self.scratch.join("cargo").into_os_string());
-                    Site(self.entry, self.temporary.cleanup_line).run(
+                    Site(
+                        self.entry,
+                        super::trap_line(self.bash3, self.temporary.cleanup_line),
+                    )
+                    .run(
                         Command::new("rm")
                             .args(["-rf", "--"])
                             .arg(&self.scratch)
@@ -600,6 +611,7 @@ pub mod command {
                         recipe: &recipe,
                         entry,
                         temporary,
+                        bash3: bash_major == "3",
                         scratch: PathBuf::new(),
                     });
                 }
