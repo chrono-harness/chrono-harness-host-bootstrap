@@ -40,6 +40,58 @@ pub fn failed_exec_code(legacy: bool, missing: bool, searched: bool) -> (status:
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step { FormatProduct, FormatTests, Build, Test, SelectLibrary, CheckSources }
 
+/// The native library must match before any proof is examined. execute()
+/// proves the exact successful prefix and propagates the first failing exit.
+pub fn check_proofs<T: super::hosted_setup::Operations<usize>>(
+    native: u8, count: usize, ops: &mut T,
+) -> (status: u8)
+    ensures ({
+        let start = old(ops).observations().len() as int;
+        let trace = final(ops).observations();
+        let n = trace.len() - start;
+        &&& trace.take(start) == old(ops).observations()
+        &&& if native != 0 {
+            n == 0 && status == native
+        } else {
+            &&& 0 <= n <= count
+            &&& if status == 0 { n == count } else { n > 0 && trace.last().1 == status }
+            &&& forall|i:int| 0 <= i < n ==> (
+                #[trigger] trace[start+i].0 == i
+                && trace[start+i].1 == if i == n-1 { status } else { 0u8 })
+        }
+    }),
+{
+    if native != 0 {
+        proof { assert(ops.observations().take(ops.observations().len() as int) =~= ops.observations()); }
+        return native;
+    }
+    let mut indices: Vec<usize> = Vec::new();
+    while indices.len() < count
+        invariant indices.len() <= count,
+            forall|i:int| 0 <= i < indices.len() ==> #[trigger] indices@[i] == i,
+        decreases count-indices.len(),
+    {
+        indices.push(indices.len());
+    }
+    let ghost start = ops.observations().len() as int;
+    let result = super::hosted_setup::execute(indices.as_slice(), ops);
+    proof {
+        let trace = ops.observations();
+        let n = trace.len() - start;
+        assert forall|i:int| 0 <= i < n implies (
+            #[trigger] trace[start+i].0 == i
+            && trace[start+i].1 == if i == n-1 { result } else { 0u8 }) by {
+            assert(indices@[i] == i);
+            if result != 0 && i == n-1 {
+                assert(trace[start+i] == trace.last());
+            } else {
+                assert(trace[start+i] == (indices@[i], 0u8));
+            }
+        }
+    }
+    result
+}
+
 pub fn native_steps(build_first: bool) -> (steps: [Step; 6])
     ensures steps[0] is FormatProduct,
         build_first ==> (steps[1] is Build && steps[2] is FormatTests),
@@ -237,6 +289,18 @@ pub mod command {
         lines: Lines,
         consumers: Option<Consumers>,
         temporary: Option<Temporary>,
+        #[serde(default)]
+        proofs: Vec<Proof>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Proof {
+        artifact: PathBuf,
+        sources: Vec<PathBuf>,
+        line: usize,
+        signal_line: usize,
+        signal_command: String,
     }
 
     #[derive(Deserialize)]
@@ -244,7 +308,9 @@ pub mod command {
     struct Temporary {
         root: PathBuf,
         cleanup_line: usize,
+        source_signal_line: Option<usize>,
         test_binary: Option<(String, String)>,
+        logical_test_binary: Option<(String, String)>,
         #[serde(default)]
         prepend_debug: bool,
     }
@@ -528,6 +594,9 @@ pub mod command {
                         });
                         test.env(name, physical.join(program));
                     }
+                    if let Some((name, program)) = &temporary.logical_test_binary {
+                        test.env(name, debug.join(program));
+                    }
                     if temporary.prepend_debug {
                         let mut path = debug.into_os_string();
                         path.push(":");
@@ -542,6 +611,9 @@ pub mod command {
                             text.push_str(&format!(
                                 r#"{key}="$(cd "$CARGO_TARGET_DIR/debug" && pwd -P)/{binary}" "#
                             ));
+                        }
+                        if let Some((key, binary)) = &t.logical_test_binary {
+                            text.push_str(&format!(r#"{key}="$CARGO_TARGET_DIR/debug/{binary}" "#));
                         }
                         if t.prepend_debug {
                             text.push_str(r#"PATH="$CARGO_TARGET_DIR/debug:$PATH" "#);
@@ -670,6 +742,21 @@ pub mod command {
         }
     }
 
+    impl Operations<usize> for Native<'_> {
+        fn apply(&mut self, index: usize) -> u8 {
+            let proof = &self.recipe.proofs[index];
+            let status = Site(self.entry, proof.line).foreground(
+                self.child("chrono-host-bootstrap")
+                    .args(["check-compiler-sources", "proof"])
+                    .arg(&proof.artifact)
+                    .args(&proof.sources),
+                self.bash3,
+                || (proof.signal_line, proof.signal_command.clone()),
+            );
+            super::stop_after_wait(status, PENDING.load(Ordering::Relaxed))
+        }
+    }
+
     impl Operations<Step> for Native<'_> {
         fn apply(&mut self, step: Step) -> u8 {
             let r = self.recipe;
@@ -692,9 +779,10 @@ pub mod command {
                         self.bash3,
                         || {
                             (
-                                r.temporary
-                                    .as_ref()
-                                    .map_or(r.lines.sources, |t| t.cleanup_line.saturating_sub(1)),
+                                r.temporary.as_ref().map_or(r.lines.sources, |t| {
+                                    t.source_signal_line
+                                        .unwrap_or_else(|| t.cleanup_line.saturating_sub(1))
+                                }),
                                 source_check(r),
                             )
                         },
@@ -722,10 +810,11 @@ pub mod command {
             library: OsString::new(),
             exports_active: false,
         };
-        execute(
+        let result = execute(
             &native_steps(recipe.consumers.is_some() || recipe.temporary.is_some()),
             &mut native,
-        )
+        );
+        super::check_proofs(result, recipe.proofs.len(), &mut native)
     }
 
     struct Directory<'a> {
@@ -761,7 +850,13 @@ pub mod command {
                             .env("TMPDIR", &self.scratch)
                             .env("CARGO_TARGET_DIR", target),
                         Some(self.bash3),
-                        || (self.temporary.cleanup_line, source_check(self.recipe)),
+                        || {
+                            let last = self.recipe.proofs.last().map_or_else(
+                                || source_check(self.recipe),
+                                |proof| proof.signal_command.clone(),
+                            );
+                            (self.temporary.cleanup_line, last)
+                        },
                     )
                 }
             }
