@@ -278,6 +278,37 @@ pub mod command {
 
     struct Site<'a>(&'a OsStr, usize);
 
+    // Bash 3 prints the source command (including unexpanded variables)
+    // and both members of an interrupted foreground pipeline.
+    fn source_check(recipe: &Recipe) -> String {
+        let mut text = r#"chrono-host-bootstrap check-compiler-sources native "$stem""#.to_owned();
+        for path in &recipe.sources {
+            text.push(' ');
+            text.push_str(&path.to_string_lossy());
+        }
+        text
+    }
+
+    fn signal_name(status: ExitStatus) -> Option<(&'static str, i32)> {
+        let signal = status.signal()?;
+        let name = match signal {
+            libc::SIGTERM => "Terminated",
+            libc::SIGHUP => "Hangup",
+            libc::SIGKILL => "Killed",
+            _ => return None,
+        };
+        Some((name, signal))
+    }
+
+    fn pipeline_member(pid: u32, status: ExitStatus) -> String {
+        let label = match signal_name(status) {
+            Some((name, sig)) => format!("{name}: {sig}"),
+            None if status.success() => "Done".to_string(),
+            None => format!("Exit {}", status_code(status)),
+        };
+        format!("{pid:5} {label:23}")
+    }
+
     impl Site<'_> {
         fn report(&self, code: u8, message: impl std::fmt::Display) -> u8 {
             eprintln!("{}: line {}: {message}", self.0.to_string_lossy(), self.1);
@@ -306,35 +337,39 @@ pub mod command {
         }
 
         fn run(&self, cmd: &mut Command) -> u8 {
-            self.foreground(cmd, None)
+            self.wait(cmd)
+                .map_or_else(|code| code, |(_, status)| status_code(status))
         }
 
-        fn foreground(&self, cmd: &mut Command, bash3: Option<bool>) -> u8 {
-            let mut child = match cmd.spawn() {
-                Ok(child) => child,
-                Err(error) => return self.launch_error(cmd.get_program(), error),
-            };
-            let status = match child.wait() {
-                Ok(status) => status,
-                Err(error) => return self.report(1, error),
+        fn wait(&self, cmd: &mut Command) -> Result<(u32, ExitStatus), u8> {
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| self.launch_error(cmd.get_program(), e))?;
+            let status = child.wait().map_err(|e| self.report(1, e))?;
+            Ok((child.id(), status))
+        }
+
+        fn foreground(
+            &self,
+            cmd: &mut Command,
+            bash3: Option<bool>,
+            source: impl FnOnce() -> (usize, String),
+        ) -> u8 {
+            let (pid, status) = match self.wait(cmd) {
+                Ok(observed) => observed,
+                Err(code) => return code,
             };
             if let Some(legacy) = bash3 {
-                observe_child(status.signal());
-                if let Some(sig @ (libc::SIGTERM | libc::SIGHUP | libc::SIGKILL)) = status.signal()
-                {
-                    let label = match sig {
-                        libc::SIGTERM => "Terminated",
-                        libc::SIGHUP => "Hangup",
-                        _ => "Killed",
-                    };
+                if cmd.get_program() != "rm" {
+                    observe_child(status.signal());
+                }
+                if let Some((label, _)) = signal_name(status) {
                     if legacy {
-                        let name = format!("{label}: {sig}");
-                        let command = std::iter::once(cmd.get_program())
-                            .chain(cmd.get_args())
-                            .map(OsStr::to_string_lossy)
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        self.report(1, format_args!("{:5} {name:23} {command}", child.id()));
+                        let (line, command) = source();
+                        Site(self.0, line).report(
+                            1,
+                            format_args!("{} {command}", pipeline_member(pid, status)),
+                        );
                     } else {
                         eprintln!("{label}");
                     }
@@ -440,6 +475,12 @@ pub mod command {
                     .args(["fmt", "--check", "--manifest-path"])
                     .arg(manifest),
                 self.bash3,
+                || {
+                    (
+                        line,
+                        format!("cargo fmt --check --manifest-path {}", manifest.display()),
+                    )
+                },
             )
         }
 
@@ -465,6 +506,7 @@ pub mod command {
                     .arg(&self.recipe.product)
                     .stdout(output),
                 self.bash3,
+                || (site.1, r#"cargo build --locked --message-format=json-render-diagnostics --manifest-path "$product" > "$scratch/build.jsonl""#.to_owned()),
             )
         }
 
@@ -493,7 +535,24 @@ pub mod command {
                         test.env("PATH", path);
                     }
                 }
-                return site.foreground(&mut test, self.bash3);
+                return site.foreground(&mut test, self.bash3, || {
+                    let mut text = String::new();
+                    if let Some(t) = &recipe.temporary {
+                        if let Some((key, binary)) = &t.test_binary {
+                            text.push_str(&format!(
+                                r#"{key}="$(cd "$CARGO_TARGET_DIR/debug" && pwd -P)/{binary}" "#
+                            ));
+                        }
+                        if t.prepend_debug {
+                            text.push_str(r#"PATH="$CARGO_TARGET_DIR/debug:$PATH" "#);
+                        }
+                    }
+                    text.push_str(&format!(
+                        "cargo test --locked --manifest-path {}",
+                        recipe.tests.display()
+                    ));
+                    (site.1, text)
+                });
             };
             self.exports_active = !consumers.exports.is_empty();
             let mut test = self.child("cargo");
@@ -527,27 +586,45 @@ pub mod command {
             };
             let cargo = test.stdout(writer).spawn();
             drop(test);
-            let tee_status = site.run(self.child("tee").arg(&log).stdin(reader));
-            let test_status = match cargo {
-                Ok(mut child) => match child.wait() {
-                    Ok(status) => {
-                        observe_child(status.signal());
-                        status_code(status)
-                    }
-                    Err(error) => site.report(1, error),
-                },
-                Err(error) => site.launch_error(OsStr::new("cargo"), error),
+            let tee = site.wait(self.child("tee").arg(&log).stdin(reader));
+            let cargo = match cargo {
+                Ok(mut child) => child
+                    .wait()
+                    .map(|status| (child.id(), status))
+                    .map_err(|e| site.report(1, e)),
+                Err(error) => Err(site.launch_error(OsStr::new("cargo"), error)),
             };
+            if let (Some(legacy), Ok((left, test)), Ok((right, log))) = (self.bash3, cargo, tee) {
+                observe_child(test.signal().or(log.signal()));
+                if signal_name(test).is_some() || signal_name(log).is_some() {
+                    if legacy {
+                        site.report(1, format_args!("{} cargo test --color never --locked --manifest-path {} -- --format pretty\n     {} | tee \"$scratch/tests.log\"",
+                            pipeline_member(left, test), recipe.tests.display(), pipeline_member(right, log)));
+                    } else if let Some((label, _)) = signal_name(log).or_else(|| signal_name(test))
+                    {
+                        eprintln!("{label}");
+                    }
+                }
+            }
+            let test_status = cargo.map_or_else(|code| code, |(_, status)| status_code(status));
+            let tee_status = tee.map_or_else(|code| code, |(_, status)| status_code(status));
             let result = super::pipeline_exit(test_status, tee_status);
             if result != 0 {
                 return result;
             }
             for name in &consumers.required {
-                let found = Site(self.entry, consumers.grep_line).run(
+                let found = Site(self.entry, consumers.grep_line).foreground(
                     self.child("grep")
                         .arg("-Fxq")
                         .arg(format!("test {name} ... ok"))
                         .arg(&log),
+                    self.bash3,
+                    || {
+                        (
+                            consumers.grep_line.saturating_sub(1),
+                            r#"grep -Fxq "test $consumer ... ok" "$scratch/tests.log""#.to_owned(),
+                        )
+                    },
                 );
                 if super::consumer_exit(found) != 0 {
                     return coverage(&format!("{}: {name}", consumers.failure));
@@ -613,6 +690,14 @@ pub mod command {
                             .arg(&self.library)
                             .args(&r.sources),
                         self.bash3,
+                        || {
+                            (
+                                r.temporary
+                                    .as_ref()
+                                    .map_or(r.lines.sources, |t| t.cleanup_line.saturating_sub(1)),
+                                source_check(r),
+                            )
+                        },
                     );
                     if status == 0 {
                         0
@@ -669,12 +754,14 @@ pub mod command {
                         self.entry,
                         super::trap_line(self.bash3, self.temporary.cleanup_line),
                     )
-                    .run(
+                    .foreground(
                         Command::new("rm")
                             .args(["-rf", "--"])
                             .arg(&self.scratch)
                             .env("TMPDIR", &self.scratch)
                             .env("CARGO_TARGET_DIR", target),
+                        Some(self.bash3),
+                        || (self.temporary.cleanup_line, source_check(self.recipe)),
                     )
                 }
             }
