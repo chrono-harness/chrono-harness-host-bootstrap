@@ -495,8 +495,11 @@ fn main() -> ExitCode {
                 }
             };
         }
-        [command, request] if command == "ci-install-component-v1" => {
-            return match chrono_host_bootstrap::template::ci_install_component(Path::new(request)) {
+        [command, request, tools @ ..] if command == "ci-install-component-v1" => {
+            return match chrono_host_bootstrap::template::ci_install_component(
+                Path::new(request),
+                tools,
+            ) {
                 Ok(code) => code.into(),
                 Err(message) => {
                     eprintln!("{message}");
