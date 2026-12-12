@@ -53,6 +53,8 @@ pub fn diagnostic_field(token: &[u8]) -> (field: Field)
     assert(b"%%"@.len() == 2);
     assert(b"%1$s"@.len() == 4);
     assert(b"%2$d"@.len() == 4);
+    assert(b"%s"@[1] == b's' && b"%d"@[1] == b'd' && b"%%"@[1] == b'%');
+    assert(b"%1$s"@[1] == b'1' && b"%2$d"@[1] == b'2');
     if equal_bytes(token, b"%s") || equal_bytes(token, b"%1$s") { Field::Name }
     else if equal_bytes(token, b"%d") || equal_bytes(token, b"%2$d") { Field::Line }
     else if equal_bytes(token, b"%%") { Field::Percent }
