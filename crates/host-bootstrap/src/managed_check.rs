@@ -235,6 +235,18 @@ pub mod recipe {
         pub revision: String,
         pub roots: Vec<Root>,
     }
+    impl Compiler {
+        pub fn complete(&self) -> bool {
+            !self.version.is_empty()
+                && !self.revision.is_empty()
+                && !self.roots.is_empty()
+                && self
+                    .roots
+                    .iter()
+                    .all(|root| !root.operation.is_empty() && !root.sources.is_empty())
+        }
+    }
+
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Root {

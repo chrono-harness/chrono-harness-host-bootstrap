@@ -439,6 +439,34 @@ pub mod command {
         proofs: Vec<Proof>,
     }
 
+    impl Recipe {
+        fn accepts_managed(&self) -> bool {
+            let Some(plan) = &self.managed else {
+                return true;
+            };
+            if self.temporary.is_some()
+                || self.inner.is_some()
+                || self.dependencies.is_some()
+                || !self.proofs.is_empty()
+                || self.sources.is_empty()
+            {
+                return false;
+            }
+            match plan {
+                Managed::Closure(_) => self
+                    .consumers
+                    .as_ref()
+                    .is_some_and(|c| !c.required.is_empty() && !c.exports.is_empty()),
+                Managed::Split(plan) => {
+                    self.consumers.is_none() && !plan.links.is_empty() && plan.compiler.complete()
+                }
+                Managed::Bootstrap(plan) => {
+                    self.consumers.is_none() && !plan.binary.is_empty() && plan.compiler.complete()
+                }
+            }
+        }
+    }
+
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Dependencies {
@@ -1995,6 +2023,13 @@ pub mod command {
                 return 1;
             }
         };
+        if !recipe.accepts_managed() {
+            eprintln!(
+                "{}: incompatible or incomplete managed check",
+                recipe_path.display()
+            );
+            return 1;
+        }
         if !inner && !args.is_empty() {
             if let Some(Managed::Split(plan)) = &recipe.managed {
                 return managed::split(&recipe, plan, entry, bash_major, args);

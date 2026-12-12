@@ -330,6 +330,26 @@ fn managed_bootstrap_selects_this_build_before_running_or_collecting_proofs() {
     let (out, rows) = run("hosted", 1, "");
     assert_eq!(out.status.code(), Some(37));
     assert_eq!(rows.len(), 1);
+    fs::write(
+        path.join(".chrono-harness/ci/units.json"),
+        r#"{"collection":{"bootstrap":["only"]}}"#,
+    )
+    .unwrap();
+    let (out, rows) = run("hosted", 0, "");
+    assert_eq!(out.status.code(), Some(4));
+    assert!(rows.is_empty());
+    let mut no_roots = recipe.clone();
+    no_roots["managed"]["compiler"]["roots"] = serde_json::json!([]);
+    let mut mixed = recipe.clone();
+    mixed["dependencies"] =
+        serde_json::json!({"metadata_line":1,"format_each":false,"source_failure":"conflict"});
+    for bad in [no_roots, mixed] {
+        fs::write(path.join("recipe"), bad.to_string()).unwrap();
+        let (out, rows) = run("internal", 0, report);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(rows.is_empty());
+    }
+    fs::write(path.join("recipe"), recipe.to_string()).unwrap();
     fs::remove_file(&selected).unwrap();
     let (out, rows) = run("internal", 0, report);
     assert_eq!(out.status.code(), Some(127));
