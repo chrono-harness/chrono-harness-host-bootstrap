@@ -165,10 +165,13 @@ pub mod command {
         let mut bytes = format.as_bytes();
         let mut output = Vec::new();
         while let Some((&byte, rest)) = bytes.split_first() {
-            let len = if bytes.get(2) == Some(&b'$') { 4 } else { 2 };
-            if byte == b'%'
-                && let Some(token) = bytes.get(..len)
-            {
+            let len = match bytes {
+                [b'%', b'1' | b'2', b'$', _, ..] => 4,
+                [b'%', _, ..] => 2,
+                _ => 0,
+            };
+            if len > 0 {
+                let token = &bytes[..len];
                 match diagnostic_field(token) {
                     Field::Name => output.extend_from_slice(name.as_bytes()),
                     Field::Line => output.extend_from_slice(line.to_string().as_bytes()),
