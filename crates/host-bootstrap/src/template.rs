@@ -58,6 +58,11 @@ pub fn needs_coreutils(enabled: bool, mac: bool, unit_ci: bool, available: bool)
     ensures needed == (enabled && mac && unit_ci && !available),
 { enabled && mac && unit_ci && !available }
 
+/// The hosted shells attribute a missing multiline command to different lines.
+pub fn filter_error_line(mac: bool, start: u32, end: u32) -> (line: u32)
+    ensures line == if mac { end } else { start },
+{ if mac { end } else { start } }
+
 /// The hosted shell requires a literal prefix and suffix separated by a wildcard.
 /// Wildcard matching in a shell case also admits slashes and an empty middle.
 pub fn component_path(path: &[u8], prefix: &[u8], suffix: &[u8]) -> (ok: bool)
@@ -845,6 +850,7 @@ struct ComponentFilter {
     tools: Vec<String>,
     common_http_prefix: bool,
     awk_line: u32,
+    awk_end_line: u32,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -931,7 +937,11 @@ fn refresh_component_recipe(
                         .stdin(Stdio::inherit())
                         .stdout(writer)
                         .stderr(Stdio::inherit()),
-                    filter.awk_line,
+                    filter_error_line(
+                        cfg!(target_os = "macos"),
+                        filter.awk_line,
+                        filter.awk_end_line,
+                    ),
                 )
             });
             let result = entry_output(sed.stdin(reader), plan.lines.refresh);

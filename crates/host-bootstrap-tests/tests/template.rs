@@ -277,7 +277,11 @@ fn checkout_installation_preserves_stage_argument_and_trap_choices() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn component_recipe_and_timeout_preparation_match_the_host_branches() {
-    use chrono_host_bootstrap::template::{component_recipe_prefix, needs_coreutils};
+    use chrono_host_bootstrap::template::{
+        component_recipe_prefix, filter_error_line, needs_coreutils,
+    };
+    assert_eq!(filter_error_line(false, 27, 30), 27);
+    assert_eq!(filter_error_line(true, 27, 30), 30);
     assert_eq!(
         component_recipe_prefix(true, false),
         r#"s|url = "\(https://github\.com/[^"?#]*\)"|url = "\1?request="#
