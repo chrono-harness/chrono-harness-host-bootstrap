@@ -1,0 +1,7 @@
+test execution_plan_queries_enforce_operation_identity_and_both_resource_limits ... ok
+test execution_plan_limits_are_inclusive_and_require_time_and_output ... ok
+test classification_preparation_consumes_each_endpoint_and_starts_only_admitted_selectors ... ok
+test protocol_field_errors_precede_launch_and_positive_values_are_preserved ... ok
+test git_facts::input_closure_bindings_accept_explicit_external_nodes ... ok
+test git_facts::required_candidate_snapshot_is_rejected_by_registration ... ok
+test retained_input_duplicates_check_each_descriptor_and_refresh_on_each_validation ... ok

@@ -1,0 +1,1 @@
+{"base":[],"candidate":[{"from":"file:fixture/Cargo.toml","kind":"test-execution","to":"test:judge-registration-tests"}],"reachable_only":false,"seeds":[{"id":"fixture/Cargo.toml","node":"file:fixture/Cargo.toml","reason":"local Cargo package","reference":"fixture/Cargo.toml"}]}

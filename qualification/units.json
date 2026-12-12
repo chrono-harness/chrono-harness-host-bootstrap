@@ -1,0 +1,144 @@
+{
+  "schema": "chrono-github-units/v2",
+  "collection": {
+    "schema": "chrono-github-ci/v4",
+    "workflow_path": ".github/workflows/check.yml",
+    "name": "check",
+    "runs_on": "macos-15",
+    "push_branches": [
+      "dev",
+      "main"
+    ],
+    "pull_request_branches": [
+      "dev",
+      "main"
+    ],
+    "branch_creation_base_ref": "refs/heads/dev",
+    "timeout_minutes": 45,
+    "bootstrap": [
+      "chrono-host-bootstrap",
+      "ci-install-tools-v1",
+      "chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE",
+      "chrono-worktree=CHRONO_CI_WORKTREE_EXECUTABLE",
+      "chrono-diagnostics=CHRONO_CI_DIAGNOSTICS_EXECUTABLE",
+      "chrono-ci",
+      "chrono-judge-ci=CHRONO_CI_JUDGE_CI_EXECUTABLE",
+      "chrono-judge-routes=CHRONO_CI_JUDGE_ROUTES_EXECUTABLE",
+      "chrono-judge-registration=CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE",
+      "chrono-judge-projects=CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE",
+      "chrono-judge-filemap=CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE",
+      "chrono-host-bootstrap=CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE",
+      "verus",
+      "chrono-inputs",
+      "chrono-judge-cost",
+      "chrono-judge-mixed",
+      "chrono-judge-workflow"
+    ],
+    "runner": ".chrono-harness/bin/chrono-harness",
+    "generator": ".chrono-harness/bin/chrono-ci",
+    "check_config": ".chrono-harness/config.json",
+    "context_path": ".chrono-harness/state/collection/event.json",
+    "artifact_directory": ".chrono-harness/state/collection/",
+    "facts_config": ".chrono-harness/config.json",
+    "include_hidden_files": true
+  },
+  "units": {
+    "bootstrap": {
+      "name": "Bootstrap / proofs and consumers",
+      "runs_on": "macos-15",
+      "timeout_minutes": 45,
+      "bootstrap": [
+        "chrono-host-bootstrap",
+        "ci-install-tools-v1",
+        "chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE",
+        "chrono-worktree=CHRONO_CI_WORKTREE_EXECUTABLE",
+        "chrono-diagnostics=CHRONO_CI_DIAGNOSTICS_EXECUTABLE",
+        "chrono-ci",
+        "chrono-judge-ci=CHRONO_CI_JUDGE_CI_EXECUTABLE",
+        "chrono-judge-routes=CHRONO_CI_JUDGE_ROUTES_EXECUTABLE",
+        "chrono-judge-registration=CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE",
+        "chrono-judge-projects=CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE",
+        "chrono-judge-filemap=CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE",
+        "chrono-host-bootstrap=CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE",
+        "verus",
+        "chrono-inputs",
+        "chrono-judge-cost",
+        "chrono-judge-mixed",
+        "chrono-judge-workflow"
+      ],
+      "context_path": ".chrono-harness/state/bootstrap/event.json",
+      "artifact_directory": ".chrono-harness/state/bootstrap/"
+    }
+  },
+  "gather": {
+    "program": "gh",
+    "inherit_environment": [
+      "PATH",
+      "HOME",
+      "GH_TOKEN"
+    ],
+    "credential_environment": [
+      "GH_TOKEN"
+    ],
+    "environment": {},
+    "timeout_seconds": 60,
+    "output_limit_bytes": 8388608,
+    "manifest_path": ".chrono-harness/state/collection/manifest.json",
+    "download_directory": ".chrono-harness/state/collection/downloads/",
+    "report_path": ".chrono-harness/state/collection/gather.json"
+  },
+  "job_gating": {
+    "schema": "chrono-job-gating/v1",
+    "detector": {
+      "runs_on": "macos-15",
+      "timeout_minutes": 45,
+      "bootstrap": [
+        "chrono-host-bootstrap",
+        "ci-install-tools-v1",
+        "chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE",
+        "chrono-worktree=CHRONO_CI_WORKTREE_EXECUTABLE",
+        "chrono-diagnostics=CHRONO_CI_DIAGNOSTICS_EXECUTABLE",
+        "chrono-ci",
+        "chrono-judge-ci=CHRONO_CI_JUDGE_CI_EXECUTABLE",
+        "chrono-judge-routes=CHRONO_CI_JUDGE_ROUTES_EXECUTABLE",
+        "chrono-judge-registration=CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE",
+        "chrono-judge-projects=CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE",
+        "chrono-judge-filemap=CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE",
+        "chrono-host-bootstrap=CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE",
+        "verus",
+        "chrono-inputs",
+        "chrono-judge-cost",
+        "chrono-judge-mixed",
+        "chrono-judge-workflow"
+      ],
+      "sparse_checkout": [
+        ".chrono-harness/",
+        ".github/workflows/check.yml",
+        ".config/mise/conf.d/",
+        "rust-toolchain.toml"
+      ],
+      "evidence_directory": ".chrono-harness/state/detection/"
+    },
+    "evidence_retention_days": 1,
+    "component_actions": {
+      "detect": "$/.chrono-harness/ci/fixed-components",
+      "unit_bootstrap": "$/.chrono-harness/ci/fixed-components",
+      "aggregate": "$/.chrono-harness/ci/fixed-components"
+    }
+  },
+  "actions_lock": ".github/workflows/actions.lock",
+  "standalone_profile": ".chrono-harness/ci/check.json",
+  "requirements_program": ".chrono-harness/bin/chrono-judge-ci",
+  "full_contexts": {
+    "collection": ".chrono-harness/state/collection/full-context.json",
+    "units": {
+      "bootstrap": ".chrono-harness/state/bootstrap/full-context.json"
+    },
+    "worktree_origin": {
+      "source": "github-branch-publication",
+      "retained_inputs": ".chrono-harness/state/inputs/retained.json",
+      "promotions": {"main": "dev"},
+      "baseline_tool_recipe": ".config/mise/conf.d/chrono-harness.toml"
+    }
+  }
+}

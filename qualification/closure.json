@@ -1,0 +1,1 @@
+{"closure":{"predecessors":{"fixture/Cargo.toml":[]},"traversed":[{"edge":{"kind":"test-execution","to":"test:judge-registration-tests"},"seeds":["fixture/Cargo.toml"]}]}}
