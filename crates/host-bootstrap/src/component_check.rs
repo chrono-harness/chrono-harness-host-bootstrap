@@ -55,7 +55,96 @@ pub fn diagnostic_field(token: &[u8]) -> (field: Field)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Step { FormatProduct, FormatTests, Build, Test, SelectLibrary, CheckSources }
+pub enum Step { MetadataProduct, MetadataTests, Offline, FormatProduct, FormatTests,
+    Build, Test, SelectLibrary, CheckSources }
+
+pub fn dependency_steps(each: bool) -> (steps: [Step; 9])
+    ensures steps[0] is MetadataProduct,
+        each ==> (steps[1] is FormatProduct && steps[2] is MetadataTests
+            && steps[3] is FormatTests && steps[4] is Offline),
+        !each ==> (steps[1] is MetadataTests && steps[2] is Offline
+            && steps[3] is FormatProduct && steps[4] is FormatTests),
+        steps[5] is Build, steps[6] is Test, steps[7] is SelectLibrary, steps[8] is CheckSources,
+{
+    use self::Step::*;
+    if each {
+        [MetadataProduct, FormatProduct, MetadataTests, FormatTests, Offline,
+            Build, Test, SelectLibrary, CheckSources]
+    } else {
+        [MetadataProduct, MetadataTests, Offline, FormatProduct, FormatTests,
+            Build, Test, SelectLibrary, CheckSources]
+    }
+}
+
+pub fn local_manifest(path: &[u8], product: &[u8], tests: &[u8], each: bool, testing: bool)
+    -> (accepted: bool)
+    ensures accepted == (path@ == product@ || ((!each || testing) && path@ == tests@)),
+{
+    equal_bytes(path, product) || ((!each || testing) && equal_bytes(path, tests))
+}
+
+pub open spec fn matches_source(s: Seq<u8>, at: int, prefix: Seq<u8>, boundary: bool) -> bool {
+    let end = at + prefix.len();
+    &&& 0 <= at && end <= s.len()
+    &&& forall|j:int| 0 <= j < prefix.len() ==> #[trigger] s[at+j] == prefix[j]
+    &&& !boundary || end == s.len() || s[end] == b'.' || s[end] == b'/'
+        || s[end] == b'?' || s[end] == b'#'
+}
+
+fn matches_at(s: &[u8], at: usize, prefix: &[u8], boundary: bool) -> (found: bool)
+    requires at <= s.len(),
+    ensures found == matches_source(s@, at as int, prefix@, boundary),
+{
+    if prefix.len() > s.len() - at { return false; }
+    let mut i = 0;
+    while i < prefix.len()
+        invariant
+            i <= prefix.len(), at + prefix.len() <= s.len(),
+            forall|j:int| 0 <= j < i ==> #[trigger] s@[at+j] == prefix@[j],
+        decreases prefix.len()-i,
+    {
+        if s[at+i] != prefix[i] { return false; }
+        i += 1;
+    }
+    let end = at+i;
+    !boundary || end == s.len() || matches!(s[end], b'.' | b'/' | b'?' | b'#')
+}
+
+pub open spec fn excluded(s: Seq<u8>, at: int) -> bool {
+    matches_source(s, at, b"github.com/chrono-harness/"@, false)
+    || matches_source(s, at, b"github.com:chrono-harness/"@, false)
+    || matches_source(s, at, b"github.com/chronoaiproject/chrono-harness"@, true)
+    || matches_source(s, at, b"github.com:chronoaiproject/chrono-harness"@, true)
+}
+
+// JSON decoding and case folding belong to the caller. Scheme names are case sensitive.
+pub fn remote_source(raw: &[u8], folded: &[u8]) -> (ok: bool)
+    ensures ok == (matches_source(raw@, 0, b"registry+"@, false)
+        || (matches_source(raw@, 0, b"git+"@, false)
+            && forall|i:int| 0 <= i < folded.len() ==> !#[trigger] excluded(folded@, i))),
+{
+    if matches_at(raw, 0, b"registry+", false) { return true; }
+    if !matches_at(raw, 0, b"git+", false) { return false; }
+    let mut i = 0;
+    while i < folded.len()
+        invariant i <= folded.len(),
+            !matches_source(raw@, 0, b"registry+"@, false),
+            matches_source(raw@, 0, b"git+"@, false),
+            forall|j:int| 0 <= j < i ==> !#[trigger] excluded(folded@, j),
+        decreases folded.len()-i,
+    {
+        if matches_at(folded, i, b"github.com/chrono-harness/", false)
+            || matches_at(folded, i, b"github.com:chrono-harness/", false)
+            || matches_at(folded, i, b"github.com/chronoaiproject/chrono-harness", true)
+            || matches_at(folded, i, b"github.com:chronoaiproject/chrono-harness", true)
+        {
+            assert(excluded(folded@, i as int));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 /// The native library must match before any proof is examined. execute()
 /// proves the exact successful prefix and propagates the first failing exit.
@@ -123,12 +212,16 @@ pub fn native_steps(build_first: bool) -> (steps: [Step; 6])
     }
 }
 
-pub fn accepts_mode(selected: Mode, temporary: bool) -> (ok: bool)
-    ensures ok == (!(selected is Usage) && !(temporary && selected is Native)),
+pub fn accepts_mode(selected: Mode, temporary: bool, separate: bool, inner: bool) -> (ok: bool)
+    ensures ok == if inner { separate && !temporary && selected is Native }
+        else { !(selected is Usage) && !((temporary || separate) && selected is Native) },
 {
+    if inner {
+        return separate && !temporary && matches!(selected, Mode::Native);
+    }
     match selected {
         Mode::Usage => false,
-        Mode::Native => !temporary,
+        Mode::Native => !temporary && !separate,
         _ => true,
     }
 }
@@ -338,8 +431,26 @@ pub mod command {
         lines: Lines,
         consumers: Option<Consumers>,
         temporary: Option<Temporary>,
+        inner: Option<Inner>,
+        dependencies: Option<Dependencies>,
         #[serde(default)]
         proofs: Vec<Proof>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Dependencies {
+        metadata_line: usize,
+        format_each: bool,
+        source_failure: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Inner {
+        path: PathBuf,
+        missing: String,
+        physical_test_binary: Option<(String, String)>,
     }
 
     #[derive(Deserialize)]
@@ -644,14 +755,26 @@ pub mod command {
         library: OsString,
         proof_program: PathBuf,
         exports_active: bool,
+        offline: bool,
     }
 
     impl Native<'_> {
+        fn separate_targets(&self) -> bool {
+            self.recipe
+                .dependencies
+                .as_ref()
+                .is_some_and(|d| d.format_each)
+        }
+
         fn child(&self, program: impl AsRef<OsStr>) -> Command {
             let mut command = Command::new(program);
-            command
-                .env("TMPDIR", &self.scratch)
-                .env("CARGO_TARGET_DIR", &self.target);
+            command.env("TMPDIR", &self.scratch);
+            if !self.separate_targets() {
+                command.env("CARGO_TARGET_DIR", &self.target);
+            }
+            if self.offline {
+                command.env("CARGO_NET_OFFLINE", "true");
+            }
             if let Some(path) = self.test_git.as_ref() {
                 command.env("CHRONO_TEST_GIT", path);
             }
@@ -666,6 +789,81 @@ pub mod command {
                 }
             }
             command
+        }
+
+        fn metadata(&self, testing: bool) -> u8 {
+            let policy = self.recipe.dependencies.as_ref().unwrap();
+            let manifest = if testing {
+                &self.recipe.tests
+            } else {
+                &self.recipe.product
+            };
+            let path = self.scratch.join("dependencies.json");
+            let site = Site(self.entry, policy.metadata_line);
+            let output = match File::create(&path) {
+                Ok(file) => file,
+                Err(error) => {
+                    let detail = error.to_string();
+                    let reason = detail.split(" (os error ").next().unwrap_or(&detail);
+                    return site.report(1, format_args!("{}: {reason}", path.display()));
+                }
+            };
+            let status = site.run(
+                self.child("cargo")
+                    .args(["metadata", "--locked", "--all-features", "--manifest-path"])
+                    .arg(manifest)
+                    .args(["--format-version", "1"])
+                    .stdout(output),
+            );
+            if status != 0 {
+                return status;
+            }
+            let cwd = match env::current_dir() {
+                Ok(path) => path,
+                Err(error) => return site.report(1, error),
+            };
+            let product = cwd.join(&self.recipe.product);
+            let tests = cwd.join(&self.recipe.tests);
+            let metadata: Option<serde_json::Value> = fs::read(path)
+                .ok()
+                .and_then(|data| serde_json::from_slice(&data).ok());
+            let packages = metadata
+                .as_ref()
+                .and_then(|data| data["packages"].as_array());
+            if packages.is_some_and(|items| {
+                items.iter().all(|package| match &package["source"] {
+                    serde_json::Value::Null => {
+                        package["manifest_path"].as_str().is_some_and(|path| {
+                            super::local_manifest(
+                                path.as_bytes(),
+                                product.as_os_str().as_bytes(),
+                                tests.as_os_str().as_bytes(),
+                                policy.format_each,
+                                testing,
+                            )
+                        })
+                    }
+                    serde_json::Value::String(source) => {
+                        super::remote_source(source.as_bytes(), source.to_lowercase().as_bytes())
+                    }
+                    _ => false,
+                })
+            }) {
+                return 0;
+            }
+            if policy.format_each {
+                eprintln!("unexpected dependency source in {}", manifest.display());
+            } else {
+                let project = manifest
+                    .parent()
+                    .and_then(Path::file_name)
+                    .unwrap_or_default();
+                eprintln!(
+                    "unexpected source in {} dependencies",
+                    project.to_string_lossy()
+                );
+            }
+            1
         }
 
         fn format(&self, manifest: &Path, line: usize) -> u8 {
@@ -694,14 +892,17 @@ pub mod command {
                     return site.report(1, format_args!("{}: {reason}", path.display()));
                 }
             };
+            let mut cmd = self.child("cargo");
+            cmd.args([
+                "build",
+                "--locked",
+                "--message-format=json-render-diagnostics",
+            ]);
+            if self.separate_targets() {
+                cmd.arg("--target-dir").arg(self.scratch.join("product"));
+            }
             site.foreground(
-                self.child("cargo")
-                    .args([
-                        "build",
-                        "--locked",
-                        "--message-format=json-render-diagnostics",
-                        "--manifest-path",
-                    ])
+                cmd.arg("--manifest-path")
                     .arg(&self.recipe.product)
                     .stdout(output),
                 self.bash3,
@@ -756,6 +957,22 @@ pub mod command {
                 let mut test = self.child("cargo");
                 test.args(["test", "--locked", "--manifest-path"])
                     .arg(&recipe.tests);
+                if let Some((name, binary)) = recipe
+                    .inner
+                    .as_ref()
+                    .and_then(|i| i.physical_test_binary.as_ref())
+                {
+                    let target = fs::canonicalize(&self.target).unwrap_or_else(|error| {
+                        let detail = error.to_string();
+                        let reason = detail.split(" (os error ").next().unwrap_or(&detail);
+                        site.builtin(
+                            1,
+                            format_args!("cd: {}: {reason}", self.target.to_string_lossy()),
+                        );
+                        PathBuf::from("/")
+                    });
+                    test.env(name, target.join("debug").join(binary));
+                }
                 if let Some(temporary) = &recipe.temporary {
                     if let Some(binary) = &temporary.select_binary {
                         let status = self.select_executable(binary, &mut test);
@@ -832,8 +1049,11 @@ pub mod command {
             if !consumers.color_after_manifest {
                 test.args(["--color", "never"]);
             }
-            test.args(["--locked", "--manifest-path"])
-                .arg(&recipe.tests);
+            test.arg("--locked");
+            if self.separate_targets() {
+                test.arg("--target-dir").arg(self.scratch.join("tests"));
+            }
+            test.arg("--manifest-path").arg(&recipe.tests);
             if consumers.color_after_manifest {
                 test.args(["--color", "never"]);
             }
@@ -883,6 +1103,18 @@ pub mod command {
             let result = super::pipeline_exit(test_status, tee_status);
             if result != 0 {
                 return result;
+            }
+            if self.separate_targets() {
+                return Site(self.entry, consumers.grep_line).run(
+                    self.child("cargo")
+                        .args(["run", "--quiet", "--locked", "--manifest-path"])
+                        .arg(&recipe.product)
+                        .arg("--target-dir")
+                        .arg(self.scratch.join("product"))
+                        .args(["--example", "required_consumers", "--"])
+                        .arg(log)
+                        .args(&consumers.required),
+                );
             }
             for name in &consumers.required {
                 let found = Site(self.entry, consumers.grep_line).foreground(
@@ -1045,6 +1277,12 @@ pub mod command {
                 return super::stop_after_wait(0, pending);
             }
             let status = match step {
+                Step::MetadataProduct => self.metadata(false),
+                Step::MetadataTests => self.metadata(true),
+                Step::Offline => {
+                    self.offline = true;
+                    0
+                }
                 Step::FormatProduct => self.format(&r.product, r.lines.format_product),
                 Step::FormatTests => self.format(&r.tests, r.lines.format_tests),
                 Step::Build => self.build(),
@@ -1079,7 +1317,13 @@ pub mod command {
                     if status == 0 {
                         0
                     } else {
-                        coverage("native library differs from required sources")
+                        coverage(
+                            r.dependencies
+                                .as_ref()
+                                .map_or("native library differs from required sources", |d| {
+                                    d.source_failure.as_str()
+                                }),
+                        )
                     }
                 }
             };
@@ -1106,11 +1350,20 @@ pub mod command {
             library: OsString::new(),
             proof_program: PathBuf::from("chrono-host-bootstrap"),
             exports_active: false,
+            offline: false,
         };
-        let result = execute(
-            &native_steps(recipe.consumers.is_some() || recipe.temporary.is_some()),
-            &mut native,
-        );
+        let result = if let Some(d) = &recipe.dependencies {
+            execute(&super::dependency_steps(d.format_each), &mut native)
+        } else {
+            execute(
+                &native_steps(
+                    recipe.consumers.is_some()
+                        || recipe.temporary.is_some()
+                        || recipe.inner.is_some(),
+                ),
+                &mut native,
+            )
+        };
         super::check_proofs(result, recipe.proofs.len(), &mut native)
     }
 
@@ -1200,7 +1453,13 @@ pub mod command {
         }
     }
 
-    pub fn run(name: &OsStr, bash_major: &OsStr, recipe_path: &Path, args: &[OsString]) -> u8 {
+    pub fn run(
+        inner: bool,
+        name: &OsStr,
+        bash_major: &OsStr,
+        recipe_path: &Path,
+        args: &[OsString],
+    ) -> u8 {
         let (entry, recipe_path, args) = match args {
             [line, builtin, missing, exec_missing, recipe, rest @ ..]
                 if recipe_path.as_os_str() == "--bash-messages" =>
@@ -1230,10 +1489,14 @@ pub mod command {
             ),
         };
         let entry = &entry;
-        let selected = mode(
-            args.len(),
-            args.first().map_or(&[], |value| value.as_bytes()),
-        );
+        let selected = if inner {
+            Mode::Native
+        } else {
+            mode(
+                args.len(),
+                args.first().map_or(&[], |value| value.as_bytes()),
+            )
+        };
         if selected == Mode::Usage {
             eprintln!("usage: ./check.sh [--native]");
             return 2;
@@ -1248,7 +1511,12 @@ pub mod command {
                 return 1;
             }
         };
-        if !super::accepts_mode(selected, recipe.temporary.is_some()) {
+        if !super::accepts_mode(
+            selected,
+            recipe.temporary.is_some(),
+            recipe.inner.is_some(),
+            inner,
+        ) {
             eprintln!("usage: ./check.sh [--native]");
             return 2;
         }
@@ -1279,21 +1547,23 @@ pub mod command {
                     });
                     return signals.finish(code);
                 }
-                Site(entry, recipe.lines.scratch_owner).exec(
-                    Command::new("chrono-host-bootstrap").args([
-                        "native-scratch",
-                        "run",
-                        "/bin/bash",
-                        "./check.sh",
-                        "--native-in-directory",
-                    ]),
-                    bash_major,
-                )
+                let mut command = Command::new("chrono-host-bootstrap");
+                command.args(["native-scratch", "run", "/bin/bash"]);
+                if let Some(inner) = &recipe.inner {
+                    command.arg(&inner.path);
+                } else {
+                    command.args(["./check.sh", "--native-in-directory"]);
+                }
+                Site(entry, recipe.lines.scratch_owner).exec(&mut command, bash_major)
             }
             Mode::Native => {
                 let Some(scratch) = nonempty("CHRONO_NATIVE_SCRATCH").map(PathBuf::from) else {
+                    let reason = recipe
+                        .inner
+                        .as_ref()
+                        .map_or("missing native check directory", |s| s.missing.as_str());
                     return Site(entry, recipe.lines.scratch)
-                        .report(1, "CHRONO_NATIVE_SCRATCH: missing native check directory");
+                        .report(1, format_args!("CHRONO_NATIVE_SCRATCH: {reason}"));
                 };
                 run_native(&recipe, entry, scratch, None, &mut None)
             }
