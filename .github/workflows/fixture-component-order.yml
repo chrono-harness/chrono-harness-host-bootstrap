@@ -1,0 +1,53 @@
+name: Replay Cache, CI, and PR installers
+on:
+  push:
+    branches: [fixture/186-special-ci]
+permissions:
+  contents: read
+jobs:
+  replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-pr
+          ref: bc92872e1b55dd05ccaaacdd7064d8ffb4c4f4ac
+          path: original-pr
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-cache
+          ref: e7b95414437e285f8f636652db4c9929baa9a51e
+          path: original-cache
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-ci
+          ref: 2eae0120c33aef6286e6bd150d92468d8f982a58
+          path: original-ci
+          persist-credentials: false
+      - name: Build and replay the candidate
+        shell: bash
+        run: |
+          set -eu
+          rustup toolchain install 1.95.0 --profile minimal --no-self-update
+          cargo +1.95.0 build --locked --manifest-path crates/host-bootstrap/Cargo.toml --target-dir "$RUNNER_TEMP/build"
+          rustc +1.95.0 --edition 2021 fixture/186/replay.rs -o "$RUNNER_TEMP/replay"
+          "$RUNNER_TEMP/replay" original-pr/.chrono-harness/ci/install.sh "$RUNNER_TEMP/build/debug/chrono-host-bootstrap" fixture/186/pr/component.json fixture/186/pr/install.sh "$RUNNER_TEMP/scenarios-pr" >"$RUNNER_TEMP/pr-cases.txt" 2>"$RUNNER_TEMP/pr-differences.txt"
+          "$RUNNER_TEMP/replay" original-cache/.chrono-harness/ci/install.sh "$RUNNER_TEMP/build/debug/chrono-host-bootstrap" fixture/186/cache/component.json fixture/186/cache/install.sh "$RUNNER_TEMP/scenarios-cache" >"$RUNNER_TEMP/cache-cases.txt" 2>"$RUNNER_TEMP/cache-differences.txt"
+          "$RUNNER_TEMP/replay" original-ci/.chrono-harness/ci/install.sh "$RUNNER_TEMP/build/debug/chrono-host-bootstrap" fixture/186/ci/component.json fixture/186/ci/install.sh "$RUNNER_TEMP/scenarios-ci" >"$RUNNER_TEMP/ci-cases.txt" 2>"$RUNNER_TEMP/ci-differences.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: special-installers-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/*-cases.txt
+            ${{ runner.temp }}/*-differences.txt
+          retention-days: 2
+          if-no-files-found: warn
