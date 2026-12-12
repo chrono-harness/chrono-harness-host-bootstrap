@@ -34,24 +34,54 @@ jobs:
           ref: 8510eeec124703190b9414ef1eb7cc12126fbaee
           path: original-instructions
           persist-credentials: false
-      - name: Build candidate and Rust substitutes
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-judge-workflow
+          ref: 7f4fb4b3eb4a80c41967284ab967db41882aa376
+          path: old-judge-workflow
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-instructions
+          ref: a1876e2437841bfb237927d7ad71dd23db1e6cce
+          path: old-instructions
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: chrono-harness/chrono-harness-distribution
+          ref: 89721501d5bf21a6d03e78fbfba7f6b8d903c38c
+          path: old-distribution
+          persist-credentials: false
+      - name: Verify the preview and compare installation
         id: build
         run: |
-          cargo build --locked --manifest-path fixture/crates/host-bootstrap/Cargo.toml --bin chrono-host-bootstrap --target-dir "$RUNNER_TEMP/candidate"
+          case "$RUNNER_OS" in
+            Linux) platform=linux-x86_64; digest=b39fa4cef32eafc5c3d943c2ea4d2aa6178e54e7c9c0340df501de226fe0d2ef ;;
+            macOS) platform=macos-aarch64; digest=1256e644b42fe1470f6082a3f891d7b67469d38056331a451acb3c29d64935a4 ;;
+          esac
+          binary="$RUNNER_TEMP/chrono-host-bootstrap"
+          curl -fsSL "https://github.com/chrono-harness/chrono-harness-host-bootstrap/releases/download/v0.1.26-alpha.1/chrono-host-bootstrap-$platform" -o "$binary"
+          echo "$digest  $binary" | shasum -a 256 -c -
+          chmod 700 "$binary"
+          "$binary" --version
+          rustc --edition 2021 fixture/qualification/install.rs -o "$RUNNER_TEMP/install"
+          "$RUNNER_TEMP/install" old-judge-workflow/.chrono-harness/ci/install.sh "$binary" original-judge-workflow/.chrono-harness/ci/component.json original-judge-workflow/.chrono-harness/ci/install.sh "$RUNNER_TEMP/ci-judge-workflow" > judge-workflow-install-cases.txt 2> judge-workflow-install-errors.txt
+          "$RUNNER_TEMP/install" old-instructions/.chrono-harness/ci/install.sh "$binary" original-instructions/.chrono-harness/ci/component.json original-instructions/.chrono-harness/ci/install.sh "$RUNNER_TEMP/ci-instructions" > instructions-install-cases.txt 2> instructions-install-errors.txt
+          "$RUNNER_TEMP/install" old-distribution/.chrono-harness/ci/install.sh "$binary" original-distribution/.chrono-harness/ci/component.json original-distribution/.chrono-harness/ci/install.sh "$RUNNER_TEMP/ci-distribution" > distribution-install-cases.txt 2> distribution-install-errors.txt
           rustc --edition 2024 fixture/qualification/mock.rs -o "$RUNNER_TEMP/mock"
           rustc --edition 2024 fixture/qualification/compare.rs -o "$RUNNER_TEMP/compare"
       - name: Compare judge-workflow original entry points
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          "$RUNNER_TEMP/compare" original-judge-workflow/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/candidate/debug/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/judge-workflow.json "$RUNNER_TEMP/check-judge-workflow" > judge-workflow-cases.txt 2> judge-workflow-errors.txt
+          "$RUNNER_TEMP/compare" original-judge-workflow/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/judge-workflow.json "$RUNNER_TEMP/check-judge-workflow" > judge-workflow-cases.txt 2> judge-workflow-errors.txt
       - name: Compare distribution original entry points
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          "$RUNNER_TEMP/compare" original-distribution/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/candidate/debug/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/distribution.json "$RUNNER_TEMP/check-distribution" > distribution-cases.txt 2> distribution-errors.txt
+          "$RUNNER_TEMP/compare" original-distribution/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/distribution.json "$RUNNER_TEMP/check-distribution" > distribution-cases.txt 2> distribution-errors.txt
       - name: Compare instructions original entry points
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          "$RUNNER_TEMP/compare" original-instructions/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/candidate/debug/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/instructions.json "$RUNNER_TEMP/check-instructions" > instructions-cases.txt 2> instructions-errors.txt
+          "$RUNNER_TEMP/compare" original-instructions/check.sh fixture/qualification/check.sh "$RUNNER_TEMP/chrono-host-bootstrap" "$RUNNER_TEMP/mock" fixture/qualification/instructions.json "$RUNNER_TEMP/check-instructions" > instructions-cases.txt 2> instructions-errors.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
