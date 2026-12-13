@@ -99,6 +99,9 @@ fn main() -> ExitCode {
             if name == Some(fail.as_str()) {
                 return 17.into();
             }
+            if name == Some("mkdir") && args.first() == Some(&"-p") {
+                fs::create_dir_all(args[1]).unwrap();
+            }
             if name == Some("mktemp") {
                 let scratch = tempfile::Builder::new()
                     .prefix("check-")
