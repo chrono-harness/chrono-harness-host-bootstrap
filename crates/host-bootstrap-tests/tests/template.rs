@@ -978,6 +978,7 @@ fn native_test_preparation_preserves_build_path_and_checks_selected_binary() {
     for tool in [
         "mkdir",
         "mktemp",
+        "git",
         "rm",
         "cargo",
         "chrono-host-bootstrap",
@@ -995,7 +996,7 @@ fn native_test_preparation_preserves_build_path_and_checks_selected_binary() {
         "product":"crates/p/Cargo.toml","tests":"crates/t/Cargo.toml","sources":["src/lib.rs"],
         "lines":{"install":5,"runner":8,"scratch_owner":15,"scratch":16,
             "format_product":20,"format_tests":23,"build":22,"test":29,"select":39,"sources":41},
-        "temporary":{"root":"native-check","cleanup_line":50}
+        "temporary":{"root":".chrono-harness/native-check","cleanup_line":50}
     });
     let run = |recipe: &Value, file: &str, fail: &str| {
         fs::write(root.join("recipe.json"), recipe.to_string()).unwrap();
@@ -1023,8 +1024,8 @@ fn native_test_preparation_preserves_build_path_and_checks_selected_binary() {
             .map(|s| serde_json::from_str(s).unwrap())
             .collect();
         assert_eq!(
-            rows.last().map(|r| &r["program"]),
-            Some(&json!("rm")),
+            rows.last().unwrap()["program"] == "rm",
+            output.status.success(),
             "{output:?}"
         );
         (output, rows)
@@ -1046,7 +1047,7 @@ fn native_test_preparation_preserves_build_path_and_checks_selected_binary() {
             output.stderr,
             format!("E_VERUS_COVERAGE: {expected}\n").as_bytes()
         );
-        assert_eq!(rows.len(), 7);
+        assert_eq!(rows.len(), 6);
     }
     let (output, rows) = run(&recipe, "cargo", "");
     assert!(output.status.success(), "{output:?}");
@@ -1077,17 +1078,20 @@ fn native_test_preparation_preserves_build_path_and_checks_selected_binary() {
         output.stderr,
         b"chrono-test-git is required by filemap tests\n"
     );
-    assert_eq!(rows.len(), 6);
+    assert_eq!(rows.len(), 5);
     symlink(
         env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
         root.join("chrono-test-git"),
     )
     .unwrap();
-    for (fail, status, count) in [("ln", 17, 8), ("jq", 17, 9), ("", 0, 12)] {
+    for (fail, status, count) in [("ln", 17, 7), ("jq", 17, 8), ("", 0, 12)] {
         let (output, rows) = run(&recipe, "", fail);
         assert_eq!(output.status.code(), Some(status), "{output:?}");
         assert_eq!(rows.len(), count);
-        let bin = root.join("native-check/check.12345678/test-bin");
+        let scratch = std::path::Path::new(rows[2]["tmp"].as_str().unwrap());
+        assert!(scratch.starts_with(root.join(".chrono-harness/native-check")));
+        assert_eq!(scratch.exists(), status != 0);
+        let bin = scratch.join("test-bin");
         assert_eq!(
             rows[6]["args"],
             json!(["-s", root.join("chrono-test-git"), bin.join("git")])
@@ -1127,7 +1131,14 @@ fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
     use std::{os::unix::fs::symlink, process::Command};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    for tool in ["mkdir", "mktemp", "rm", "cargo", "chrono-host-bootstrap"] {
+    for tool in [
+        "mkdir",
+        "mktemp",
+        "rm",
+        "git",
+        "cargo",
+        "chrono-host-bootstrap",
+    ] {
         symlink(
             env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
             root.join(tool),
@@ -1157,12 +1168,12 @@ fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
     let internal = run("--native-in-directory", "", 0);
     assert_eq!(internal.status.code(), Some(2), "{internal:?}");
     assert_eq!(internal.stderr, b"usage: ./check.sh [--native]\n");
-    let scratch = root.join(".chrono-harness/state/native-check/check.12345678");
+    let business = root.join(".chrono-harness/state/native-check");
     for (fail, cleanup, status, expected) in [
         ("mkdir", 29, 17, 1),
         ("mktemp", 29, 17, 2),
-        ("cargo", 0, 17, 4),
-        ("cargo", 29, 29, 4),
+        ("cargo", 0, 17, 3),
+        ("cargo", 29, 17, 3),
         ("", 29, 29, 9),
         ("", 0, 0, 9),
     ] {
@@ -1175,7 +1186,16 @@ fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(rows.len(), expected);
-        if expected > 2 {
+        if expected <= 2 {
+            continue;
+        }
+        let scratch = std::path::Path::new(rows[2]["tmp"].as_str().unwrap());
+        assert_eq!(scratch.parent(), Some(business.as_path()));
+        assert_eq!(scratch.exists(), status != 0);
+        if status != 0 {
+            assert!(scratch.join(".chrono-native-owner").is_file());
+        }
+        if expected == 9 {
             let last = rows.last().unwrap();
             assert_eq!(last["program"], "rm");
             assert_eq!(last["args"], json!(["-rf", "--", scratch]));
@@ -1186,13 +1206,40 @@ fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
             assert_eq!(rows[4]["args"][0], "fmt");
         }
     }
+    let preserved = fs::read_dir(&business)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(preserved.len(), 3);
+    let held = fs::File::open(&preserved[0]).unwrap();
+    held.lock_shared().unwrap();
+    for i in 0..512 {
+        fs::write(preserved[0].join(i.to_string()), b"example").unwrap();
+    }
+    held.set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let outside = root.join("outside");
+    fs::write(&outside, b"original").unwrap();
+    symlink(&outside, preserved[1].join("link")).unwrap();
+    fs::File::open(&preserved[1])
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    assert!(run("--native", "", 0).status.success());
+    assert!(preserved[0].exists());
+    assert!(!preserved[1].exists());
+    assert_eq!(fs::read(&outside).unwrap(), b"original");
+    assert!(preserved[2].exists());
+    drop(held);
+    assert!(run("--native", "", 0).status.success());
+    assert!(!preserved[0].exists());
     for (target, signal, exit, count, diagnostic) in [
-        ("signal/term/parent", Some(15), None, 4, false),
-        ("signal/term/group", Some(15), None, 4, true),
-        ("signal/term/child", None, Some(143), 4, true),
+        ("signal/term/parent", Some(15), None, 3, false),
+        ("signal/term/group", Some(15), None, 3, true),
+        ("signal/term/child", None, Some(143), 3, true),
         ("signal/int/parent", None, Some(0), 9, false),
-        ("signal/int/group", Some(2), None, 4, false),
-        ("signal/int/child", None, Some(130), 4, false),
+        ("signal/int/group", Some(2), None, 3, false),
+        ("signal/int/child", None, Some(130), 3, false),
     ] {
         fs::write(root.join("calls"), "").unwrap();
         let result = run("--native", target, 0);
@@ -1204,7 +1251,11 @@ fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
             .map(|row| serde_json::from_str(row).unwrap())
             .collect();
         assert_eq!(rows.len(), count, "{target}: {rows:?}");
-        assert_eq!(rows.last().unwrap()["program"], "rm");
+        assert_eq!(rows.last().unwrap()["program"] == "rm", exit == Some(0));
+        assert_eq!(
+            std::path::Path::new(rows[2]["tmp"].as_str().unwrap()).exists(),
+            exit != Some(0)
+        );
         let expected = if diagnostic {
             let pid = fs::read_to_string(root.join("sender")).unwrap();
             format!(
@@ -1267,8 +1318,8 @@ fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
             .lines()
             .map(|row| serde_json::from_str(row).unwrap())
             .collect();
-        assert_eq!(rows.len(), 9 + proofs);
-        assert_eq!(rows.last().unwrap()["program"], "rm");
+        assert_eq!(rows.len(), 8 + proofs + usize::from(expected == 0));
+        assert_eq!(rows.last().unwrap()["program"] == "rm", expected == 0);
         for (index, row) in rows.iter().enumerate() {
             if index == 5 {
                 assert_eq!(row["test_bin"], "my target/link/debug/tool");
