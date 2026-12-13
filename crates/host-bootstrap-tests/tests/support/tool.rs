@@ -30,6 +30,20 @@ fn main() -> ExitCode {
 
     if let Some(log) = env::var_os("COMPONENT_CHECK_CALLS") {
         use std::{fs, io::Write};
+        if name == Some("git") {
+            assert_eq!(
+                &args[..5],
+                ["ls-files", "--cached", "--with-tree=HEAD", "-z", "--"]
+            );
+            assert!(matches!(
+                args[5],
+                ".chrono-harness/state/native-check" | ".chrono-harness/native-check"
+            ));
+            std::io::stdout()
+                .write_all(&fs::read("tracked").unwrap_or_default())
+                .unwrap();
+            return ExitCode::SUCCESS;
+        }
         let next = fs::read_to_string(&log).unwrap_or_default().lines().count() + 1;
         let row = serde_json::json!({"program":name, "args":arguments,
             "git":env::var("CHRONO_TEST_GIT").ok(),
@@ -76,18 +90,25 @@ fn main() -> ExitCode {
             }
             if name == Some("rm") {
                 assert_eq!(&args[..2], ["-rf", "--"]);
-                return env::var("CLEANUP_RESULT")
-                    .unwrap()
-                    .parse::<u8>()
-                    .unwrap()
-                    .into();
+                let result = env::var("CLEANUP_RESULT").unwrap().parse::<u8>().unwrap();
+                if result == 0 {
+                    fs::remove_dir_all(args[2]).unwrap();
+                }
+                return result.into();
             }
             if name == Some(fail.as_str()) {
                 return 17.into();
             }
+            if name == Some("mkdir") && args.first() == Some(&"-p") {
+                fs::create_dir_all(args[1]).unwrap();
+            }
             if name == Some("mktemp") {
-                let scratch = Path::new(args[1]).with_file_name("check.12345678");
-                fs::create_dir_all(&scratch).unwrap();
+                let scratch = tempfile::Builder::new()
+                    .prefix("check-")
+                    .rand_bytes(16)
+                    .tempdir_in(Path::new(args[1]).parent().unwrap())
+                    .unwrap()
+                    .keep();
                 println!("{}", scratch.display());
             }
         }
