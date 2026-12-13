@@ -5,6 +5,7 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/check.yml':
         - 'actions/checkout@v7.0.1'
+        - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@v7.0.2'
         - 'chrono-harness/chrono-harness-diagnostics@8ae158300cf76402585229d8d07f8c1b46bed1f0'
         - 'chrono-harness/chrono-harness-host-bootstrap@10517aa60c48de0cc1d8ba91dfc68d34854e011f'
