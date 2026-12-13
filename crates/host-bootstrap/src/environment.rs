@@ -23,18 +23,21 @@ pub open spec fn allowed(row: (String, String, bool)) -> bool {
     !row.2 && (row.0@ == "HOME"@ || row.0@ == "CARGO_HOME"@ || row.0@ == "TMPDIR"@)
 }
 
+#[verifier::prophetic]
 pub open spec fn resolved<P, E, F>(entry: (String, String, bool), path: P, resolve: F) -> bool
     where F: Fn(&String) -> Result<P, E>,
 {
     allowed(entry) && resolve.ensures((&entry.1,), Ok::<P, E>(path))
 }
 
+#[verifier::prophetic]
 pub open spec fn could_resolve<P, E, F>(entry: (String, String, bool), resolve: F) -> bool
     where F: Fn(&String) -> Result<P, E>,
 {
     exists|path: P| #[trigger] resolved(entry, path, resolve)
 }
 
+#[verifier::prophetic]
 pub open spec fn prior<P, E, F>(rows: &[(String, String, bool)], i: int, resolve: F) -> bool
     where F: Fn(&String) -> Result<P, E>,
 {
@@ -42,6 +45,7 @@ pub open spec fn prior<P, E, F>(rows: &[(String, String, bool)], i: int, resolve
         && forall|j: int| 0 <= j < i ==> #[trigger] could_resolve(rows[j], resolve)
 }
 
+#[verifier::prophetic]
 pub open spec fn host_outcome<P, E, F>(rows: &[(String, String, bool)], resolve: F, out: Result<Vec<P>, HostSelectionError<E>>) -> bool
     where F: Fn(&String) -> Result<P, E>,
 {
