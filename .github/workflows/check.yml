@@ -95,6 +95,16 @@ jobs:
         shell: bash
         run: |
           'chrono-host-bootstrap' 'ci-install-tools-v1' 'chrono-harness=CHRONO_CI_HARNESS_EXECUTABLE' 'chrono-worktree=CHRONO_CI_WORKTREE_EXECUTABLE' 'chrono-diagnostics=CHRONO_CI_DIAGNOSTICS_EXECUTABLE' 'chrono-ci' 'chrono-judge-ci=CHRONO_CI_JUDGE_CI_EXECUTABLE' 'chrono-judge-routes=CHRONO_CI_JUDGE_ROUTES_EXECUTABLE' 'chrono-judge-registration=CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE' 'chrono-judge-projects=CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE' 'chrono-judge-filemap=CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE' 'chrono-host-bootstrap=CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE' 'verus' 'chrono-inputs' 'chrono-judge-cost' 'chrono-judge-mixed' 'chrono-judge-workflow'
+      - name: Download measured bootstrap baseline inputs
+        if: ${{ fromJSON(needs.detect.outputs.detection).base == '03ef6b6ccf59efd85c2d1712cd27f6e7456f285e' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: 16663252670
+          merge-multiple: true
+          run-id: 49083520889
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/chrono-baseline-16663252670
+          digest-mismatch: error
       - name: Canonical harness check
         shell: bash
         env:
