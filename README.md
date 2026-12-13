@@ -72,6 +72,8 @@ chrono-host-bootstrap collect-cargo-proof "$scratch" verify-packages "$cargo_ver
 
 从宿主仓库根运行 `chrono-host-bootstrap native-scratch run PROGRAM [ARG ...]`。程序从环境变量 `CHRONO_NATIVE_SCRATCH` 读取专属的绝对目录，路径位于 `target/native-checks/`。成功退出时释放本次目录；失败时保留到宿主设定的窗口。标准错误在启动子程序前给出目录，需长期留存的数据请在窗口内转存。外部自选的 Cargo target 仍由调用方管理。
 
+组件的 `./check.sh --native` 使用 `temporary` 配方时，在 `.chrono-harness/state/native-check` 或 `.chrono-harness/native-check` 下为本次检查分配一个 `check-` 目录。每个目录共用一个归属标记和一把使用锁。正常结束且没有读者时立即回收。失败时保留原退出状态并刷新保留时间。下次分配前，只回收目录修改时间满 24 小时、归属仍然匹配、Git 未跟踪且没有持锁者的现场。强制中断时按目录最后修改时间计算。仍需诊断的原件须在窗口内转存。旧版未标记目录不自动认领。
+
 将 `chrono-host-bootstrap native-scratch maintain 86400` 登记为宿主的维护操作，可在最后写入或失败满 24 小时且最后一个持锁进程结束后清理。参数是正整数，以秒为单位。工具核对 Git 索引和 HEAD，保留跟踪路径，以及身份不符的目录。下一次成功处理该目录的维护轮次会回收符合条件的材料。
 
 发行文件 `chrono-native-maintain-<platform>` 供 runner 的旧工作树在未安装工具的定时环境内直接启动。它接受原维护入口的保留秒数，调用与 `native-scratch maintain-legacy` 相同的旧目录维护实现。宿主在调用这一步成功后，再用已有的分配器链接维护新格式目录。

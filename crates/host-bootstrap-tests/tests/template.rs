@@ -1200,8 +1200,6 @@ fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
             assert_eq!(last["program"], "rm");
             assert_eq!(last["args"], json!(["-rf", "--", scratch]));
             assert_eq!(last["tmp"], json!(scratch));
-        }
-        if expected == 9 {
             assert_eq!(rows[3]["args"][0], "build");
             assert_eq!(rows[4]["args"][0], "fmt");
         }
@@ -1211,6 +1209,13 @@ fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
         .map(|e| e.unwrap().path())
         .collect::<Vec<_>>();
     assert_eq!(preserved.len(), 3);
+    let unknown = business.join("check-0000000000000000");
+    fs::create_dir(&unknown).unwrap();
+    fs::write(unknown.join("private"), b"unknown").unwrap();
+    fs::File::open(&unknown)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
     let held = fs::File::open(&preserved[0]).unwrap();
     held.lock_shared().unwrap();
     for i in 0..512 {
@@ -1233,6 +1238,13 @@ fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
     drop(held);
     assert!(run("--native", "", 0).status.success());
     assert!(!preserved[0].exists());
+    assert_eq!(fs::read(unknown.join("private")).unwrap(), b"unknown");
+    let moved = root.join("moved");
+    fs::rename(&business, &moved).unwrap();
+    symlink(&moved, &business).unwrap();
+    assert_eq!(run("--native", "", 0).status.code(), Some(1));
+    fs::remove_file(&business).unwrap();
+    fs::rename(&moved, &business).unwrap();
     for (target, signal, exit, count, diagnostic) in [
         ("signal/term/parent", Some(15), None, 3, false),
         ("signal/term/group", Some(15), None, 3, true),
