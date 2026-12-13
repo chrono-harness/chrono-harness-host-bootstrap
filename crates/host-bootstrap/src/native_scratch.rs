@@ -66,9 +66,9 @@ fn physical_directory(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn directory(root: &Path, create: bool) -> io::Result<(PathBuf, File)> {
+fn directory(root: &Path, business: &str, create: bool) -> io::Result<(PathBuf, File)> {
     let mut path = root.to_owned();
-    for component in Path::new(BUSINESS).components() {
+    for component in Path::new(business).components() {
         path.push(component);
         if create {
             match fs::create_dir(&path) {
@@ -89,7 +89,7 @@ fn identity(metadata: &fs::Metadata) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn tracked(root: &Path, git: &OsStr) -> io::Result<HashSet<OsString>> {
+fn tracked(root: &Path, git: &OsStr, business: &str) -> io::Result<HashSet<OsString>> {
     let out = Command::new(git)
         .current_dir(root)
         .args([
@@ -98,7 +98,7 @@ fn tracked(root: &Path, git: &OsStr) -> io::Result<HashSet<OsString>> {
             "--with-tree=HEAD",
             "-z",
             "--",
-            BUSINESS,
+            business,
         ])
         .output()?;
     if !out.status.success() {
@@ -112,7 +112,7 @@ fn tracked(root: &Path, git: &OsStr) -> io::Result<HashSet<OsString>> {
     for entry in out.stdout.split(|c| *c == 0).filter(|s| !s.is_empty()) {
         let path = Path::new(OsStr::from_bytes(entry));
         let name = path
-            .strip_prefix(BUSINESS)
+            .strip_prefix(business)
             .ok()
             .and_then(|p| p.components().next())
             .ok_or_else(|| io::Error::other("unexpected tracked path in native check directory"))?;
@@ -280,12 +280,12 @@ fn sweep_legacy(
     if seconds == Some(0) {
         return Err(io::Error::other("retention must be positive"));
     }
-    let (business, _gate) = match directory(root, false) {
+    let (business, _gate) = match directory(root, BUSINESS, false) {
         Ok(value) => value,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(e),
     };
-    let protected = tracked(root, git)?;
+    let protected = tracked(root, git, BUSINESS)?;
     let Some(seconds) = seconds else {
         return Ok(false);
     };
@@ -328,15 +328,27 @@ fn sweep_legacy(
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn dispose(path: &Path, protected: &HashSet<OsString>, age: Option<Duration>) -> io::Result<bool> {
+fn generated_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|s| s.strip_prefix(PREFIX))
+        .is_some_and(|suffix| {
+            suffix.len() == 16 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+        })
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn disposable(
+    path: &Path,
+    protected: &HashSet<OsString>,
+    age: Option<Duration>,
+) -> io::Result<Option<File>> {
     let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
-    let generated = name.strip_prefix(PREFIX).is_some_and(|suffix| {
-        suffix.len() == 16 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
-    });
+    let generated = generated_name(path);
     if !native_policy::candidate(generated, protected.contains(OsStr::new(name)))
         || !path.symlink_metadata()?.is_dir()
     {
-        return Ok(false);
+        return Ok(None);
     }
     let lease = physical_directory(path)?;
     let exclusively_held = match lease.try_lock() {
@@ -345,7 +357,7 @@ fn dispose(path: &Path, protected: &HashSet<OsString>, age: Option<Duration>) ->
         Ok(()) => true,
     };
     if !exclusively_held {
-        return Ok(false);
+        return Ok(None);
     }
     let stat = lease.metadata()?;
     let keep = age.map(|d| d.as_secs());
@@ -354,7 +366,7 @@ fn dispose(path: &Path, protected: &HashSet<OsString>, age: Option<Duration>) ->
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .map(|d| d.as_secs());
     if !native_policy::time_ready(keep, elapsed) {
-        return Ok(false);
+        return Ok(None);
     }
     let marker = path.join(OWNER);
     let owns = match marker.symlink_metadata() {
@@ -382,8 +394,17 @@ fn dispose(path: &Path, protected: &HashSet<OsString>, age: Option<Duration>) ->
         owns,
         identity(&path.symlink_metadata()?) == identity(&stat),
     ) {
-        return Ok(false);
+        return Ok(None);
     }
+    Ok(Some(lease))
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn dispose(path: &Path, protected: &HashSet<OsString>, age: Option<Duration>) -> io::Result<bool> {
+    let Some(_exclusive) = disposable(path, protected, age)? else {
+        return Ok(false);
+    };
+    let marker = path.join(OWNER);
     // Remove the ownership marker last so an interrupted sweep can resume.
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -401,6 +422,99 @@ fn dispose(path: &Path, protected: &HashSet<OsString>, age: Option<Duration>) ->
     }
     fs::remove_dir(path)?;
     Ok(true)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) struct ComponentScratch {
+    root: PathBuf,
+    business: &'static str,
+    gate: File,
+    lease: File,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl ComponentScratch {
+    pub(crate) fn location(root: &Path, relative: &Path) -> io::Result<&'static str> {
+        let business = [
+            ".chrono-harness/state/native-check",
+            ".chrono-harness/native-check",
+        ]
+        .into_iter()
+        .find(|s| relative.as_os_str() == OsStr::new(s))
+        .ok_or_else(|| io::Error::other("unexpected native directory root"))?;
+        let mut path = root.to_owned();
+        for part in relative {
+            path.push(part);
+            match physical_directory(&path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(business)
+    }
+
+    pub(crate) fn prepare(root: &Path, business: &str) -> io::Result<File> {
+        let (path, gate) = directory(root, business, false)?;
+        let protected = tracked(root, OsStr::new("git"), business)?;
+        for entry in fs::read_dir(&path)? {
+            let path = entry?.path();
+            if path.symlink_metadata()?.is_dir() && path.join(OWNER).is_file() {
+                dispose(&path, &protected, Some(Duration::from_secs(86400)))?;
+            }
+        }
+        Ok(gate)
+    }
+
+    pub(crate) fn claim(
+        root: PathBuf,
+        business: &'static str,
+        gate: File,
+        path: &Path,
+    ) -> io::Result<Self> {
+        if path.parent() != Some(root.join(business).as_path()) || !generated_name(path) {
+            return Err(io::Error::other("unexpected native scratch path"));
+        }
+        let lease = physical_directory(path)?;
+        lease.lock_shared()?;
+        if fs::read_dir(path)?.next().is_some() {
+            return Err(io::Error::other("native scratch directory is not empty"));
+        }
+        use std::io::Write;
+        File::create_new(path.join(OWNER))?.write_all(identity(&lease.metadata()?).as_bytes())?;
+        gate.unlock()?;
+        // The single-threaded CLI only runs the native command tree until finish.
+        rustix::io::fcntl_setfd(&lease, rustix::io::FdFlags::empty())?;
+        Ok(Self {
+            root,
+            business,
+            gate,
+            lease,
+        })
+    }
+
+    pub(crate) fn retain(self, path: &Path, status: u8) -> u8 {
+        record_failure(
+            status,
+            path,
+            self.lease.set_modified(SystemTime::now()),
+            &mut io::stderr().lock(),
+        )
+    }
+
+    pub(crate) fn release(self, path: &Path, remove: impl FnOnce() -> u8) -> io::Result<u8> {
+        self.gate.lock()?;
+        let held = identity(&self.lease.metadata()?);
+        drop(self.lease);
+        let protected = tracked(&self.root, OsStr::new("git"), self.business)?;
+        let Some(exclusive) = disposable(path, &protected, None)? else {
+            return Ok(0);
+        };
+        if identity(&exclusive.metadata()?) != held {
+            return Err(io::Error::other("native scratch was replaced"));
+        }
+        Ok(remove())
+    }
 }
 
 /// Report a failure to refresh the retained directory without losing the child outcome.
@@ -425,7 +539,7 @@ pub fn record_failure(
 /// The child inherits the shared lock even if its bootstrap parent is interrupted.
 #[cfg(not(verus_keep_ghost))]
 pub fn run(root: &Path, program: &OsStr, args: &[OsString], git: &OsStr) -> io::Result<u8> {
-    let (business, gate) = directory(root, true)?;
+    let (business, gate) = directory(root, BUSINESS, true)?;
     let scratch = tempfile::Builder::new()
         .prefix(PREFIX)
         .rand_bytes(16)
@@ -461,7 +575,7 @@ pub fn run(root: &Path, program: &OsStr, args: &[OsString], git: &OsStr) -> io::
     drop(lease);
     gate.lock()?;
     if scratch.exists() {
-        dispose(&scratch, &tracked(root, git)?, None)?;
+        dispose(&scratch, &tracked(root, git, BUSINESS)?, None)?;
     }
     Ok(0)
 }
@@ -472,12 +586,12 @@ pub fn maintain(root: &Path, seconds: u64, git: &OsStr) -> io::Result<usize> {
     if seconds == 0 {
         return Err(io::Error::other("retention must be positive"));
     }
-    let (business, _gate) = match directory(root, false) {
+    let (business, _gate) = match directory(root, BUSINESS, false) {
         Ok(value) => value,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
     };
-    let tracked = tracked(root, git)?;
+    let tracked = tracked(root, git, BUSINESS)?;
     let mut removed = 0;
     for entry in fs::read_dir(business)? {
         if dispose(&entry?.path(), &tracked, Some(Duration::from_secs(seconds)))? {

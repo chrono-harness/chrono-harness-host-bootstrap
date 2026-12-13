@@ -227,7 +227,7 @@ pub fn accepts_mode(selected: Mode, temporary: bool, separate: bool, inner: bool
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum DirectoryStep { Create, Check, Remove }
+pub enum DirectoryStep { Create, Check, Remove, Retain(u8) }
 
 #[derive(Clone, Copy)]
 pub enum FixtureStep { Find, Directory, Link, Runner }
@@ -300,17 +300,21 @@ pub fn in_temporary_directory<T: super::hosted_setup::Operations<DirectoryStep>>
         } else {
             &&& trace.len() == start + 3
             &&& trace[start + 1].0 is Check
-            &&& trace[start + 2].0 is Remove
-            &&& status == (if trace[start + 2].1 == 0 { trace[start + 1].1 }
-                            else { trace[start + 2].1 })
+            &&& if trace[start + 1].1 == 0 { trace[start + 2].0 is Remove }
+                else { trace[start + 2].0 == DirectoryStep::Retain(trace[start + 1].1) }
+            &&& status == (if trace[start + 1].1 == 0 { trace[start + 2].1 }
+                            else { trace[start + 1].1 })
         }
     }),
 {
     let create = ops.apply(DirectoryStep::Create);
     if create != 0 { return create; }
     let check = ops.apply(DirectoryStep::Check);
-    let cleanup = ops.apply(DirectoryStep::Remove);
-    pipeline_exit(check, cleanup)
+    if check != 0 {
+        ops.apply(DirectoryStep::Retain(check));
+        return check;
+    }
+    ops.apply(DirectoryStep::Remove)
 }
 
 pub fn pipeline_exit(test: u8, tee: u8) -> (out: u8)
@@ -332,6 +336,7 @@ pub fn consumer_exit(grep: u8) -> (out: u8)
 #[cfg(not(verus_keep_ghost))]
 pub mod command {
     use super::{LocalStep, Mode, Step, failed_exec_code, local_steps, mode, native_steps};
+    use crate::native_scratch::ComponentScratch;
     use crate::verified_bindings::managed_check::recipe::Managed;
     use crate::verified_bindings::{
         hosted_setup::{Operations, execute},
@@ -1430,6 +1435,7 @@ pub mod command {
         recipe: &'a Recipe,
         entry: &'a Entry<'a>,
         temporary: &'a Temporary,
+        protection: Option<ComponentScratch>,
         bash3: bool,
         scratch: PathBuf,
     }
@@ -1446,29 +1452,41 @@ pub mod command {
                     Some(self.bash3),
                     &mut self.test_git,
                 ),
+                Retain(code) => self.protection.take().unwrap().retain(&self.scratch, code),
                 Remove => {
-                    let target = nonempty("CARGO_TARGET_DIR")
-                        .unwrap_or_else(|| self.scratch.join("cargo").into_os_string());
-                    Site(
-                        self.entry,
-                        super::trap_line(self.bash3, self.temporary.cleanup_line),
-                    )
-                    .foreground(
-                        Command::new("rm")
-                            .envs(self.test_git.iter().map(|p| ("CHRONO_TEST_GIT", p)))
-                            .args(["-rf", "--"])
-                            .arg(&self.scratch)
-                            .env("TMPDIR", &self.scratch)
-                            .env("CARGO_TARGET_DIR", target),
-                        Some(self.bash3),
-                        || {
-                            let last = self.recipe.proofs.last().map_or_else(
-                                || source_check(self.recipe),
-                                |proof| proof.signal_command.clone(),
-                            );
-                            (self.temporary.cleanup_line, last)
-                        },
-                    )
+                    let guard = self.protection.take().unwrap();
+                    let signal = PENDING.load(Ordering::Relaxed);
+                    if signal != 0 {
+                        return guard.retain(&self.scratch, super::stop_after_wait(0, signal));
+                    }
+                    guard
+                        .release(&self.scratch, || {
+                            let target = nonempty("CARGO_TARGET_DIR")
+                                .unwrap_or_else(|| self.scratch.join("cargo").into_os_string());
+                            Site(
+                                self.entry,
+                                super::trap_line(self.bash3, self.temporary.cleanup_line),
+                            )
+                            .foreground(
+                                Command::new("rm")
+                                    .envs(self.test_git.iter().map(|p| ("CHRONO_TEST_GIT", p)))
+                                    .args(["-rf", "--"])
+                                    .arg(&self.scratch)
+                                    .env("TMPDIR", &self.scratch)
+                                    .env("CARGO_TARGET_DIR", target),
+                                Some(self.bash3),
+                                || {
+                                    let last = self.recipe.proofs.last().map_or_else(
+                                        || source_check(self.recipe),
+                                        |proof| proof.signal_command.clone(),
+                                    );
+                                    (self.temporary.cleanup_line, last)
+                                },
+                            )
+                        })
+                        .unwrap_or_else(|e| {
+                            Site(self.entry, self.temporary.cleanup_line).report(1, e)
+                        })
                 }
             }
         }
@@ -1482,18 +1500,27 @@ pub mod command {
                 temporary,
                 ..
             } = *self;
-            let root = match env::current_dir() {
-                Ok(cwd) => cwd.join(&temporary.root),
+            let cwd = match env::current_dir() {
+                Ok(cwd) => cwd,
                 Err(error) => return Site(entry, recipe.lines.scratch_owner).report(1, error),
             };
+            let business = match ComponentScratch::location(&cwd, &temporary.root) {
+                Ok(business) => business,
+                Err(error) => return Site(entry, recipe.lines.scratch_owner).report(1, error),
+            };
+            let root = cwd.join(business);
             let status = Site(entry, recipe.lines.scratch_owner)
                 .run(Command::new("mkdir").arg("-p").arg(&root));
             if status != 0 {
                 return status;
             }
+            let gate = match ComponentScratch::prepare(&cwd, business) {
+                Ok(gate) => gate,
+                Err(error) => return Site(entry, recipe.lines.scratch_owner).report(1, error),
+            };
             let output = Command::new("mktemp")
                 .arg("-d")
-                .arg(root.join("check.XXXXXXXX"))
+                .arg(root.join("check-XXXXXXXXXXXXXXXX"))
                 .stdin(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .output();
@@ -1507,7 +1534,13 @@ pub mod command {
             };
             bytes.truncate(crate::template::command_path_end(&bytes));
             self.scratch = PathBuf::from(OsString::from_vec(bytes));
-            0
+            match ComponentScratch::claim(cwd, business, gate, &self.scratch) {
+                Ok(guard) => {
+                    self.protection = Some(guard);
+                    0
+                }
+                Err(error) => Site(entry, recipe.lines.scratch).report(1, error),
+            }
         }
     }
 
@@ -2072,6 +2105,7 @@ pub mod command {
                         temporary,
                         bash3: bash_major == "3",
                         scratch: PathBuf::new(),
+                        protection: None,
                     });
                     return signals.finish(code);
                 }
