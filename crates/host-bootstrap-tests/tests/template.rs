@@ -2664,6 +2664,16 @@ fn hosted_setup_fails_at_the_original_effect_and_preserves_prior_output() {
     assert_eq!(missing.stderr, missing_error.as_bytes());
     assert!(!root.join("calls").exists());
 
+    let install = host
+        .bootstrap()
+        .env("HOSTED_FAIL", "pipx install --force uv")
+        .output()
+        .unwrap();
+    assert_eq!(install.status.code(), Some(42));
+    assert_eq!(install.stderr, b"fixture rejected pipx install --force uv\n");
+    assert!(host.calls().ends_with("pipx install --force uv\n"));
+    assert!(!root.join("paths").exists());
+
     let digest = host
         .bootstrap()
         .env("HOSTED_FAIL", "shasum -a 256 -c -")
@@ -2677,7 +2687,7 @@ fn hosted_setup_fails_at_the_original_effect_and_preserves_prior_output() {
 
     let output = host.bootstrap().env("GITHUB_PATH", root).output().unwrap();
     assert!(!output.status.success());
-    assert!(host.calls().ends_with("pipx install --force uv==1.2.3\n"));
+    assert!(host.calls().ends_with("pipx install --force uv\n"));
     let output = host
         .bootstrap()
         .env("HOSTED_PLATFORM", "macos")
