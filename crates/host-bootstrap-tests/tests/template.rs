@@ -2670,7 +2670,10 @@ fn hosted_setup_fails_at_the_original_effect_and_preserves_prior_output() {
         .output()
         .unwrap();
     assert_eq!(install.status.code(), Some(42));
-    assert_eq!(install.stderr, b"fixture rejected pipx install --force uv\n");
+    assert_eq!(
+        install.stderr,
+        b"fixture rejected pipx install --force uv\n"
+    );
     assert!(host.calls().ends_with("pipx install --force uv\n"));
     assert!(!root.join("paths").exists());
 

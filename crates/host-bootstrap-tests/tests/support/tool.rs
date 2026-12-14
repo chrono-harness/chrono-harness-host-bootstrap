@@ -480,7 +480,14 @@ fn mock_hosted_setup(root: &Path, program: &str, args: &[&str]) -> ExitCode {
             );
             println!("host-config.json");
         }
-        ("jq", ["-r", r#".tools[].id | select(. == "uv")"#, "host-config.json"]) => {
+        (
+            "jq",
+            [
+                "-r",
+                r#".tools[].id | select(. == "uv")"#,
+                "host-config.json",
+            ],
+        ) => {
             if env::var_os("HOSTED_NO_UV").is_none() {
                 println!("uv");
             }
