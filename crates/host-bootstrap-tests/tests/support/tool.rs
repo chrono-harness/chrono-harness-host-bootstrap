@@ -484,15 +484,15 @@ fn mock_hosted_setup(root: &Path, program: &str, args: &[&str]) -> ExitCode {
             "jq",
             [
                 "-r",
-                r#".tools[] | select(.id == "uv") | .expected_version | split(" ")[1]"#,
+                r#".tools[].id | select(. == "uv")"#,
                 "host-config.json",
             ],
         ) => {
             if env::var_os("HOSTED_NO_UV").is_none() {
-                println!("1.2.3");
+                println!("uv");
             }
         }
-        ("pipx", ["install", "--force", "uv==1.2.3"]) => println!("uv installed"),
+        ("pipx", ["install", "--force", "uv"]) => println!("uv installed"),
         ("pipx", ["environment", "--value", "PIPX_BIN_DIR"]) => println!("/pipx/tools"),
         ("dpkg-query", ["-W", "-f=${Version}", "local-query"]) => {
             println!("{}", env::var("HOSTED_PACKAGE").as_deref().unwrap_or("9.1"));
