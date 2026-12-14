@@ -307,22 +307,10 @@ mod native {
             }
             let uv = required(
                 At(18),
-                command(
-                    "jq",
-                    &[
-                        "-r",
-                        r#".tools[] | select(.id == "uv") | .expected_version | split(" ")[1]"#,
-                    ],
-                )
-                .arg(&self.config),
+                command("jq", &["-r", r#".tools[].id | select(. == "uv")"#]).arg(&self.config),
             )?;
             if !uv.is_empty() {
-                let mut version = OsString::from("uv==");
-                version.push(uv);
-                run(
-                    At(20),
-                    command("pipx", &["install", "--force"]).arg(version),
-                )?;
+                run(At(20), &mut command("pipx", &["install", "--force", "uv"]))?;
                 run(
                     At(21),
                     command("pipx", &["environment", "--value", "PIPX_BIN_DIR"])
