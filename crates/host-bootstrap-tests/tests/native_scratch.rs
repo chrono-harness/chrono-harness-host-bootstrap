@@ -293,6 +293,46 @@ fn runner_legacy_sweep_keeps_other_formats_tracked_paths_and_active_readers() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn nested_maintenance_uses_the_parent_lock_and_rejects_a_missing_descriptor() {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    use std::process::Command;
+    let host = TempDir::new().unwrap();
+    let parent = File::open("/").unwrap();
+    parent.lock().unwrap();
+    let fd = parent.as_raw_fd();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chrono-test-native-maintain"));
+    child
+        .current_dir(host.path())
+        .arg("86400")
+        .env("CHRONO_PROCESS_FDS", fd.to_string());
+    // SAFETY: fcntl is async-signal-safe. Only the child clears CLOEXEC.
+    unsafe {
+        child.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = child.output().unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(matches!(
+        File::open("/").unwrap().try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(parent);
+    let result = Command::new(env!("CARGO_BIN_EXE_chrono-test-native-maintain"))
+        .current_dir(host.path())
+        .arg("86400")
+        .env("CHRONO_PROCESS_FDS", "-1")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("invalid process descriptor"));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn legacy_retention_arguments_match_the_deployed_maintenance_entry() {
     use std::os::unix::ffi::OsStrExt;
     use std::process::Command;
