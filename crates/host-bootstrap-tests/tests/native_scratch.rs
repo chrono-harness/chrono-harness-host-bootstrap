@@ -87,6 +87,30 @@ fn expire(p: &Path) {
 }
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn rewriting_an_existing_member_preserves_the_whole_allocation() {
+    let h = Host::new();
+    assert_eq!(h.run("3"), 3);
+    let p = h.remaining().pop().unwrap();
+    let nested = p.join("deeper");
+    fs::create_dir(&nested).unwrap();
+    let output = nested.join("original");
+    fs::write(&output, "old").unwrap();
+    for path in [
+        &p,
+        &nested,
+        &output,
+        &p.join("object"),
+        &p.join(".chrono-native-owner"),
+    ] {
+        expire(path);
+    }
+    fs::write(&output, "new").unwrap();
+    assert_eq!(h.maintain(), 0);
+    assert_eq!(fs::read(output).unwrap(), b"new");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn success_releases_and_failure_preserves_until_expired_without_readers() {
     let h = Host::new();
     assert_eq!(h.maintain(), 0);
