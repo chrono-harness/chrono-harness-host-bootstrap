@@ -1,4 +1,12 @@
 [
+  {"requirement":"host-bootstrap/native-scratch","criterion":"fc19d68f0ce05396229ca88657767fb1769ca2c5","kind":"source","path":"crates/host-bootstrap/src/native_scratch.rs","owner":"host-bootstrap"},
+  {"requirement":"host-bootstrap/native-scratch","criterion":"fc19d68f0ce05396229ca88657767fb1769ca2c5","kind":"source","path":"crates/host-bootstrap/src/native_policy.rs","owner":"host-bootstrap"},
+  {"requirement":"host-bootstrap/native-scratch","criterion":"fc19d68f0ce05396229ca88657767fb1769ca2c5","kind":"test","path":"crates/host-bootstrap-tests/tests/native_scratch.rs","owner":"host-bootstrap-tests"},
+  {"requirement":"host-bootstrap/native-scratch","criterion":"fc19d68f0ce05396229ca88657767fb1769ca2c5","kind":"test","path":"crates/host-bootstrap-tests/tests/verified_bindings.rs","owner":"host-bootstrap-tests"},
+
+  {"requirement":"host-bootstrap/native-scratch","criterion":"6fbd4cf8f9ed703798bf4431206243cef429a0d2","kind":"source","path":"crates/host-bootstrap/src/native_scratch.rs","owner":"host-bootstrap"},
+  {"requirement":"host-bootstrap/native-scratch","criterion":"6fbd4cf8f9ed703798bf4431206243cef429a0d2","kind":"test","path":"crates/host-bootstrap-tests/tests/native_scratch.rs","owner":"host-bootstrap-tests"},
+
   {"requirement":"host-bootstrap/first-commit","criterion":"0159a43c6c3b368736a03077162654355e104cd7","kind":"host","path":".chrono-harness/ci/check.json","owner":"host"},
   {"requirement":"host-bootstrap/first-commit","criterion":"0159a43c6c3b368736a03077162654355e104cd7","kind":"host","path":"check.sh","owner":"host"},
   {"requirement":"host-bootstrap/first-commit","criterion":"0159a43c6c3b368736a03077162654355e104cd7","kind":"rule","rule":"evidence.program-state","repository":"chrono-harness/chrono-harness-instructions","sha256":"294cb612315bae0ec03e82773272d5e299999e40beaf6b91ebbe8ce377ad46dc"},
