@@ -3,6 +3,17 @@
   "repository": "chrono-harness/chrono-harness-host-bootstrap",
   "requirements": [
     {
+      "id": "host-bootstrap/native-scratch",
+      "title": "原生检查目录按最后活动回收",
+      "behavior": "自动回收使用整机根目录锁、已登记业务根、完整归属和独占目录租约。修改时间须同时满足六小时下限与宿主诊断窗口。",
+      "acceptance": [
+        "内部成员改写保留整个目录。未知历史、跟踪路径、嵌套检出、跨卷及活动读者保留。成功任务可主动释放本次目录。",
+        "独立入口串行执行。父进程按序传递已持有的根目录描述符时复用该锁。"
+      ],
+      "requires": [],
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/257"]
+    },
+    {
       "id": "host-bootstrap/first-commit",
       "title": "标记没有先前基线的初始提交",
       "behavior": "首次根提交使用 bootstrap 清单，由真实无父拓扑确定没有先前基线。",

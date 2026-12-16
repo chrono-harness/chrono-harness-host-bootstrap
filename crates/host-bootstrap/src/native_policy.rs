@@ -111,6 +111,19 @@ pub fn candidate(generated: bool, git_protected: bool) -> (allow: bool)
     ensures allow == (generated && !git_protected),
 { generated && !git_protected }
 
+/// Maintenance needs both an elapsed retention interval and six hours of inactivity.
+pub fn temporary_idle(elapsed: Option<u64>, keep: u64) -> (ready: bool)
+    ensures ready == match elapsed {
+        None => false,
+        Some(age) => age >= 21600 && age >= keep,
+    },
+{
+    match elapsed {
+        None => false,
+        Some(age) => age >= 21600 && age >= keep,
+    }
+}
+
 /// None is used only by the successful command that owns the directory.
 pub fn time_ready(keep: Option<u64>, elapsed: Option<u64>) -> (ready: bool)
     ensures ready == match keep {

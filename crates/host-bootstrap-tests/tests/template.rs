@@ -1232,10 +1232,19 @@ fn native_directory_is_cleaned_only_after_creation_and_cleanup_can_fail() {
         .unwrap();
     assert!(run("--native", "", 0).status.success());
     assert!(preserved[0].exists());
-    assert!(!preserved[1].exists());
+    assert!(preserved[1].exists());
     assert_eq!(fs::read(&outside).unwrap(), b"original");
     assert!(preserved[2].exists());
     drop(held);
+    assert!(run("--native", "", 0).status.success());
+    assert!(preserved[0].exists());
+    for entry in fs::read_dir(&preserved[0]).unwrap() {
+        let p = entry.unwrap().path();
+        fs::File::open(p)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
     assert!(run("--native", "", 0).status.success());
     assert!(!preserved[0].exists());
     assert_eq!(fs::read(unknown.join("private")).unwrap(), b"unknown");

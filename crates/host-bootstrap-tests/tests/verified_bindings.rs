@@ -491,6 +491,11 @@ fn native_directory_decisions_require_time_identity_and_exclusive_use() {
     expect(!candidate(true,true));
     expect(!candidate(false,false));
     expect(time_ready(None,None));
+    expect(!temporary_idle(None, 1));
+    expect(!temporary_idle(Some(21599), 1));
+    expect(temporary_idle(Some(21600), 1));
+    expect(!temporary_idle(Some(86399), 86400));
+    expect(temporary_idle(Some(86400), 86400));
     expect(!time_ready(Some(8),None));
     expect(!time_ready(Some(0),Some(8)));
     expect(!time_ready(Some(8),Some(7)));
