@@ -85,6 +85,75 @@ fn expire(p: &Path) {
         .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10))
         .unwrap();
 }
+
+#[cfg(not(verus_keep_ghost))]
+fn age_contents(path: &Path) {
+    for entry in fs::read_dir(path).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            expire(&entry.path());
+        }
+    }
+    expire(path);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn unknown_markers_and_nested_checkouts_do_not_block_a_large_idle_sibling() {
+    let h = Host::new();
+    assert_eq!(h.run("1"), 1);
+    let large = h.remaining().pop().unwrap();
+    for i in 0..512 {
+        fs::write(large.join(i.to_string()), "data").unwrap();
+    }
+    age_contents(&large);
+    let unknown = h.business().join("check-0000000000000000");
+    fs::create_dir(&unknown).unwrap();
+    expire(&unknown);
+    assert_eq!(h.run("2"), 2);
+    let repo = h
+        .remaining()
+        .into_iter()
+        .find(|p| p != &large && p != &unknown)
+        .unwrap();
+    fs::write(repo.join(".git"), "gitdir: ../original").unwrap();
+    age_contents(&repo);
+    fs::write(large.join("511"), "recent").unwrap();
+    assert_eq!(h.maintain(), 0);
+    expire(&large.join("511"));
+    let started = std::time::Instant::now();
+    assert_eq!(h.maintain(), 1);
+    eprintln!(
+        "512 entries, mock Git, maintenance elapsed {:?}",
+        started.elapsed()
+    );
+    assert!(!large.exists());
+    assert!(unknown.exists() && repo.exists());
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rewriting_an_existing_member_preserves_the_whole_allocation() {
+    let h = Host::new();
+    assert_eq!(h.run("3"), 3);
+    let p = h.remaining().pop().unwrap();
+    let nested = p.join("deeper");
+    fs::create_dir(&nested).unwrap();
+    let output = nested.join("original");
+    fs::write(&output, "old").unwrap();
+    for path in [
+        &p,
+        &nested,
+        &output,
+        &p.join("object"),
+        &p.join(".chrono-native-owner"),
+    ] {
+        expire(path);
+    }
+    fs::write(&output, "new").unwrap();
+    assert_eq!(h.maintain(), 0);
+    assert_eq!(fs::read(output).unwrap(), b"new");
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn success_releases_and_failure_preserves_until_expired_without_readers() {
@@ -98,7 +167,7 @@ fn success_releases_and_failure_preserves_until_expired_without_readers() {
     assert_eq!(h.maintain(), 0);
     let reader = File::open(&p).unwrap();
     reader.lock_shared().unwrap();
-    expire(&p);
+    age_contents(&p);
     assert_eq!(h.maintain(), 0);
     drop(reader);
     assert_eq!(h.maintain(), 1);
@@ -110,7 +179,7 @@ fn tracked_replaced_and_linked_paths_are_preserved() {
     let h = Host::new();
     assert_eq!(h.run("9"), 9);
     let p = h.remaining().pop().unwrap();
-    expire(&p);
+    age_contents(&p);
     let name = p.strip_prefix(h.root.path()).unwrap().join("source");
     let mut tracked = name.as_os_str().as_encoded_bytes().to_vec();
     tracked.push(0);
@@ -160,19 +229,28 @@ fn runner_legacy_sweep_keeps_other_formats_tracked_paths_and_active_readers() {
         let path = business.join(format!("check-{suffix}"));
         fs::create_dir(&path).unwrap();
         fs::write(path.join("original"), b"retained").unwrap();
-        expire(&path);
+        age_contents(&path);
         path
     };
     let expired = make(&"0".repeat(32));
     let locked = make(&"a".repeat(32));
+    let unmarked = make(&"d".repeat(32));
+    for p in [&expired, &locked] {
+        use std::os::unix::fs::MetadataExt;
+        let m = p.symlink_metadata().unwrap();
+        fs::write(
+            p.join(".chrono-native-owner"),
+            format!("{} {}\n", m.dev(), m.ino()),
+        )
+        .unwrap();
+        age_contents(p);
+    }
     let tracked = make(&"f".repeat(32));
     let young = make(&"9".repeat(32));
     let modern = make(&"c".repeat(16));
     let uppercase = make(&"B".repeat(32));
     let alias = business.join(format!("check-{}", "3".repeat(32)));
     symlink(&uppercase, &alias).unwrap();
-    symlink(uppercase.join("original"), expired.join("link")).unwrap();
-    expire(&expired);
     File::open(&young)
         .unwrap()
         .set_modified(SystemTime::now())
@@ -201,7 +279,9 @@ fn runner_legacy_sweep_keeps_other_formats_tracked_paths_and_active_readers() {
         format!("removed {}\n", expired.display()).as_bytes()
     );
     assert!(!expired.exists());
-    for retained in [&locked, &tracked, &young, &modern, &uppercase, &alias] {
+    for retained in [
+        &locked, &tracked, &young, &modern, &uppercase, &alias, &unmarked,
+    ] {
         assert_eq!(fs::read(retained.join("original")).unwrap(), b"retained");
     }
     drop(lease);
@@ -209,6 +289,46 @@ fn runner_legacy_sweep_keeps_other_formats_tracked_paths_and_active_readers() {
     maintain_legacy(h.root.path(), 2, h.git.as_os_str(), &mut output).unwrap();
     assert_eq!(output, format!("removed {}\n", locked.display()).as_bytes());
     assert!(!locked.exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn nested_maintenance_uses_the_parent_lock_and_rejects_a_missing_descriptor() {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    use std::process::Command;
+    let host = TempDir::new().unwrap();
+    let parent = File::open("/").unwrap();
+    parent.lock().unwrap();
+    let fd = parent.as_raw_fd();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chrono-test-native-maintain"));
+    child
+        .current_dir(host.path())
+        .arg("86400")
+        .env("CHRONO_PROCESS_FDS", fd.to_string());
+    // SAFETY: fcntl is async-signal-safe. Only the child clears CLOEXEC.
+    unsafe {
+        child.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = child.output().unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(matches!(
+        File::open("/").unwrap().try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(parent);
+    let result = Command::new(env!("CARGO_BIN_EXE_chrono-test-native-maintain"))
+        .current_dir(host.path())
+        .arg("86400")
+        .env("CHRONO_PROCESS_FDS", "-1")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("invalid process descriptor"));
 }
 
 #[cfg(not(verus_keep_ghost))]

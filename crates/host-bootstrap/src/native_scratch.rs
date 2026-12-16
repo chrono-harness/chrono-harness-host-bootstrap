@@ -57,6 +57,76 @@ const PREFIX: &str = "check-";
 #[cfg(not(verus_keep_ghost))]
 const OWNER: &str = ".chrono-native-owner";
 
+/// Use the caller's open file description for a serialized nested maintenance step.
+/// The carrier contains raw descriptor numbers, never a trusted "locked" flag.
+#[cfg(not(verus_keep_ghost))]
+fn maintenance_lock() -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let root = File::open("/")?;
+    let expected = identity(&root.metadata()?);
+    if let Some(carrier) = std::env::var_os("CHRONO_PROCESS_FDS") {
+        for value in carrier
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid process descriptors"))?
+            .split(',')
+        {
+            let fd = value
+                .parse::<i32>()
+                .ok()
+                .filter(|n| *n >= 3)
+                .ok_or_else(|| io::Error::other("invalid process descriptor"))?;
+            // SAFETY: fcntl validates the raw descriptor and returns a new owned descriptor.
+            let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+            if duplicate < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: only this File owns the successful duplicate.
+            let inherited = unsafe { File::from_raw_fd(duplicate) };
+            if identity(&inherited.metadata()?) == expected {
+                inherited.try_lock().map_err(io::Error::from)?;
+                return Ok(inherited);
+            }
+        }
+    }
+    root.lock()?;
+    Ok(root)
+}
+
+/// Caller holds the producer's exclusive lease. Keep one iterator per level,
+/// never follow links or take custody of a nested checkout or another volume.
+#[cfg(not(verus_keep_ghost))]
+fn idle_seconds(path: &Path) -> std::io::Result<Option<u64>> {
+    use std::os::unix::fs::MetadataExt;
+    let root = fs::symlink_metadata(path)?;
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let mut latest = root.modified()?;
+    let mut pending = vec![fs::read_dir(path)?];
+    while let Some(entries) = pending.last_mut() {
+        let Some(entry) = entries.next() else {
+            pending.pop();
+            continue;
+        };
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        if meta.dev() != root.dev()
+            || entry
+                .file_name()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(".git"))
+        {
+            return Ok(None);
+        }
+        latest = latest.max(meta.modified()?);
+        if meta.is_dir() {
+            pending.push(fs::read_dir(entry.path())?);
+        } else if !meta.is_file() && !meta.is_symlink() {
+            return Ok(None);
+        }
+    }
+    Ok(latest.elapsed().ok().map(|age| age.as_secs()))
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn physical_directory(path: &Path) -> io::Result<File> {
     OpenOptions::new()
@@ -280,6 +350,7 @@ fn sweep_legacy(
     if seconds == Some(0) {
         return Err(io::Error::other("retention must be positive"));
     }
+    let _machine = maintenance_lock()?;
     let (business, _gate) = match directory(root, BUSINESS, false) {
         Ok(value) => value,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
@@ -289,7 +360,7 @@ fn sweep_legacy(
     let Some(seconds) = seconds else {
         return Ok(false);
     };
-    let now = SystemTime::now();
+    let mut failures = Vec::new();
     for entry in fs::read_dir(business)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -301,28 +372,19 @@ fn sweep_legacy(
             continue;
         }
         let path = entry.path();
-        let lease = physical_directory(&path)?;
-        match lease.try_lock() {
-            Err(std::fs::TryLockError::WouldBlock) => continue,
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
-            Ok(()) => {}
+        match dispose(&path, &protected, Some(Duration::from_secs(seconds))) {
+            Err(e) => failures.push(format!("{}: {e}", path.display())),
+            Ok(false) => (),
+            Ok(true) => {
+                output.write_all(b"removed ")?;
+                output.write_all(path.as_os_str().as_bytes())?;
+                output.write_all(b"\n")?;
+                output.flush()?;
+            }
         }
-        let held = lease.metadata()?;
-        let elapsed = now
-            .duration_since(held.modified()?)
-            .ok()
-            .map(|age| age.as_secs());
-        if !native_policy::time_ready(Some(seconds), elapsed) {
-            continue;
-        }
-        let actual = path.symlink_metadata()?;
-        if held.dev() == actual.dev() && held.ino() == actual.ino() {
-            fs::remove_dir_all(&path)?;
-            output.write_all(b"removed ")?;
-            output.write_all(path.as_os_str().as_bytes())?;
-            output.write_all(b"\n")?;
-            output.flush()?;
-        }
+    }
+    if !failures.is_empty() {
+        return Err(io::Error::other(failures.join("; ")));
     }
     Ok(true)
 }
@@ -344,7 +406,8 @@ fn disposable(
     age: Option<Duration>,
 ) -> io::Result<Option<File>> {
     let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
-    let generated = generated_name(path);
+    let generated = generated_name(path)
+        || crate::verified_bindings::artifact_identity::legacy_run_name(name.as_bytes());
     if !native_policy::candidate(generated, protected.contains(OsStr::new(name)))
         || !path.symlink_metadata()?.is_dir()
     {
@@ -374,7 +437,8 @@ fn disposable(
             let content = fs::read(&marker)?;
             let signature = identity(&stat);
             let complete = content == signature.as_bytes();
-            let prefix_only = !complete
+            let prefix_only = age.is_none()
+                && !complete
                 && signature.as_bytes().starts_with(&content)
                 && fs::read_dir(path)?
                     .take(2)
@@ -383,12 +447,19 @@ fn disposable(
                     == 1;
             native_policy::marker_owned(complete, prefix_only, false)
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            native_policy::marker_owned(false, false, fs::read_dir(path)?.next().is_none())
-        }
+        Err(e) if e.kind() == ErrorKind::NotFound => native_policy::marker_owned(
+            false,
+            false,
+            age.is_none() && fs::read_dir(path)?.next().is_none(),
+        ),
         Ok(_) => false,
         Err(e) => return Err(e),
     };
+    if let Some(seconds) = keep {
+        if !owns || !native_policy::temporary_idle(idle_seconds(path)?, seconds) {
+            return Ok(None);
+        }
+    }
     if !native_policy::removable(
         exclusively_held,
         owns,
@@ -455,14 +526,10 @@ impl ComponentScratch {
     }
 
     pub(crate) fn prepare(root: &Path, business: &str) -> io::Result<File> {
+        let _machine = maintenance_lock()?;
         let (path, gate) = directory(root, business, false)?;
         let protected = tracked(root, OsStr::new("git"), business)?;
-        for entry in fs::read_dir(&path)? {
-            let path = entry?.path();
-            if path.symlink_metadata()?.is_dir() && path.join(OWNER).is_file() {
-                dispose(&path, &protected, Some(Duration::from_secs(86400)))?;
-            }
-        }
+        sweep_marked(&path, &protected, 86400)?;
         Ok(gate)
     }
 
@@ -586,17 +653,36 @@ pub fn maintain(root: &Path, seconds: u64, git: &OsStr) -> io::Result<usize> {
     if seconds == 0 {
         return Err(io::Error::other("retention must be positive"));
     }
+    let _machine = maintenance_lock()?;
     let (business, _gate) = match directory(root, BUSINESS, false) {
         Ok(value) => value,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
     };
     let tracked = tracked(root, git, BUSINESS)?;
+    sweep_marked(&business, &tracked, seconds)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn sweep_marked(business: &Path, tracked: &HashSet<OsString>, seconds: u64) -> io::Result<usize> {
     let mut removed = 0;
+    let mut failures = Vec::new();
     for entry in fs::read_dir(business)? {
-        if dispose(&entry?.path(), &tracked, Some(Duration::from_secs(seconds)))? {
-            removed += 1;
+        let path = entry?.path();
+        if !generated_name(&path) {
+            continue;
         }
+        match dispose(&path, tracked, Some(Duration::from_secs(seconds))) {
+            Ok(true) => removed += 1,
+            Ok(false) => (),
+            Err(e) => failures.push(format!("{}: {e}", path.display())),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(io::Error::other(format!(
+            "removed {removed}, preserved: {}",
+            failures.join("; ")
+        )));
     }
     Ok(removed)
 }
