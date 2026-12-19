@@ -1,0 +1,7 @@
+按登记配方准备宿主工具。
+从宿主根目录运行。用 prepare-template 将继承的工作流绑定到当前仓库。
+调用 original-report-v1 时从标准输入传入单个 JSON 对象，例如 {"operation":"platform"}。
+E_BOOTSTRAP_ORIGINAL（2）：核对操作及其字段后重新提交查询。
+E_VERUS_COVERAGE：比对清单、所选目标、编译器版本及原始输出流。
+E_BOOTSTRAP：检查报错路径与登记工具。到期前转存失败现场。
+英文帮助：chrono-host-bootstrap --help

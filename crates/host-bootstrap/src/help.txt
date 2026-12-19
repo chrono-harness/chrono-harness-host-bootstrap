@@ -1,0 +1,7 @@
+Prepare host tools from a registered recipe.
+Run from the host root. Use prepare-template to bind an inherited workflow to the repository.
+For original-report-v1 pass one JSON object on stdin, for example {"operation":"platform"}.
+E_BOOTSTRAP_ORIGINAL (2): check the operation and its fields, then resubmit the query.
+E_VERUS_COVERAGE: compare the manifest, selected target, compiler version and original streams.
+E_BOOTSTRAP: check the reported path and registered tools. Keep failed scratch files before expiry.
+Chinese help: chrono-host-bootstrap --help=zh-CN

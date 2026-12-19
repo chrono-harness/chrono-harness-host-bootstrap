@@ -1,28 +1,47 @@
-# chrono-harness-host-bootstrap 使用说明
+<a id="chrono-harness-host-bootstrap-使用说明"></a>
+# Using chrono-harness-host-bootstrap
 
-组件的用途、开发仓库和示例见 [Chrono Harness 用户与开发者入口](https://github.com/chrono-harness/chrono-harness-main)。
+[简体中文](USAGE.zh-CN.md) · [Product guide](../README.md) · [Project and examples](https://github.com/chrono-harness/chrono-harness-main)
 
-按配方准备宿主工具。
+Prepare host tools from a recipe. Target `dev` for everyday development and pull requests. Stable releases come from `main`.
 
-开发分支为 `dev`。日常 PR 合入开发分支，正式版从 `main` 发布。
+## Start from a fresh checkout
 
-首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓默认安装策略为 `pinned`。固定配方读取 [.config/mise/conf.d/chrono-harness.toml](../.config/mise/conf.d/chrono-harness.toml)。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版，也可以把 `preview` 换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。本仓 CI 用固定组件 Action 提供的 `chrono-host-bootstrap ci-install-tools-v1` 安装检查工具，顺序和组件映射登记在 `.chrono-harness/ci/units.json`。本地 `./check.sh` 将参数交给仓内的 Rust 程序，它读取同一登记。各分支、标签和 detached HEAD 使用相同规则。
+From the repository root, trust the checked-in mise configuration once, then install the selected tools.
 
-独立 CI 安装入口为 `sh .chrono-harness/ci/install.sh`。从其他宿主目录运行时，传入脚本的绝对路径。它在调用方的当前目录安装或更新 15 个链接。启动器从相邻的 `seeds/` 选择固定版本 `v0.1.20-alpha.4` 的 Rust 安装器，可在尚未安装 mise 的宿主上启动。
+```sh
+mise trust
+mise run harness-setup
+```
 
-用 `python3 .chrono-harness/ci/test_install.py -v` 运行原有的两项具名回归。Python 提供 unittest 的选项和展示；两个方法分别把原安装器路径交给相邻的 Rust 测试程序。Rust 源文件是 `crates/host-bootstrap-tests/tests/support/first_install.rs`。在仓库固定的 Rust 工具链上用 `rustc --edition 2024 -C opt-level=s -C strip=symbols -C panic=abort` 编译。macOS arm64 使用本机目标，Linux x86_64 产物使用 `--target x86_64-unknown-linux-musl -C linker=rust-lld`。
+Run setup at the start of each task. After it refreshes the rules, read [AGENTS.md](../AGENTS.md) or its [CLAUDE.md alias](../CLAUDE.md). Check local reminders with `mise exec -- chrono-pr pr-reminders`. Query GitHub with `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA` using the actual PR number and full head SHA.
 
-开始任务时运行 `mise run harness-setup` 刷新根指南，成功后重新阅读本仓的 `AGENTS.md` 或 `CLAUDE.md`。完整规则和本仓开发步骤见根 [CLAUDE.md](../CLAUDE.md)。
+## Read command help
 
-用 `mise exec -- chrono-pr pr-reminders` 查看本地提醒，再运行 `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA` 查询 GitHub。
+For a build of this revision, run `chrono-host-bootstrap --help` for English or `chrono-host-bootstrap --help=zh-CN` for Chinese. Older pinned tools may lack this option. On `E_BOOTSTRAP_ORIGINAL`, check the JSON fields against the [query reference](../README.md#query-a-build-report). On `E_VERUS_COVERAGE`, retain the raw streams and check compiler inputs.
 
-## 本仓验证
+## Choose tool versions
 
-产品位于 [`crates/host-bootstrap`](../crates/host-bootstrap)。原生测试位于 [`crates/host-bootstrap-tests`](../crates/host-bootstrap-tests)。在仓库根目录运行 `mise exec -- ./check.sh` 按 Git 变更选择工具绑定和 Cargo 模块的生产证明、独立边界预期和候选 bootstrap 自己的编译器启动与收集检查。GitHub 汇总读取固定候选的单元原件。
+The default `pinned` policy reads [the mise recipe](../.config/mise/conf.d/chrono-harness.toml). The `tool_versions` template answer selects stable, preview or an exact tag for each tool. To try each selected organization tool's latest prerelease, run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`. Replace `preview` with `stable` or an exact `v` tag as needed. Rerun ordinary setup to restore the repository selection. Branches, tags and detached HEAD follow the same rules.
 
-原生检查入口用 `chrono-host-bootstrap native-scratch run PROGRAM [ARG ...]` 启动编译或测试。子程序从 `CHRONO_NATIVE_SCRATCH` 取得本次专用目录。成功且读者退出后即可回收；失败或中断的目录保留 86400 秒，仍持租约时继续保全。需要留存的诊断应在窗口内转存并核对摘要。 本仓现有的 `mise run harness-maintain-checks` 同时执行报告和编译目录的维护。
+## Install CI tools without mise
 
-要切换项目语言，在干净的工作区运行以下命令选择英文或简体中文。将生成文件和答案一起提交。
+This repository's CI invokes the fixed component Action's `chrono-host-bootstrap ci-install-tools-v1`. [units.json](ci/units.json) registers component mappings and order. With arguments, the local `./check.sh` delegates to the Rust program using that registration.
+
+Run `sh .chrono-harness/ci/install.sh` from the root, or pass its absolute path from another host. The launcher selects the pinned v0.1.20-alpha.4 Rust installer from adjacent `seeds/` and creates or updates 15 links in the calling directory. It can start without mise.
+
+The existing `python3 .chrono-harness/ci/test_install.py -v` entry runs two named regressions. Python provides unittest options and display. Each method passes the original installer path to the adjacent Rust test program built from [first_install.rs](../crates/host-bootstrap-tests/tests/support/first_install.rs) with the pinned toolchain and `rustc --edition 2024 -C opt-level=s -C strip=symbols -C panic=abort`. macOS arm64 uses its native target. Linux x86_64 adds `--target x86_64-unknown-linux-musl -C linker=rust-lld`.
+
+<a id="本仓验证"></a>
+## Verify changes
+
+Run `mise exec -- ./check.sh` from the repository root. See the [product](../crates/host-bootstrap) and [native tests](../crates/host-bootstrap-tests). The Git change selects production proofs and independent boundary expectations for tool bindings and Cargo modules, plus compiler launch and collection checks for the bootstrap candidate. The GitHub aggregate reads the original unit outputs for the fixed candidate.
+
+The native entry starts builds or tests with `chrono-host-bootstrap native-scratch run PROGRAM [ARG ...]`. The child receives a dedicated `CHRONO_NATIVE_SCRATCH` directory. Success allows removal after readers exit. Failure or interruption retains it for 86400 seconds and longer while leased. Copy diagnostics within that window and verify the digest. `mise run harness-maintain-checks` maintains both reports and build directories.
+
+## Switch the managed language
+
+In a clean checkout, select English or Simplified Chinese. Commit the regenerated files and answers together.
 
 ```sh
 uvx --from copier==9.19.1 copier update --vcs-ref :current: --answers-file .chrono-harness/template-answers.yml --skip-answered --ask language
