@@ -147,6 +147,28 @@ fn run() -> Result<(), BuildFailure> {
             .map_err(|error| BuildFailure::from(error.to_string()));
     }
     match arguments.as_slice() {
+        [command] if command == "--help" || command == "--help=zh-CN" => {
+            let guidance = if command == "--help=zh-CN" {
+                include_str!("help.zh-CN.txt")
+            } else {
+                include_str!("help.txt")
+            };
+            let mut stdout = std::io::stdout().lock();
+            write!(
+                stdout,
+                "chrono-host-bootstrap HOST CONFIG [produce | install SELECTED | verify SELECTED]\n\
+                 chrono-host-bootstrap prepare-template [--template-repository OWNER/REPO]\n\
+                 chrono-host-bootstrap original-report-v1\n\
+                 chrono-host-bootstrap ci-install-tools-v1 TOOL[=FIXED_ENV] ...\n\
+                 chrono-host-bootstrap ci-link-tools-v1 MISE TOOL[=FIXED_ENV] ...\n\
+                 chrono-host-bootstrap native-scratch run PROGRAM [ARG ...] | maintain SECONDS\n\
+                 chrono-host-bootstrap compile HOST CONFIG\n\
+                 chrono-host-bootstrap check-compiler-sources native|proof OUTPUT SOURCE...\n\
+                 {guidance}"
+            )
+            .and_then(|()| stdout.flush())
+            .map_err(|error| BuildFailure::from(error.to_string()))
+        }
         [command] if command == "--version" => {
             let mut stdout = std::io::stdout().lock();
             writeln!(

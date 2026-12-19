@@ -1,0 +1,92 @@
+{
+  "schema": 2,
+  "repository": "chrono-harness/chrono-harness-host-bootstrap",
+  "requirements": [
+    {
+      "id": "host-bootstrap/native-scratch",
+      "title": "原生检查目录按最后活动回收",
+      "behavior": "自动回收使用整机根目录锁、已登记业务根、完整归属和独占目录租约。修改时间须同时满足六小时下限与宿主诊断窗口。",
+      "acceptance": [
+        "内部成员改写保留整个目录。未知历史、跟踪路径、嵌套检出、跨卷及活动读者保留。成功任务可主动释放本次目录。",
+        "独立入口串行执行。父进程按序传递已持有的根目录描述符时复用该锁。"
+      ],
+      "requires": [],
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/257"]
+    },
+    {
+      "id": "host-bootstrap/first-commit",
+      "title": "标记没有先前基线的初始提交",
+      "behavior": "首次根提交使用 bootstrap 清单，由真实无父拓扑确定没有先前基线。",
+      "acceptance": [
+        "对真实根运行入口可读取初始盘点和无 prior base 的标记。报告中没有虚构的全历史 DELTA 通过记录。"
+      ],
+      "requires": [
+        "host-bootstrap/host-bootstrap-acceptance"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/13",
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/13#issuecomment-7162448011"
+      ]
+    },
+    {
+      "id": "host-bootstrap/host-bootstrap-acceptance",
+      "title": "验收根提交、后继提交和首次启用",
+      "behavior": "实际宿主分别在根提交、有父提交的后继变更以及第一次启用治理时运行登记入口，保留各自的源码、配置、命令和结果。",
+      "acceptance": [
+        "三次结果分别显示清单、真实双端 DELTA 和带迁移证据的 activation；可以从原报告核实使用了各自正确的候选判官。"
+      ],
+      "requires": [
+        "judge-registration/snapshot-input-drift",
+        "ci/github-job-acceptance",
+        "main/component-ownership",
+        "host-bootstrap/root-inventory",
+        "main/coverage-claims"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/13"
+      ]
+    },
+    {
+      "id": "host-bootstrap/root-inventory",
+      "title": "从真实根提交自举并启用宿主检查",
+      "behavior": "没有父提交的仓库可显式登记初始化清单，初始根只保存规范、脚手架和草案。chrono-initial-check/v1 绑定 host_config、具名判官与进程上限，裸 check 在真实根上选择 initial_profile，后继提交用真实 base 运行 DELTA。",
+      "acceptance": [
+        "读取原 commit header 排除浅历史和 Git replace 制造的伪根。初始化模式拒绝 --base 和 --context。空业务清单保持为空。",
+        "首次启用在 integration 上由候选判官核对 activation DELTA 和迁移证据，输入闭包为 declared-complete 且无 unresolved；草案标明 previous_enforcement:none。",
+        "从指定产品提交构建到宿主 .chrono-harness/bin，记录版本、源提交、二进制摘要及工具链证据，再执行登记 check。构建失败、缺组件或草案配置不能产生成功报告。"
+      ],
+      "details": "宿主显式登记初始清单和投影，CI 和本地均使用同一短入口。根清单给出本次盘点结果，独立于后续每次 DELTA 验收。",
+      "requires": []
+    },
+    {
+      "id": "host-bootstrap/template-pr-checks",
+      "title": "按实际仓库绑定模板 PR 检查",
+      "behavior": "prepare-template 从 GitHub origin 确定本仓身份，再从模板 PR 策略生成当前检出的 required_checks。",
+      "acceptance": [
+        "相同模板在源仓生成共用检查和为该仓登记的额外检查，题仓与 fork 只取得各自适用的检查。",
+        "未声明额外检查的策略沿用原有绑定。声明的结构或仓库标识无效时保留原 PR 配置并报告错误。"
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/125",
+        "https://github.com/the-omega-institute/lean4human-prover-template/issues/82"
+      ]
+    },
+    {
+      "id": "host-bootstrap/template-workflow-branch",
+      "title": "首次绑定派生仓登记的工作流目标",
+      "behavior": "新建派生仓后，本地设置从旧模板答案识别继承的工作流目标，并把它绑定到 origin 的默认分支。源模板以当前检出的登记工作流选择其发行线。",
+      "acceptance": [
+        "直接配置及各平台配置的工作流使用同一宿主身份，真实 worktree 与 PR 目标据此选择分支。",
+        "独立目标保留，重复运行保持幂等，CI 验证已提交的工作流。",
+        "一次准备中的无效登记或写入失败可恢复，再次运行可完成绑定。"
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/128",
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/130"
+      ]
+    }
+  ],
+  "deliveries": []
+}
