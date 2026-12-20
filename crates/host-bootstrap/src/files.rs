@@ -40,10 +40,10 @@ fn wire_path(path: &[u8]) -> (accepted: bool)
 }
 
 /// An observation may advance once or finish with the first result.
-enum Visit<S, T> { Next(S), Stop(T) }
+pub(crate) enum Visit<S, T> { Next(S), Stop(T) }
 
 #[verifier::prophetic]
-spec fn advanced<S, T, F: Fn(S) -> Visit<S, T>>(start: S, at: S, visit: F, count: nat) -> bool
+pub(crate) open spec fn advanced<S, T, F: Fn(S) -> Visit<S, T>>(start: S, at: S, visit: F, count: nat) -> bool
     decreases count,
 {
     if count == 0 {
@@ -55,7 +55,7 @@ spec fn advanced<S, T, F: Fn(S) -> Visit<S, T>>(start: S, at: S, visit: F, count
 }
 
 /// Exhaustion requires every step. An early return follows only advancing steps.
-fn visit_until<S, T, F: Fn(S) -> Visit<S, T>>(start: S, count: usize, visit: F)
+pub(crate) fn visit_until<S, T, F: Fn(S) -> Visit<S, T>>(start: S, count: usize, visit: F)
     -> (result: Visit<S, T>)
     requires forall|s: S| visit.requires((s,)),
     ensures match result {

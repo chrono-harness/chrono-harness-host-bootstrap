@@ -7,6 +7,185 @@ use crate::verified_bindings::native_policy;
 use vstd::prelude::*;
 
 verus! {
+pub fn maintain_checked<T,E,D,S>(seconds: u64, invalid: E, directory: D, sweep: S)
+    -> (out: Result<usize,E>)
+    where D: FnOnce() -> Result<Option<T>,E>, S: FnOnce(T,u64) -> Result<usize,E>,
+    requires directory.requires(()), forall|t:T| sweep.requires((t,seconds)),
+    ensures if seconds == 0 { out == Err(invalid) }
+        else { (out.is_err() && directory.ensures((),Err::<Option<T>,E>(out->Err_0)))
+            || (out == Ok(0usize) && directory.ensures((),Ok::<Option<T>,E>(None)))
+            || exists|t:T| #[trigger] directory.ensures((),Ok::<Option<T>,E>(Some(t)))
+                && sweep.ensures((t,seconds),out) },
+{
+    if seconds == 0 { return Err(invalid); }
+    match directory()? {
+        None => Ok(0),
+        Some(held) => sweep(held,seconds),
+    }
+}
+
+pub fn reported_exit<E,F: FnOnce(E)>(exit: u8, refresh: Result<(),E>, report: F) -> (code: u8)
+    requires forall|e:E| report.requires((e,)),
+    ensures code == exit, refresh.is_err() ==> report.ensures((refresh->Err_0,),()),
+{
+    if let Err(error) = refresh { report(error); }
+    exit
+}
+
+/// A marker can only be created in the empty, privately allocated child.
+pub fn allow_claim<T,E,F: FnOnce() -> Result<Option<T>,E>>(parent: bool, name: bool, empty: F,
+    invalid: E, occupied: E) -> (out: Result<T,E>)
+    requires empty.requires(()),
+    ensures if !parent || !name { out == Err(invalid) }
+        else { (out.is_err() && empty.ensures((),Err::<Option<T>,E>(out->Err_0)))
+            || (empty.ensures((),Ok::<Option<T>,E>(None)) && out == Err(occupied))
+            || (out.is_ok() && empty.ensures((),Ok::<Option<T>,E>(Some(out->Ok_0)))) },
+{
+    if !parent || !name { return Err(invalid); }
+    match empty()? { Some(lease) => Ok(lease), None => Err(occupied) }
+}
+
+pub open spec fn suffix_char(c: u8) -> bool {
+    48 <= c <= 57 || 65 <= c <= 90 || 97 <= c <= 122
+}
+
+pub fn allocation_suffix(s: &[u8]) -> (valid: bool)
+    ensures valid == (s.len() == 16 && forall|i:int| 0 <= i < s.len() ==> suffix_char(s@[i])),
+{
+    if s.len() != 16 { return false; }
+    let mut i = 0;
+    while i < s.len()
+        invariant i <= s.len(), s.len() == 16,
+            forall|j:int| 0 <= j < i ==> suffix_char(s@[j]),
+        decreases s.len() - i,
+    {
+        let c = s[i];
+        if !((48 <= c && c <= 57) || (65 <= c && c <= 90) || (97 <= c && c <= 122)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn marker_check<E,R,M>(metadata: Result<Option<(bool,u64)>,E>, read: R, missing: M)
+    -> (out: Result<bool,E>)
+    where R: FnOnce() -> Result<bool,E>, M: FnOnce() -> Result<bool,E>,
+    requires read.requires(()), missing.requires(()),
+    ensures match metadata {
+        Err(error) => out == Err(error),
+        Ok(None) => missing.ensures((),out),
+        Ok(Some((file,size))) => if file && size <= 64 { read.ensures((),out) }
+            else { out == Ok(false) },
+    },
+{
+    match metadata? {
+        None => missing(),
+        Some((file,size)) => if file && size <= 64 { read() } else { Ok(false) },
+    }
+}
+
+/// Only the current successful owner may recover an interrupted marker write.
+pub fn signature<E,F: FnOnce() -> Result<bool,E>>(immediate: bool, complete: bool, prefix: bool, alone: F)
+    -> (out: Result<bool,E>)
+    requires alone.requires(()),
+    ensures if complete { out == Ok(true) }
+        else if immediate && prefix { alone.ensures((),out) }
+        else { out == Ok(false) },
+{
+    let partial = immediate && !complete && prefix && alone()?;
+    Ok(native_policy::marker_owned(complete,partial,false))
+}
+
+pub fn missing_marker<E,F: FnOnce() -> Result<bool,E>>(immediate: bool, empty: F)
+    -> (out: Result<bool,E>)
+    requires empty.requires(()),
+    ensures if immediate { empty.ensures((),out) } else { out == Ok(false) },
+{
+    Ok(native_policy::marker_owned(false,false,immediate && empty()?))
+}
+
+/// Missing idle observations fail closed. Check the path again under the held lease.
+pub fn confirm_disposal<E,I,P>(keep: Option<u64>, owns: bool, idle: I, same_path: P)
+    -> (out: Result<bool,E>)
+    where I: FnOnce() -> Result<Option<u64>,E>, P: FnOnce() -> Result<bool,E>,
+    requires idle.requires(()), same_path.requires(()),
+    ensures match keep {
+        None => (out.is_err() && same_path.ensures((),Err::<bool,E>(out->Err_0)))
+            || exists|same:bool| #[trigger] same_path.ensures((),Ok::<bool,E>(same))
+                && out == Ok(owns && same),
+        Some(seconds) => if !owns { out == Ok(false) }
+            else { (out.is_err() && idle.ensures((),Err::<Option<u64>,E>(out->Err_0)))
+                || exists|age:Option<u64>| #[trigger] idle.ensures((),Ok::<Option<u64>,E>(age))
+                    && if age.is_some() && age.unwrap() >= seconds && age.unwrap() >= 21600 {
+                        same_path.ensures((),out)
+                    } else { out == Ok(false) }
+            },
+    },
+{
+    if let Some(seconds) = keep {
+        if !owns || !native_policy::temporary_idle(idle()?,seconds) { return Ok(false); }
+    }
+    Ok(native_policy::removable(true,owns,same_path()?))
+}
+
+pub fn exclusive<T,E,F>(generated: bool, protected: bool, directory: F, lock: impl FnOnce() -> Result<Option<T>,E>)
+    -> (out: Result<Option<T>,E>)
+    where F: FnOnce() -> Result<bool,E>,
+    requires directory.requires(()), lock.requires(()),
+    ensures if !generated || protected { out == Ok(None) }
+        else { (out.is_err() && directory.ensures((),Err::<bool,E>(out->Err_0)))
+            || (out == Ok(None) && directory.ensures((),Ok::<bool,E>(false)))
+            || (directory.ensures((),Ok::<bool,E>(true)) && lock.ensures((),out)) },
+{
+    if !native_policy::candidate(generated,protected) || !directory()? { return Ok(None); }
+    lock()
+}
+
+/// A replaced allocation must never be removed using an earlier lease.
+pub fn release_checked<E,F: FnOnce() -> u8>(same: Result<Option<bool>,E>, changed: E, remove: F)
+    -> (out: Result<u8,E>)
+    requires remove.requires(()),
+    ensures match same {
+        Err(e) => out == Err(e),
+        Ok(None) => out == Ok(0u8),
+        Ok(Some(false)) => out == Err(changed),
+        Ok(Some(true)) => out.is_ok() && remove.ensures((),out->Ok_0),
+    },
+{
+    match same? {
+        None => Ok(0),
+        Some(false) => Err(changed),
+        Some(true) => Ok(remove()),
+    }
+}
+
+pub fn after_child<T,E,R,C>(code: Option<i32>, signal: Option<i32>, lease: T, retain: R, clean: C)
+    -> (out: Result<u8,E>)
+    where R: FnOnce(T,u8), C: FnOnce(T) -> Result<(),E>,
+    requires forall|n:u8| retain.requires((lease,n)), clean.requires((lease,)),
+    ensures if code == Some(0i32) {
+        match out {
+            Err(e) => clean.ensures((lease,),Err::<(),E>(e)),
+            Ok(status) => status == 0 && clean.ensures((lease,),Ok::<(),E>(())),
+        }
+    } else {
+        out.is_ok() && out->Ok_0 != 0 && retain.ensures((lease,out->Ok_0),())
+            && out->Ok_0 as int == match code {
+                Some(value) => if 1 <= value <= 255 { value as int } else { 1int },
+                None => match signal {
+                    Some(value) => if 1 <= value <= 127 { 128 + value as int } else { 1int },
+                    None => 1int,
+                },
+            }
+    },
+{
+    match native_outcome(code,signal) {
+        NativeOutcome::Retain(exit) => { retain(lease,exit); Ok(exit) }
+        NativeOutcome::CleanUp => { clean(lease)?; Ok(0) }
+    }
+}
+
 enum NativeOutcome { CleanUp, Retain(u8) }
 
 /// Successful children release the scratch directory. Failed children keep their status.
@@ -128,6 +307,7 @@ fn idle_seconds(path: &Path) -> std::io::Result<Option<u64>> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary cc8410c28fcc76e1a46075afe92144106ccbfd05b2ae14936b1c0c8e80ec9fdc Open an OS directory with DIRECTORY and NOFOLLOW flags.
 fn physical_directory(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -154,6 +334,7 @@ fn directory(root: &Path, business: &str, create: bool) -> io::Result<(PathBuf, 
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 352723a9a47ffae3d47d7dac805b60c9bf1bb3b931f79664bf37c6ed5c1f81cb Format the device and inode read from Unix metadata.
 fn identity(metadata: &fs::Metadata) -> String {
     format!("{} {}\n", metadata.dev(), metadata.ino())
 }
@@ -390,16 +571,16 @@ fn sweep_legacy(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ecb5a6c7401bc8cd9d14712a41ef97ad4d712d5acded882fe97aabe7df29b343 Extract the native filename and allocator prefix before checking allocation_suffix.
 fn generated_name(path: &Path) -> bool {
     path.file_name()
         .and_then(OsStr::to_str)
         .and_then(|s| s.strip_prefix(PREFIX))
-        .is_some_and(|suffix| {
-            suffix.len() == 16 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
-        })
+        .is_some_and(|s| allocation_suffix(s.as_bytes()))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 242fbe68bb334b6549ff0746e135e99a8b32086f2117e0c849d711d83eb7dcce Supply Git membership, exclusive locks, age, marker_check, signature and final inode observations to the disposal decisions.
 fn disposable(
     path: &Path,
     protected: &HashSet<OsString>,
@@ -408,20 +589,22 @@ fn disposable(
     let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
     let generated = generated_name(path)
         || crate::verified_bindings::artifact_identity::legacy_run_name(name.as_bytes());
-    if !native_policy::candidate(generated, protected.contains(OsStr::new(name)))
-        || !path.symlink_metadata()?.is_dir()
-    {
+    let Some(lease) = exclusive(
+        generated,
+        protected.contains(OsStr::new(name)),
+        || path.symlink_metadata().map(|meta| meta.is_dir()),
+        || {
+            let lease = physical_directory(path)?;
+            match lease.try_lock() {
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => Err(error),
+                Ok(()) => Ok(Some(lease)),
+            }
+        },
+    )?
+    else {
         return Ok(None);
-    }
-    let lease = physical_directory(path)?;
-    let exclusively_held = match lease.try_lock() {
-        Err(std::fs::TryLockError::WouldBlock) => false,
-        Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        Ok(()) => true,
     };
-    if !exclusively_held {
-        return Ok(None);
-    }
     let stat = lease.metadata()?;
     let keep = age.map(|d| d.as_secs());
     let elapsed = keep
@@ -432,42 +615,44 @@ fn disposable(
         return Ok(None);
     }
     let marker = path.join(OWNER);
-    let owns = match marker.symlink_metadata() {
-        Ok(meta) if meta.is_file() && meta.len() <= 64 => {
-            let content = fs::read(&marker)?;
-            let signature = identity(&stat);
-            let complete = content == signature.as_bytes();
-            let prefix_only = age.is_none()
-                && !complete
-                && signature.as_bytes().starts_with(&content)
-                && fs::read_dir(path)?
-                    .take(2)
-                    .collect::<io::Result<Vec<_>>>()?
-                    .len()
-                    == 1;
-            native_policy::marker_owned(complete, prefix_only, false)
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => native_policy::marker_owned(
-            false,
-            false,
-            age.is_none() && fs::read_dir(path)?.next().is_none(),
-        ),
-        Ok(_) => false,
-        Err(e) => return Err(e),
+    let observed = match marker.symlink_metadata() {
+        Ok(meta) => Ok(Some((meta.is_file(), meta.len()))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     };
-    if let Some(seconds) = keep {
-        if !owns || !native_policy::temporary_idle(idle_seconds(path)?, seconds) {
-            return Ok(None);
-        }
-    }
-    if !native_policy::removable(
-        exclusively_held,
+    let owns = marker_check(
+        observed,
+        || {
+            let content = fs::read(&marker)?;
+            let expected = identity(&stat);
+            signature(
+                age.is_none(),
+                content == expected.as_bytes(),
+                expected.as_bytes().starts_with(&content),
+                || {
+                    Ok::<_, io::Error>(
+                        fs::read_dir(path)?
+                            .take(2)
+                            .collect::<io::Result<Vec<_>>>()?
+                            .len()
+                            == 1,
+                    )
+                },
+            )
+        },
+        || {
+            missing_marker(age.is_none(), || {
+                Ok::<_, io::Error>(fs::read_dir(path)?.next().is_none())
+            })
+        },
+    )?;
+    let remove = confirm_disposal(
+        keep,
         owns,
-        identity(&path.symlink_metadata()?) == identity(&stat),
-    ) {
-        return Ok(None);
-    }
-    Ok(Some(lease))
+        || idle_seconds(path),
+        || Ok(identity(&path.symlink_metadata()?) == identity(&stat)),
+    )?;
+    Ok(remove.then_some(lease))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -533,20 +718,24 @@ impl ComponentScratch {
         Ok(gate)
     }
 
+    // verus-boundary 99dd5f5d771c630a722d30fa8d1ba939f5c473862716c5f25e34ad6d2ea44ff0 Supply the shared lock and emptiness observation to allow_claim before writing the marker and inheritable descriptor.
     pub(crate) fn claim(
         root: PathBuf,
         business: &'static str,
         gate: File,
         path: &Path,
     ) -> io::Result<Self> {
-        if path.parent() != Some(root.join(business).as_path()) || !generated_name(path) {
-            return Err(io::Error::other("unexpected native scratch path"));
-        }
-        let lease = physical_directory(path)?;
-        lease.lock_shared()?;
-        if fs::read_dir(path)?.next().is_some() {
-            return Err(io::Error::other("native scratch directory is not empty"));
-        }
+        let lease = allow_claim(
+            path.parent() == Some(root.join(business).as_path()),
+            generated_name(path),
+            || {
+                let lease = physical_directory(path)?;
+                lease.lock_shared()?;
+                Ok(fs::read_dir(path)?.next().is_none().then_some(lease))
+            },
+            io::Error::other("unexpected native scratch path"),
+            io::Error::other("native scratch directory is not empty"),
+        )?;
         use std::io::Write;
         File::create_new(path.join(OWNER))?.write_all(identity(&lease.metadata()?).as_bytes())?;
         gate.unlock()?;
@@ -560,6 +749,7 @@ impl ComponentScratch {
         })
     }
 
+    // verus-boundary 898a4d3f9de8b92657c8843cf571a52be15c6eb7e2727f64931758fda9ae100f Refresh lease mtime and supply locked stderr to record_failure.
     pub(crate) fn retain(self, path: &Path, status: u8) -> u8 {
         record_failure(
             status,
@@ -569,42 +759,47 @@ impl ComponentScratch {
         )
     }
 
+    // verus-boundary 3dd21e4041a808742368b657256bd2bf3e22108fbaec590b6adbd1d16ba5719c Hold the gate and exclusive descriptor while release_checked checks the observed identity and invokes removal.
     pub(crate) fn release(self, path: &Path, remove: impl FnOnce() -> u8) -> io::Result<u8> {
         self.gate.lock()?;
         let held = identity(&self.lease.metadata()?);
         drop(self.lease);
         let protected = tracked(&self.root, OsStr::new("git"), self.business)?;
-        let Some(exclusive) = disposable(path, &protected, None)? else {
-            return Ok(0);
-        };
-        if identity(&exclusive.metadata()?) != held {
-            return Err(io::Error::other("native scratch was replaced"));
-        }
-        Ok(remove())
+        let exclusive = disposable(path, &protected, None)?;
+        let same = exclusive
+            .as_ref()
+            .map(|file| file.metadata().map(|m| identity(&m) == held))
+            .transpose();
+        release_checked(
+            same,
+            io::Error::other("native scratch was replaced"),
+            remove,
+        )
     }
 }
 
 /// Report a failure to refresh the retained directory without losing the child outcome.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 633254e16fee32fec096f1a6f8cb969cb61d6e0641ab4a61299512bc6d62ec7a Supply the filesystem timestamp result and stderr writer to reported_exit.
 pub fn record_failure(
     exit: u8,
     scratch: &Path,
     modified: io::Result<()>,
     diagnostics: &mut impl io::Write,
 ) -> u8 {
-    if let Err(error) = modified {
+    reported_exit(exit, modified, |error| {
         let _ = writeln!(
             diagnostics,
             "could not refresh native scratch {}: {error}",
             scratch.display()
         );
-    }
-    exit
+    })
 }
 
 /// Run the host's native program with its private scratch path in CHRONO_NATIVE_SCRATCH.
 /// The child inherits the shared lock even if its bootstrap parent is interrupted.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary dc75967a5ee339ba747598793df16682783d6ea169bf282e9a5337fe2df1a16b Create the native child with an inherited lease and pass its Unix status and cleanup operations to after_child.
 pub fn run(root: &Path, program: &OsStr, args: &[OsString], git: &OsStr) -> io::Result<u8> {
     let (business, gate) = directory(root, BUSINESS, true)?;
     let scratch = tempfile::Builder::new()
@@ -631,36 +826,49 @@ pub fn run(root: &Path, program: &OsStr, args: &[OsString], git: &OsStr) -> io::
     }
     let status = cmd.status()?;
     drop(cmd);
-    if let NativeOutcome::Retain(exit) = native_outcome(status.code(), status.signal()) {
-        return Ok(record_failure(
-            exit,
-            &scratch,
-            lease.set_modified(SystemTime::now()),
-            &mut io::stderr().lock(),
-        ));
-    }
-    drop(lease);
-    gate.lock()?;
-    if scratch.exists() {
-        dispose(&scratch, &tracked(root, git, BUSINESS)?, None)?;
-    }
-    Ok(0)
+    after_child(
+        status.code(),
+        status.signal(),
+        lease,
+        |lease, exit| {
+            record_failure(
+                exit,
+                &scratch,
+                lease.set_modified(SystemTime::now()),
+                &mut io::stderr().lock(),
+            );
+        },
+        |lease| {
+            drop(lease);
+            gate.lock()?;
+            if scratch.exists() {
+                dispose(&scratch, &tracked(root, git, BUSINESS)?, None)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Sweep this host's dedicated native build area from the host's periodic maintenance.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2dfae44b9bc395022bf99f33fd64f9186678702a336396c52d526764af2f7aff Supply the OS maintenance lock, directory lookup and Git-protected sweep to maintain_checked.
 pub fn maintain(root: &Path, seconds: u64, git: &OsStr) -> io::Result<usize> {
-    if seconds == 0 {
-        return Err(io::Error::other("retention must be positive"));
-    }
-    let _machine = maintenance_lock()?;
-    let (business, _gate) = match directory(root, BUSINESS, false) {
-        Ok(value) => value,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
-    };
-    let tracked = tracked(root, git, BUSINESS)?;
-    sweep_marked(&business, &tracked, seconds)
+    maintain_checked(
+        seconds,
+        io::Error::other("retention must be positive"),
+        || {
+            let machine = maintenance_lock()?;
+            match directory(root, BUSINESS, false) {
+                Ok((business, gate)) => Ok(Some((machine, business, gate))),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        },
+        |(_machine, business, _gate), seconds| {
+            let tracked = tracked(root, git, BUSINESS)?;
+            sweep_marked(&business, &tracked, seconds)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
