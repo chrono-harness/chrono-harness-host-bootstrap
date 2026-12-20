@@ -1650,3 +1650,60 @@ fn development_check_observes_only_the_selected_git_revisions() {
         );
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn runner_paths_reject_parent_components_before_filesystem_access() {
+    use chrono_host_bootstrap::files::{checked_path, relative_path};
+    use std::os::unix::fs::symlink;
+    for invalid in ["", ".", "./x", "/", "/x", "..", "../a", "a/..", "a//../b", "a\\b", "a\0", "\n", "x\r"] {
+        assert!(relative_path(invalid).is_err(), "{invalid:?}");
+    }
+    for valid in ["a", "a/", "...", "..x", ".a", "a/./b", "a//b", "a/b..", "abc/..d"] {
+        assert_eq!(relative_path(valid), Ok(()), "{valid}");
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    symlink("missing", root.join("link")).unwrap();
+    assert_eq!(checked_path(root, "a//./b").unwrap(), root.join("a/b"));
+    assert!(checked_path(root, "link/data").unwrap_err().contains("symlink"));
+    assert!(checked_path(root, "link/..").unwrap_err().contains("invalid relative"));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn executable_resolution_uses_the_first_file_or_an_explicit_path() {
+    use chrono_host_bootstrap::files::{file_identity, identity, resolve_program, sha256};
+    use std::{fs, os::unix::fs::symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for dir in ["first", "second"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("tool"), dir).unwrap();
+    }
+    let find = |name| resolve_program(root, name, Some("absent:first:second"));
+    let first = root.join("first/tool");
+    assert_eq!(find("tool").unwrap(), first);
+    assert_eq!(find("second/tool").unwrap(), root.join("second/tool"));
+    assert!(find("absent/tool").is_err());
+    assert!(find("missing").is_err());
+    assert_eq!(file_identity(&first).unwrap(), (sha256(b"first"), 5));
+    let link = root.join("alias");
+    symlink(&first, &link).unwrap();
+    assert!(identity(&link).is_err());
+    assert!(identity(&first).is_ok());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn copying_stops_on_write_failure_and_counts_each_short_write_once() {
+    use chrono_host_bootstrap::files::{copy_hashed, sha256};
+    let data = vec![42u8; 65537];
+    let mut complete = Vec::new();
+    assert_eq!(copy_hashed(&data[..], &mut complete).unwrap(), (sha256(&data), 65537));
+    assert_eq!(complete, data);
+    let mut short = [0u8; 5];
+    assert!(copy_hashed(&data[..], &mut short[..]).is_err());
+    assert_eq!(short, [42; 5]);
+    assert_eq!(copy_hashed(&[][..], std::io::sink()).unwrap(), (sha256(b""), 0));
+}
