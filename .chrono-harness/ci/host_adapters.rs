@@ -116,9 +116,9 @@ pub fn first_install_launchers() -> (&'static str, &'static str) {
 }
 
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
-    ensures accepted == (digest@ == "871e0b49d94ee63db3112da38ec9d5daab7807aa3cf8a9290d1f314b4514d441"@),
+    ensures accepted == (digest@ == "bfc4b43f7094ad233956e37a96eba707716c89a8e23f31a05344d76e192f238c"@),
 {
-    *digest == "871e0b49d94ee63db3112da38ec9d5daab7807aa3cf8a9290d1f314b4514d441".to_string()
+    *digest == "bfc4b43f7094ad233956e37a96eba707716c89a8e23f31a05344d76e192f238c".to_string()
 }
 
 /// Both deployed files are inputs to this proof compilation and its native test.
