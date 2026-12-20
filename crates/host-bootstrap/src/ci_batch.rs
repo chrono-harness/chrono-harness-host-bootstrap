@@ -2,6 +2,60 @@
 use vstd::prelude::*;
 
 verus! {
+pub fn expand_link<T>(first:bool,target:T,suffix:T) -> (out:Option<(T,T)>)
+    ensures out==if first {Some((target,suffix))} else {None},
+{
+    if first {Some((target,suffix))} else {None}
+}
+
+pub fn refresh_asset(output:&mut Vec<u8>,through_url:&[u8],prefix:&[u8],asset:Option<&[u8]>,id:&[u8]) -> (done:bool)
+    ensures done==(asset.is_some() && forall|i:int| 0<=i<asset.unwrap().len() ==>
+        asset.unwrap()@[i]!=63 && asset.unwrap()@[i]!=35),
+        final(output)@==if done {old(output)@+through_url@+b"?request="@+id@}
+            else {old(output)@+prefix@},
+{
+    if let Some(path)=asset {
+        if plain_asset(path) {
+            output.extend_from_slice(through_url);
+            output.extend_from_slice(b"?request=");
+            output.extend_from_slice(id);
+            return true;
+        }
+    }
+    output.extend_from_slice(prefix);
+    false
+}
+
+pub fn tool_target<T,E,F:FnOnce()->Result<T,E>>(fixed:Option<T>,lookup:F) -> (out:Result<T,E>)
+    requires lookup.requires(()),
+    ensures match fixed {
+        Some(path)=>out==Ok(path),
+        None=>lookup.ensures((),out),
+    },
+{
+    match fixed {Some(path)=>Ok(path),None=>lookup()}
+}
+
+pub fn install_batch<T,E,R,I>(rust:bool,sdk:R,install:I)->(out:Result<Option<T>,E>)
+    where R:FnOnce()->Result<T,E>,I:FnOnce()->Result<(),E>,
+    requires sdk.requires(()),install.requires(()),
+    ensures match out {
+        Ok(Some(tools))=>rust && sdk.ensures((),Ok::<T,E>(tools)) && install.ensures((),Ok::<(),E>(())),
+        Ok(None)=> !rust && install.ensures((),Ok::<(),E>(())),
+        Err(e)=>(rust && sdk.ensures((),Err::<T,E>(e))) || (install.ensures((),Err::<(),E>(e))
+            && (!rust || exists|t:T| #[trigger] sdk.ensures((),Ok::<T,E>(t)))),
+    },
+{
+    let tools=if rust {
+        let t=sdk()?;
+        assert(sdk.ensures((),Ok::<T,E>(t)));
+        Some(t)
+    } else {None};
+    install()?;
+    Ok(tools)
+}
+
+
 #[verifier::prophetic]
 pub open spec fn outside<T,E,F:Fn(usize)->Result<(T,bool),E>>(observe:F,i:usize) -> bool {
     exists|path:T| #[trigger] observe.ensures((i,),Ok::<(T,bool),E>((path,false)))
@@ -260,9 +314,7 @@ pub use native::install;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{
-        Component as ComponentSource, Failure, Link, Storage, binding, install_rust, plain_asset,
-    };
+    use super::{Component as ComponentSource, Failure, Link, Storage, binding, install_rust};
     use crate::{
         template::{command_path_end, component_path, with_ci_manager},
         verified_bindings::native_policy::shell_exit,
@@ -320,6 +372,7 @@ mod native {
 
     // Expand each existing symbolic link before traversing subsequent components,
     // including .. following a link. Absent suffixes still select a storage path.
+    // verus-boundary 677f88f6fb87dc5fd855015796d4b1cbd85d06ab54c03d4431c4cec13387f5b8 Read native path components and symlink targets, passing the active expansion set and deferred suffix to expand_link.
     fn resolved(path: &Path, checkout: &Path) -> io::Result<PathBuf> {
         let mut current = checkout.to_owned();
         let mut remaining = VecDeque::from([(path.to_owned(), None)]);
@@ -339,13 +392,17 @@ mod native {
                     Component::Normal(name) => {
                         let next = current.join(name);
                         if let Ok(target) = fs::read_link(&next) {
-                            if !expanding.insert(next.clone()) {
+                            let Some((target, suffix)) = super::expand_link(
+                                expanding.insert(next.clone()),
+                                target,
+                                parts.as_path().to_owned(),
+                            ) else {
                                 return Err(io::Error::other(format!(
                                     "too many symbolic links: {}",
                                     next.display()
                                 )));
-                            }
-                            remaining.push_front((parts.as_path().to_owned(), Some(next)));
+                            };
+                            remaining.push_front((suffix, Some(next)));
                             remaining.push_front((target, None));
                             break;
                         }
@@ -378,6 +435,7 @@ mod native {
     }
 
     // The caller's public hosted recipe refreshes organization release redirects only.
+    // verus-boundary aa81f54e77823b5a50324666e151117bb4ae3b274ad4d2fddde54606d14212b2 Find native line, URL, quote and release path slices and supply each matched candidate to refresh_asset.
     fn fresh_recipe(source: &[u8], id: &[u8]) -> Vec<u8> {
         const PREFIX: &[u8] = b"url = \"https://github.com/chrono-harness/";
         const DOWNLOAD: &[u8] = b"/releases/download/";
@@ -395,16 +453,11 @@ mod native {
                     .windows(DOWNLOAD.len())
                     .rposition(|bytes| bytes == DOWNLOAD)
                     .map(|offset| &url[offset + DOWNLOAD.len()..]);
-                if matched.is_some_and(plain_asset) {
-                    out.extend_from_slice(&line[..end]);
-                    out.extend_from_slice(b"?request=");
-                    out.extend_from_slice(id);
+                if super::refresh_asset(&mut out, &line[..end], &line[..after], matched, id) {
                     line = &line[end..];
                     break;
-                } else {
-                    out.extend_from_slice(&line[..after]);
-                    line = &line[after..];
                 }
+                line = &line[after..];
             }
             out.extend_from_slice(line);
         }
@@ -438,6 +491,7 @@ mod native {
         Ok(OsString::from_vec(path))
     }
 
+    // verus-boundary 4088c12aa589cd43dc0a324889f178b9f2bb8341f46f5a3a33fa3f829b428c2b Resolve OS variables and run native mise and link operations through component, executable, install_batch, tool_target and binding.
     fn batch(
         request: &Request,
         checkout: &Path,
@@ -525,36 +579,44 @@ mod native {
             }
             cmd
         };
-        if rust {
-            child(manager_command(checkout).args(["install", "rust"]), false)?;
-            let cargo = child(
-                manager_command(checkout).args(["exec", "--", "rustup", "which", "cargo"]),
-                true,
-            )?;
-            let cargo_bytes = cargo.as_bytes();
-            let directory_end = cargo_bytes
-                .iter()
-                .rposition(|b| *b == b'/')
-                .unwrap_or(cargo_bytes.len());
-            let rustc = with_suffix(
-                OsString::from_vec(cargo_bytes[..directory_end].to_vec()),
-                "/rustc",
-            )
-            .into_os_string();
+        let sdk = super::install_batch(
+            rust,
+            || {
+                child(manager_command(checkout).args(["install", "rust"]), false)?;
+                let cargo = child(
+                    manager_command(checkout).args(["exec", "--", "rustup", "which", "cargo"]),
+                    true,
+                )?;
+                let cargo_bytes = cargo.as_bytes();
+                let directory_end = cargo_bytes
+                    .iter()
+                    .rposition(|b| *b == b'/')
+                    .unwrap_or(cargo_bytes.len());
+                let rustc = with_suffix(
+                    OsString::from_vec(cargo_bytes[..directory_end].to_vec()),
+                    "/rustc",
+                )
+                .into_os_string();
+                Ok((cargo, rustc))
+            },
+            || {
+                child(
+                    manager_command(directory).arg("install").args(fallback),
+                    false,
+                )
+                .map(|_| ())
+            },
+        )?;
+        if let Some((cargo, rustc)) = sdk {
             tools.push(("cargo", Some(cargo)));
             tools.push(("rustc", Some(rustc)));
         }
-        child(
-            manager_command(directory).arg("install").args(fallback),
-            false,
-        )?;
         let bin = checkout.join(".chrono-harness/bin");
         fs::create_dir_all(&bin)?;
         for (name, fixed) in tools {
-            let target = match fixed {
-                Some(p) => p,
-                None => child(manager_command(directory).args(["which", name]), true)?,
-            };
+            let target = super::tool_target(fixed, || {
+                child(manager_command(directory).args(["which", name]), true)
+            })?;
             let link = bin.join(name);
             let old = fs::read_link(&link).ok();
             match binding(

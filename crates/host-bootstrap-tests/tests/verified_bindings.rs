@@ -70,6 +70,28 @@ fn selection_requires_all_registered_profiles(selected: &Vec<String>, declared: 
 }
 
 
+    fn command_failures_block_stage_and_log_execution() {
+        use policy::cargo_commands::*;
+        let ok=|| -> (r:Result<(),u8>) ensures r==Ok(()) { Ok(()) };
+        let denied=|| -> (r:Result<(),u8>) ensures r==Err(3u8) { Err(3u8) };
+        let absent=|| -> (code:u8) ensures code==4u8 { 4u8 };
+        let missing=begin_mode(true,false,ok,||Ok(true),absent);
+        let rejected=begin_mode(true,true,denied,||Ok(true),||4u8);
+        let blocked=with_log(false,||5u8);
+        assert(missing==Err::<bool,u8>(4));
+        assert(rejected==Err::<bool,u8>(3));
+        assert(blocked==Err::<u8,&str>("chrono-diagnostics did not open the CLI log"));
+        let plan=build_steps(2,true);
+        assert(plan.len()==6 && plan@[3]==BuildStep::Install(0) && plan@[4]==BuildStep::Install(1));
+        assert(plan@[5] is Stage);
+        let selection=log_host(4,"host","install");
+        assert(selection==Some((0usize,"install")));
+        proof {reveal_strlit("verify");reveal_strlit("install");}
+        let verification=|| -> (r:Result<u8,u8>) ensures r==Err(2u8) { Err(2u8) };
+        let failed=shared_command("verify",||Ok(1u8),verification,||3u8);
+        assert(failed==Err::<u8,u8>(2));
+    }
+
     fn cargo_root_collection_and_replay_have_distinct_entry_points() {
         use policy::cargo_commands::cargo_command;
         let report = cargo_command("collect-cargo-proof");

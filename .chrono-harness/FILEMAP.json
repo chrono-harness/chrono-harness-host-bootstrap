@@ -2503,6 +2503,7 @@
   "execution_plans": {
     "test:host-bootstrap-tests": {
       "operations": [
+        "validate.rust-contracts",
         "verify.bootstrap-bindings",
         "verify.native-exit",
         "verify.bootstrap-bindings-tests",

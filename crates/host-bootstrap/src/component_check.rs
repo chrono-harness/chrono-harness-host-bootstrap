@@ -3,6 +3,80 @@ use super::artifact_identity::equal_bytes;
 use vstd::prelude::*;
 
 verus! {
+pub fn render_token(output:&mut Vec<u8>,token:&[u8],name:&[u8],line:&[u8]) -> (used:usize)
+    requires token.len()>0,
+    ensures ({
+        let before=old(output)@;
+        let field=token@;
+        if field==seq![b'%',b's'] || field==seq![b'%',b'1',b'$',b's'] {
+            used==token.len() && final(output)@==before+name@
+        } else if field==seq![b'%',b'd'] || field==seq![b'%',b'2',b'$',b'd'] {
+            used==token.len() && final(output)@==before+line@
+        } else {
+            used==1 || (field==seq![b'%',b'%'] && used==2)
+        }
+    }),
+    token@==seq![b'%',b'%'] ==> used==2 && final(output)@==old(output)@.push(37),
+    used==1 ==> final(output)@==old(output)@.push(token@[0]),
+{
+    match diagnostic_field(token) {
+        Field::Name=>output.extend_from_slice(name),
+        Field::Line=>output.extend_from_slice(line),
+        Field::Percent=>output.push(b'%'),
+        Field::Literal=>{output.push(token[0]);return 1;},
+    }
+    token.len()
+}
+
+pub fn consumer_check<F:FnOnce()->u8,G:FnOnce()->u8>(test:u8,tee:u8,separate:bool,runner:F,search:G)
+    -> (out:u8)
+    requires runner.requires(()),search.requires(()),
+    ensures if tee!=0 {out==tee} else if test!=0 {out==test}
+        else if separate {runner.ensures((),out)} else {search.ensures((),out)},
+{
+    let status=pipeline_exit(test,tee);
+    if status!=0 {return status;}
+    if separate {runner()} else {search()}
+}
+
+pub fn cleanup_guard<T,R:FnOnce(T,u8)->u8,D:FnOnce(T)->u8>(guard:T,signal:i32,retain:R,remove:D) -> (out:u8)
+    requires forall|s:u8| retain.requires((guard,s)), remove.requires((guard,)),
+    ensures if signal==0 {remove.ensures((guard,),out)}
+        else {exists|s:u8| s!=0 && #[trigger] retain.ensures((guard,s),out)
+            && (1<=signal<=127 ==> s as int==128+signal as int)},
+{
+    if signal!=0 {
+        let status=stop_after_wait(0,signal);
+        let result=retain(guard,status);
+        assert(retain.ensures((guard,status),result));
+        return result;
+    }
+    remove(guard)
+}
+
+pub fn protect_directory<T,E,F:FnOnce(E)->u8>(slot:&mut Option<T>,claim:Result<T,E>,report:F) -> (out:u8)
+    requires forall|e:E| report.requires((e,)),
+    ensures match claim {
+        Ok(t)=>*final(slot)==Some(t) && out==0,
+        Err(e)=>*final(slot)==*old(slot) && report.ensures((e,),out),
+    },
+{
+    match claim {Ok(guard)=>{*slot=Some(guard);0},Err(e)=>report(e)}
+}
+
+pub fn dispatch_mode(selected:Mode,temporary:bool,separate:bool,inner:bool,arguments:usize,split:bool)
+    -> (out:Result<Mode,bool>)
+    ensures out==if !inner && arguments>0 && split {Err(true)}
+        else if inner {if separate && !temporary && selected is Native {Ok(selected)} else {Err(false)}}
+        else if selected is Usage || ((temporary || separate) && selected is Native) {Err(false)}
+        else {Ok(selected)},
+{
+    if !inner && arguments>0 && split {return Err(true);}
+    if !accepts_mode(selected,temporary,separate,inner) {return Err(false);}
+    Ok(selected)
+}
+
+
 pub fn valid_packages<F:Fn(usize)->bool>(count:Option<usize>,validate:F) -> (ok:bool)
     requires forall|i:usize| count.is_some() && i<count.unwrap() ==> validate.requires((i,)),
     ensures ok ==> count.is_some() && forall|j:usize| j<count.unwrap() ==> validate.ensures((j,),true),
@@ -866,33 +940,24 @@ pub mod command {
     }
 
     // Render translated bytes once. Program names are opaque, including percent signs.
+    // verus-boundary 9946c4a74c45b48440c502ff13534d83f3fc67a00f6926f6240c2369b64fafb3 Parse native translated OsStr bytes and provide each token to render_token with the opaque program name and decimal line.
     fn translated(format: &OsStr, name: &OsStr, line: usize) -> Vec<u8> {
-        use super::{Field, diagnostic_field};
         let mut bytes = format.as_bytes();
         let mut output = Vec::new();
-        while let Some((&byte, rest)) = bytes.split_first() {
+        let number = line.to_string();
+        while !bytes.is_empty() {
             let len = match bytes {
                 [b'%', b'1' | b'2', b'$', _, ..] => 4,
                 [b'%', _, ..] => 2,
-                _ => 0,
+                _ => 1,
             };
-            if len > 0 {
-                let token = &bytes[..len];
-                match diagnostic_field(token) {
-                    Field::Name => output.extend_from_slice(name.as_bytes()),
-                    Field::Line => output.extend_from_slice(line.to_string().as_bytes()),
-                    Field::Percent => output.push(b'%'),
-                    Field::Literal => {
-                        output.push(byte);
-                        bytes = rest;
-                        continue;
-                    }
-                }
-                bytes = &bytes[len..];
-            } else {
-                output.push(byte);
-                bytes = rest;
-            }
+            let used = super::render_token(
+                &mut output,
+                &bytes[..len],
+                name.as_bytes(),
+                number.as_bytes(),
+            );
+            bytes = &bytes[used..];
         }
         output
     }
@@ -1318,6 +1383,7 @@ pub mod command {
             }
         }
 
+        // verus-boundary a5aa285c774b857d0923929daf917caf5dc50b850e783239d2fdfe1d3e2f39de Set up native Cargo test arguments and pipe handles, sending both child statuses and the runner or grep commands to consumer_check.
         fn test(&mut self) -> u8 {
             let recipe = self.recipe;
             let site = Site(self.entry, recipe.lines.test);
@@ -1474,41 +1540,45 @@ pub mod command {
             }
             let test_status = cargo.map_or_else(|code| code, |(_, status)| status_code(status));
             let tee_status = tee.map_or_else(|code| code, |(_, status)| status_code(status));
-            let result = super::pipeline_exit(test_status, tee_status);
-            if result != 0 {
-                return result;
-            }
-            if self.separate_targets() {
-                return Site(self.entry, consumers.grep_line).run(
-                    self.child("cargo")
-                        .args(["run", "--quiet", "--locked", "--manifest-path"])
-                        .arg(&recipe.product)
-                        .arg("--target-dir")
-                        .arg(self.scratch.join("product"))
-                        .args(["--example", "required_consumers", "--"])
-                        .arg(log)
-                        .args(&consumers.required),
-                );
-            }
-            for name in &consumers.required {
-                let found = Site(self.entry, consumers.grep_line).foreground(
-                    self.child("grep")
-                        .arg("-Fxq")
-                        .arg(format!("test {name} ... ok"))
-                        .arg(&log),
-                    self.bash3,
-                    || {
-                        (
-                            consumers.grep_line.saturating_sub(1),
-                            r#"grep -Fxq "test $consumer ... ok" "$scratch/tests.log""#.to_owned(),
-                        )
-                    },
-                );
-                if super::consumer_exit(found) != 0 {
-                    return coverage(&format!("{}: {name}", consumers.failure));
-                }
-            }
-            0
+            super::consumer_check(
+                test_status,
+                tee_status,
+                self.separate_targets(),
+                || {
+                    Site(self.entry, consumers.grep_line).run(
+                        self.child("cargo")
+                            .args(["run", "--quiet", "--locked", "--manifest-path"])
+                            .arg(&recipe.product)
+                            .arg("--target-dir")
+                            .arg(self.scratch.join("product"))
+                            .args(["--example", "required_consumers", "--"])
+                            .arg(&log)
+                            .args(&consumers.required),
+                    )
+                },
+                || {
+                    for name in &consumers.required {
+                        let found = Site(self.entry, consumers.grep_line).foreground(
+                            self.child("grep")
+                                .arg("-Fxq")
+                                .arg(format!("test {name} ... ok"))
+                                .arg(&log),
+                            self.bash3,
+                            || {
+                                (
+                                    consumers.grep_line.saturating_sub(1),
+                                    r#"grep -Fxq "test $consumer ... ok" "$scratch/tests.log""#
+                                        .to_owned(),
+                                )
+                            },
+                        );
+                        if super::consumer_exit(found) != 0 {
+                            return coverage(&format!("{}: {name}", consumers.failure));
+                        }
+                    }
+                    0
+                },
+            )
         }
 
         // verus-boundary b7cae45ee7d3aa10ad0661bcf3a0d6fc6f366aca1a9071d10527bb08e2361bcc Observe compiler-output status and child signals for selection_output and normalize OS bytes with command_path_end and shell_bytes.
@@ -1561,6 +1631,7 @@ pub mod command {
     }
 
     impl Operations<super::FixtureStep> for Fixture<'_, '_> {
+        // verus-boundary 8300bc960a0beb24e19720464c272e0331c8d4fb48452964d7b00386fb9eda71 Run the selected fixture_steps command, using capture_result for runner JSON and stop_after_wait for pending signals.
         fn apply(&mut self, step: super::FixtureStep) -> u8 {
             use super::FixtureStep::*;
             let native = &mut self.native;
@@ -1610,8 +1681,14 @@ pub mod command {
                         .stderr(Stdio::inherit())
                         .output();
                     let mut bytes = match output {
-                        Ok(out) if out.status.success() => out.stdout,
-                        Ok(out) => return status_code(out.status),
+                        Ok(out) => match super::capture_result(
+                            out.status.success(),
+                            status_code(out.status),
+                            out.stdout,
+                        ) {
+                            Ok(bytes) => bytes,
+                            Err(code) => return code,
+                        },
                         Err(error) => {
                             return Site(native.entry, self.lines.encode)
                                 .launch_error(OsStr::new("jq"), error);
@@ -1772,6 +1849,7 @@ pub mod command {
     }
 
     impl Operations<super::DirectoryStep> for Directory<'_> {
+        // verus-boundary eff1276297078b29656900f8b95798c59e502e3bbef0e9902bed35312df2d742 Run one temporary directory effect, passing the pending signal and native guard to cleanup_guard before releasing or retaining.
         fn apply(&mut self, step: super::DirectoryStep) -> u8 {
             use super::DirectoryStep::*;
             match step {
@@ -1787,43 +1865,54 @@ pub mod command {
                 Remove => {
                     let guard = self.protection.take().unwrap();
                     let signal = PENDING.load(Ordering::Relaxed);
-                    if signal != 0 {
-                        return guard.retain(&self.scratch, super::stop_after_wait(0, signal));
-                    }
-                    guard
-                        .release(&self.scratch, || {
-                            let target = nonempty("CARGO_TARGET_DIR")
-                                .unwrap_or_else(|| self.scratch.join("cargo").into_os_string());
-                            Site(
-                                self.entry,
-                                super::trap_line(self.bash3, self.temporary.cleanup_line),
-                            )
-                            .foreground(
-                                Command::new("rm")
-                                    .envs(self.test_git.iter().map(|p| ("CHRONO_TEST_GIT", p)))
-                                    .args(["-rf", "--"])
-                                    .arg(&self.scratch)
-                                    .env("TMPDIR", &self.scratch)
-                                    .env("CARGO_TARGET_DIR", target),
-                                Some(self.bash3),
-                                || {
-                                    let last = self.recipe.proofs.last().map_or_else(
-                                        || source_check(self.recipe),
-                                        |proof| proof.signal_command.clone(),
-                                    );
-                                    (self.temporary.cleanup_line, last)
-                                },
-                            )
-                        })
-                        .unwrap_or_else(|e| {
-                            Site(self.entry, self.temporary.cleanup_line).report(1, e)
-                        })
+                    super::cleanup_guard(
+                        guard,
+                        signal,
+                        |guard, code| guard.retain(&self.scratch, code),
+                        |guard| {
+                            guard
+                                .release(&self.scratch, || {
+                                    let target =
+                                        nonempty("CARGO_TARGET_DIR").unwrap_or_else(|| {
+                                            self.scratch.join("cargo").into_os_string()
+                                        });
+                                    Site(
+                                        self.entry,
+                                        super::trap_line(self.bash3, self.temporary.cleanup_line),
+                                    )
+                                    .foreground(
+                                        Command::new("rm")
+                                            .envs(
+                                                self.test_git
+                                                    .iter()
+                                                    .map(|p| ("CHRONO_TEST_GIT", p)),
+                                            )
+                                            .args(["-rf", "--"])
+                                            .arg(&self.scratch)
+                                            .env("TMPDIR", &self.scratch)
+                                            .env("CARGO_TARGET_DIR", target),
+                                        Some(self.bash3),
+                                        || {
+                                            let last = self.recipe.proofs.last().map_or_else(
+                                                || source_check(self.recipe),
+                                                |proof| proof.signal_command.clone(),
+                                            );
+                                            (self.temporary.cleanup_line, last)
+                                        },
+                                    )
+                                })
+                                .unwrap_or_else(|e| {
+                                    Site(self.entry, self.temporary.cleanup_line).report(1, e)
+                                })
+                        },
+                    )
                 }
             }
         }
     }
 
     impl Directory<'_> {
+        // verus-boundary 1ce2bb7a397118647223db287bb9ceb9f08802ea5c40b939f3014bc0dbf62beb Create the native scratch directory and feed its claim and error reporter to protect_directory.
         fn create(&mut self) -> u8 {
             let Self {
                 recipe,
@@ -1865,13 +1954,11 @@ pub mod command {
             };
             bytes.truncate(crate::template::command_path_end(&bytes));
             self.scratch = PathBuf::from(OsString::from_vec(bytes));
-            match ComponentScratch::claim(cwd, business, gate, &self.scratch) {
-                Ok(guard) => {
-                    self.protection = Some(guard);
-                    0
-                }
-                Err(error) => Site(entry, recipe.lines.scratch).report(1, error),
-            }
+            super::protect_directory(
+                &mut self.protection,
+                ComponentScratch::claim(cwd, business, gate, &self.scratch),
+                |error| Site(entry, recipe.lines.scratch).report(1, error),
+            )
         }
     }
 
@@ -2397,6 +2484,7 @@ pub mod command {
         }
     }
 
+    // verus-boundary c282b4c4d7d3cb07eb43f1a4b850ee316d7dc52fd975236a6abb7c5ea0ee42a4 Decode the OS arguments and managed recipe, dispatching the selected native or split plan through dispatch_mode and in_temporary_directory.
     pub fn run(
         inner: bool,
         name: &OsStr,
@@ -2462,20 +2550,33 @@ pub mod command {
             );
             return 1;
         }
-        if !inner && !args.is_empty() {
-            if let Some(Managed::Split(plan)) = &recipe.managed {
-                return managed::split(&recipe, plan, entry, bash_major, args);
-            }
-        }
-        if !super::accepts_mode(
+        let split = match &recipe.managed {
+            Some(Managed::Split(plan)) => Some(plan),
+            _ => None,
+        };
+        let selected = match super::dispatch_mode(
             selected,
             recipe.temporary.is_some(),
             recipe.inner.is_some(),
             inner,
+            args.len(),
+            split.is_some(),
         ) {
-            eprintln!("usage: ./check.sh [--native]");
-            return 2;
-        }
+            Ok(mode) => mode,
+            Err(true) => {
+                return managed::split(
+                    &recipe,
+                    split.expect("selected split plan"),
+                    entry,
+                    bash_major,
+                    args,
+                );
+            }
+            Err(false) => {
+                eprintln!("usage: ./check.sh [--native]");
+                return 2;
+            }
+        };
         match selected {
             Mode::Local => execute(
                 &local_steps(),
