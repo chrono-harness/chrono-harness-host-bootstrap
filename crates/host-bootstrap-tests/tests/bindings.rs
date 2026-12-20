@@ -1171,3 +1171,58 @@ fn cargo_collection_failures_stop_before_later_identity_reads() {
     assert!(archive_artifact(true, true, false, true, 4).is_err());
     assert!(archive_artifact(true, true, true, true, 4).is_ok());
 }
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn recovery_retries_only_a_rejected_fresh_library_once_and_keeps_original_errors() {
+    use chrono_host_bootstrap::proved_build::*;
+    assert_eq!(retry_allowed(false, true, "new".into()), Err("new".into()));
+    assert_eq!(
+        retry_allowed(true, false, "used".into()),
+        Err("used".into())
+    );
+    assert_eq!(
+        retry_allowed(true, true, "cache".into()),
+        Ok("cache".into())
+    );
+    assert_eq!(retry_once(17, |_| panic!(), |code| code), Err(17));
+    assert_eq!(
+        retry_once(
+            0,
+            |allowed| {
+                assert!(!allowed);
+                Err(4)
+            },
+            |_| panic!()
+        ),
+        Err(4)
+    );
+    assert_eq!(
+        retained_result(Err(("build".into(), Some(3))), Err("disk".into()), "dir"),
+        Err((
+            "build; original retention failed: disk; preserve dir".into(),
+            Some(3)
+        ))
+    );
+    assert_eq!(
+        retained_result(Ok(()), Err("disk".into()), "dir"),
+        Err(("disk".into(), None))
+    );
+    assert_eq!(
+        retained_result(Err(("build".into(), Some(5))), Ok(()), "dir"),
+        Err(("build; original: dir".into(), Some(5)))
+    );
+}
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn final_binary_needs_a_bound_matching_compiler_output() {
+    use chrono_host_bootstrap::proved_build::*;
+    assert_eq!(count_output(4095), Ok(4096));
+    assert!(count_output(4096).is_err());
+    assert!(count_output(usize::MAX).is_err());
+    assert_eq!(bind_output(false, false, || panic!()), Ok::<_, u8>(false));
+    assert_eq!(bind_output(true, false, || panic!()), Ok::<_, u8>(true));
+    assert_eq!(bind_output(true, true, || Err(3)), Err(3));
+    assert_eq!(bind_output(false, true, || Ok(())), Ok::<_, u8>(true));
+    assert!(final_original(false).is_err());
+    assert!(final_original(true).is_ok());
+}
