@@ -1549,6 +1549,135 @@ fn batch_rejects_cycles_and_never_publishes_links_after_an_install_error() {
 }
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn missing_program_diagnostics_keep_the_original_shell_status() {
+    use policy::component_check::*;
+    for legacy in [true, false] {
+        assert_eq!(
+            command_diagnostic(
+                legacy,
+                true,
+                true,
+                |code| assert_eq!(code, 127),
+                |_| panic!()
+            ),
+            127
+        );
+    }
+    for (legacy, missing, expected) in [
+        (true, true, 1),
+        (true, false, 1),
+        (false, true, 127),
+        (false, false, 126),
+    ] {
+        assert_eq!(
+            command_diagnostic(
+                legacy,
+                missing,
+                false,
+                |_| panic!(),
+                |code| assert_eq!(code, expected)
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_rejects_missing_binary_and_only_reports_failed_proofs() {
+    use policy::component_check::*;
+    for (selected, executable, message) in [
+        (false, true, "native release entry was not identified"),
+        (true, false, "native release executable is missing"),
+    ] {
+        assert_eq!(
+            export_binary(
+                selected,
+                executable,
+                || panic!(),
+                |msg| assert_eq!(msg, message)
+            ),
+            1
+        );
+    }
+    let called = std::cell::Cell::new(false);
+    assert_eq!(
+        export_binary(true, true, || called.set(true), |_| panic!()),
+        0
+    );
+    assert!(called.get());
+    assert_eq!(report_proof(0, Some("failure"), |_| panic!()), 0);
+    assert_eq!(report_proof(19, None, |_| panic!()), 19);
+    let log = std::cell::Cell::new("");
+    assert_eq!(report_proof(19, Some("failure"), |m| log.set(m)), 1);
+    assert_eq!(log.get(), "failure");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn native_cargo_output_needs_one_matching_metadata_path() {
+    use chrono_host_bootstrap::{
+        cargo_proofs::{Layout, output_directories},
+        verified_cargo::{NativeRow, NativeTarget, native_library_stem},
+    };
+    let row = |files| NativeRow {
+        reason: "compiler-artifact".into(),
+        manifest_path: Some("manifest".into()),
+        target: Some(NativeTarget {
+            kind: vec!["lib".into()],
+        }),
+        filenames: files,
+    };
+    let valid = || row(Some(vec!["out/libtool.rmeta".into()]));
+    assert_eq!(
+        native_library_stem(&vec![valid()], "manifest").unwrap(),
+        b"out/tool"
+    );
+    assert_eq!(
+        native_library_stem(&vec![valid()], "other").unwrap_err(),
+        "no native Cargo metadata artifact matched"
+    );
+    assert_eq!(
+        native_library_stem(&vec![valid(), row(None)], "manifest").unwrap_err(),
+        "matched native Cargo artifact has no filenames"
+    );
+    assert_eq!(
+        native_library_stem(&vec![valid(), valid()], "manifest").unwrap_err(),
+        "multiple native Cargo metadata artifacts matched"
+    );
+    assert_eq!(output_directories(Layout::Library), ("deps", None));
+    assert_eq!(
+        output_directories(Layout::Example),
+        ("examples", Some("examples"))
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn owner_binding_rejects_changes_during_hashing() {
+    use chrono_host_bootstrap::owner::bind_observation;
+    let first = (12, 10, 3);
+    let observe =
+        |path, stamp, len| bind_observation("id".into(), path, first, stamp, "sha".into(), len);
+    assert_eq!(
+        observe("id", first, 12),
+        Ok(("id".into(), "sha".into(), 12))
+    );
+    for (path, stamp, len) in [
+        ("new", first, 12),
+        ("id", (12, 10, 4), 12),
+        ("id", (13, 10, 3), 13),
+        ("id", first, 11),
+    ] {
+        assert_eq!(
+            observe(path, stamp, len),
+            Err("owner executable changed during observation")
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn component_dispatch_keeps_pipeline_errors_and_pending_signals() {
     use policy::component_check::*;
     assert_eq!(

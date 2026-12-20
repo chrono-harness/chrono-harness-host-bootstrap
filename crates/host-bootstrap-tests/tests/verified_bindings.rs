@@ -70,6 +70,23 @@ fn selection_requires_all_registered_profiles(selected: &Vec<String>, declared: 
 }
 
 
+    fn cli_build_stops_on_participation_binding_and_publication_failures() {
+        use policy::cargo_commands::*;
+        let previous = |_:&u8| -> (r:Result<Option<u8>,u8>) ensures r==Err(3u8) { Err(3) };
+        let build = |_:u8,_:Option<u8>| -> (r:Result<(),u8>) ensures r==Err(7u8) { Err(7) };
+        let skipped = build_if_needed(Ok(true),0u8,previous,build);
+        assert(skipped==Ok::<(),u8>(()));
+        let blocked = build_if_needed(Ok(false),0u8,previous,build);
+        assert(blocked==Err::<(),u8>(3));
+        let emit = || -> (r:Result<(),u8>) ensures r==Err(4u8) { Err(4) };
+        let failure = publish_stage(Err(5u8),true,emit);
+        let none = publish_stage(Ok(()),false,emit);
+        let sent = publish_stage(Ok(()),true,emit);
+        assert(failure==Err::<(),u8>(5));
+        assert(none==Ok::<(),u8>(()));
+        assert(sent==Err::<(),u8>(4));
+    }
+
     fn command_failures_block_stage_and_log_execution() {
         use policy::cargo_commands::*;
         let ok=|| -> (r:Result<(),u8>) ensures r==Ok(()) { Ok(()) };

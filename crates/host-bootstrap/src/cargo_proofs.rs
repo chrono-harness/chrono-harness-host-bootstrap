@@ -151,6 +151,18 @@ pub fn package_selection(names:&[String], distinct:usize) -> (out:Result<(),Stri
 #[derive(PartialEq, Eq, Debug)]
 pub enum Layout { Library, Example }
 
+pub fn output_directories(layout: Layout) -> (out: (&'static str,Option<&'static str>))
+    ensures out == match layout {
+        Layout::Library => ("deps",None),
+        Layout::Example => ("examples",Some("examples")),
+    },
+{
+    match layout {
+        Layout::Library => ("deps",None),
+        Layout::Example => ("examples",Some("examples")),
+    }
+}
+
 pub fn target_layout<'a>(names:&'a [String], kinds:&[String], target:&str)
     -> (out:Result<(Layout,&'a String,&'a String),String>)
     ensures
@@ -517,17 +529,16 @@ impl Build {
         })
     }
 
-    // verus-boundary 3ed0515bded40759840c04d37050c23804deea3a33e812ba180765c1a4fd1aad Supply native parent and path comparisons to target_layout and fingerprint_paths and materialize output_files paths.
+    // verus-boundary 7f3f8923c826c94b5262a8f29532c4465f7883e88a42b2881cfbc5ea002acb17 Join Cargo paths using output_directories, target_layout, fingerprint_paths and output_files for all layout and publication decisions.
     fn output_paths(&self, original: &Original<'_>) -> Result<(PathBuf, Vec<PathBuf>), String> {
         let artifact = &original.artifact;
         let debug = self.directory.join("target/debug");
         let target = &artifact.target.name;
         let (layout, reported, meta) =
             target_layout(&artifact.filenames, &artifact.target.kind, target)?;
-        let (legacy_dir, published_dir) = match layout {
-            Layout::Library => (debug.join("deps"), debug.clone()),
-            Layout::Example => (debug.join("examples"), debug.join("examples")),
-        };
+        let (legacy, published) = output_directories(layout);
+        let legacy_dir = debug.join(legacy);
+        let published_dir = published.map_or_else(|| debug.clone(), |dir| debug.join(dir));
         let metadata = PathBuf::from(meta);
         let library = metadata.with_extension("rlib");
         let published = published_dir.join(format!("lib{target}.rlib"));

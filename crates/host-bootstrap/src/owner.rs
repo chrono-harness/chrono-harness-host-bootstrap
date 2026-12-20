@@ -377,6 +377,20 @@ pub fn inventory_root(first: &[u8]) -> (path: Result<&[u8], &'static str>)
     Ok(path)
 }
 
+pub fn bind_observation(
+    identity: String, after: &str, initial: (u64,i64,i64), observed: (u64,i64,i64),
+    digest: String, size: u64,
+) -> (out: Result<(String,String,u64),&'static str>)
+    ensures out == if identity@ == after@ && initial == observed && size == observed.0 {
+        Ok((identity,digest,size))
+    } else { Err("owner executable changed during observation") },
+{
+    if !stable_file(&identity, after, initial, observed, size) {
+        return Err("owner executable changed during observation");
+    }
+    Ok((identity,digest,size))
+}
+
 pub fn stable_file(before: &str, after: &str, initial: (u64,i64,i64), observed: (u64,i64,i64), size: u64)
     -> (valid: bool)
     ensures valid == (before@ == after@ && initial == observed && size == observed.0),
@@ -842,22 +856,21 @@ pub struct QualifiedStage {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3a1a00d70e0ae47bcb957bf9ae163df0b58b8cf1f4f61278f7eb527027bb316d Read inode, metadata and file bytes around hashing for stable_file.
+// verus-boundary d5cee9efd46e6de68c01b3bb440e2514074c237baab8c0751c21ebdf3dbc48ad Observe device, inode, digest, length and native timestamps for bind_observation.
 pub fn file_binding(path: &Path) -> Result<Binding, String> {
     let identity = crate::files::identity(path)?;
     let before = fs::metadata(path).map_err(|error| error.to_string())?;
     let (digest, size) = file_identity(path)?;
     let after = fs::metadata(path).map_err(|error| error.to_string())?;
     let stamp = |metadata: &fs::Metadata| (metadata.len(), metadata.mtime(), metadata.mtime_nsec());
-    if !stable_file(
-        &identity,
+    let (identity, digest, size) = bind_observation(
+        identity,
         &crate::files::identity(path)?,
         stamp(&before),
         stamp(&after),
+        digest,
         size,
-    ) {
-        return Err("owner executable changed during observation".into());
-    }
+    )?;
     Ok(Binding {
         identity,
         sha256: digest,

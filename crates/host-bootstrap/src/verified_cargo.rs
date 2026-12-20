@@ -224,6 +224,28 @@ pub fn select_native_library(rows: &Vec<NativeRow>, manifest: &str) -> (selectio
     } else { NativeLibrary::Ambiguous }
 }
 
+pub fn native_library_stem(rows: &Vec<NativeRow>, manifest: &str) -> (out: Result<Vec<u8>,String>)
+    ensures ({
+        let paths = cargo_metadata(rows@,manifest@);
+        if missing_native_filenames(rows@,manifest@) {
+            out.is_err() && out->Err_0@ == "matched native Cargo artifact has no filenames"@
+        } else if paths.len() == 0 {
+            out.is_err() && out->Err_0@ == "no native Cargo metadata artifact matched"@
+        } else if paths.len() > 1 {
+            out.is_err() && out->Err_0@ == "multiple native Cargo metadata artifacts matched"@
+        } else {
+            out.is_ok() && out->Ok_0@ == dep_info_stem(vstd::utf8::encode_utf8(paths[0]@))
+        }
+    }),
+{
+    match select_native_library(rows, manifest) {
+        NativeLibrary::InvalidFilenames => Err("matched native Cargo artifact has no filenames".to_string()),
+        NativeLibrary::Missing => Err("no native Cargo metadata artifact matched".to_string()),
+        NativeLibrary::Ambiguous => Err("multiple native Cargo metadata artifacts matched".to_string()),
+        NativeLibrary::Unique(path) => Ok(native_dep_info_stem(path.as_str().as_bytes())),
+    }
+}
+
 pub fn native_library_arguments<'a>(args: &'a [String]) -> (selection: Option<(&'a str, &'a str)>)
     ensures selection.is_some() == (args.len() == 3 && args@[0]@ == "select-native-cargo-library"@),
         selection.is_some() ==> selection.unwrap().0@ == args@[1]@ && selection.unwrap().1@ == args@[2]@,

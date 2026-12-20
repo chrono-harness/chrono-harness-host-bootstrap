@@ -607,6 +607,50 @@ pub fn fixture_steps() -> (steps: [FixtureStep;4])
     [Find, Directory, Link, Runner]
 }
 
+pub fn command_diagnostic<L: FnOnce(u8), D: FnOnce(u8)>(
+    legacy: bool, missing: bool, searched: bool, lookup: L, detail: D,
+) -> (code: u8)
+    requires forall|s:u8| lookup.requires((s,)), forall|s:u8| detail.requires((s,)),
+    ensures code == (if missing && searched { 127u8 } else if legacy { 1u8 }
+        else if missing { 127u8 } else { 126u8 }),
+        if missing && searched { lookup.ensures((code,),()) } else { detail.ensures((code,),()) },
+{
+    let (normal, named) = launch_failure(missing, searched);
+    let status = if legacy { failed_exec_code(true,missing,searched) } else { normal };
+    if named { lookup(status); } else { detail(status); }
+    status
+}
+
+pub fn report_proof<'a, F: FnOnce(&'a str)>(code: u8, failure: Option<&'a str>, emit: F)
+    -> (status: u8)
+    requires forall|msg:&'a str| emit.requires((msg,)),
+    ensures if code != 0 && failure.is_some() {
+        status == 1 && emit.ensures((failure->Some_0,),())
+    } else { status == code },
+{
+    if code != 0 {
+        if let Some(message) = failure { emit(message); }
+    }
+    proof_exit(code, failure.is_some())
+}
+
+pub fn export_binary<F: FnOnce(), C: FnOnce(&'static str)>(
+    selected: bool, accessible: bool, export: F, coverage: C,
+) -> (status: u8)
+    requires export.requires(()), forall|msg:&'static str| coverage.requires((msg,)),
+    ensures status == (if selected && accessible { 0u8 } else { 1u8 }),
+        if !selected { coverage.ensures(("native release entry was not identified",),()) }
+        else if !accessible { coverage.ensures(("native release executable is missing",),()) }
+        else { export.ensures((),()) },
+{
+    match binary_selection(selected, accessible) {
+        BinarySelection::Missing => coverage("native release entry was not identified"),
+        BinarySelection::Inaccessible => coverage("native release executable is missing"),
+        BinarySelection::Ready => { export(); return 0; }
+    }
+    1
+}
+
 pub enum BinarySelection { Missing, Inaccessible, Ready }
 
 pub fn proof_exit(code: u8, report_coverage: bool) -> (status: u8)
@@ -703,7 +747,7 @@ pub fn consumer_exit(grep: u8) -> (out: u8)
 
 #[cfg(not(verus_keep_ghost))]
 pub mod command {
-    use super::{LocalStep, Mode, Step, failed_exec_code, local_steps, mode, native_steps};
+    use super::{LocalStep, Mode, Step, local_steps, mode, native_steps};
     use crate::native_scratch::ComponentScratch;
     use crate::verified_bindings::managed_check::recipe::Managed;
     use crate::verified_bindings::{
@@ -1020,23 +1064,25 @@ pub mod command {
             code
         }
 
-        // verus-boundary 00f456958c6f6ecc136f6c3a7c0fcda3c330848b6ebcd10b0199e9fbbafcbedb Pass the OS error kind and program spelling to launch_failure and format the selected diagnostic.
+        // verus-boundary 96c81394e37d3f93c4d188ada61693e5008a2fc48a3a632937267ffb9d3e7a48 Supply the OS error and program spelling and format the diagnostic chosen by command_diagnostic.
         fn launch_error(&self, program: &OsStr, err: io::Error) -> u8 {
             let name = program.to_string_lossy();
-            let (code, lookup) = super::launch_failure(
+            super::command_diagnostic(
+                false,
                 err.kind() == io::ErrorKind::NotFound,
                 !program.as_bytes().contains(&b'/'),
-            );
-            if lookup {
-                self.report(
-                    code,
-                    format_args!("{name}: {}", self.0.missing.to_string_lossy()),
-                )
-            } else {
-                let detail = err.to_string();
-                let reason = detail.split(" (os error ").next().unwrap_or(&detail);
-                self.report(code, format_args!("{name}: {reason}"))
-            }
+                |code| {
+                    self.report(
+                        code,
+                        format_args!("{name}: {}", self.0.missing.to_string_lossy()),
+                    );
+                },
+                |code| {
+                    let detail = err.to_string();
+                    let reason = detail.split(" (os error ").next().unwrap_or(&detail);
+                    self.report(code, format_args!("{name}: {reason}"));
+                },
+            )
         }
 
         // verus-boundary dd0a64f888df99ae459589bae2c21ee82f2554969c40e9fb4e005094e0487d12 Pass wait errors and Unix child observations to child_code.
@@ -1095,23 +1141,29 @@ pub mod command {
             status_code(status)
         }
 
-        // verus-boundary 51387f6e47994c7ab1bf8a1db770d5573559ed9b1c7d68eec243985654298dfa Replace the process with exec and print the failed_exec_code diagnostic on return.
+        // verus-boundary dea89b2b36c040876ef16cda36cbc27018307dcc6e29ce8db173a072c7cb2dd5 Observe exec failure and the shell version and render the selected diagnostic for command_diagnostic.
         fn exec(&self, cmd: &mut Command, bash_major: &OsStr) -> u8 {
             let error = cmd.exec();
             let program = cmd.get_program();
             let searched = !program.as_bytes().contains(&b'/');
             let missing = error.kind() == io::ErrorKind::NotFound;
-            let code = failed_exec_code(bash_major == "3", missing, searched);
-            if searched && missing {
-                let mut bytes = translated(self.0.builtin, self.0.name, self.1);
-                bytes.extend_from_slice(b"exec: ");
-                bytes.extend(translated(self.0.exec_missing, program, self.1));
-                return self.emit(code, bytes);
-            }
-            let absolute = env::current_dir().unwrap_or_default().join(program);
-            let detail = error.to_string();
-            let reason = detail.split(" (os error ").next().unwrap_or(&detail);
-            self.report(code, format_args!("{}: {reason}", absolute.display()))
+            super::command_diagnostic(
+                bash_major == "3",
+                missing,
+                searched,
+                |code| {
+                    let mut bytes = translated(self.0.builtin, self.0.name, self.1);
+                    bytes.extend_from_slice(b"exec: ");
+                    bytes.extend(translated(self.0.exec_missing, program, self.1));
+                    self.emit(code, bytes);
+                },
+                |code| {
+                    let absolute = env::current_dir().unwrap_or_default().join(program);
+                    let detail = error.to_string();
+                    let reason = detail.split(" (os error ").next().unwrap_or(&detail);
+                    self.report(code, format_args!("{}: {reason}", absolute.display()));
+                },
+            )
         }
     }
 
@@ -1341,7 +1393,7 @@ pub mod command {
             )
         }
 
-        // verus-boundary 45a501536e5d13a5eebba61264c989ef57297b8dd3204b6f0fcf870dd8643c64 Capture native Cargo selection and EXEC_OK observations for binary_selection and shell_bytes before setting test environment.
+        // verus-boundary 45334f6290041322686d002d22ec14a2dba74b61a1bbf9d455afe64aedd40399 Capture the compiler output selection, check native access and pass both observations to selection_output and export_binary.
         fn select_executable(&self, binary: &SelectBinary, test: &mut Command) -> u8 {
             let select = || -> io::Result<_> {
                 let root = env::current_dir()?;
@@ -1353,34 +1405,31 @@ pub mod command {
                     .stderr(Stdio::inherit())
                     .output()
             };
-            let mut path = match select() {
-                Ok(output) if output.status.success() => Some(output.stdout),
-                Ok(_) => None,
-                Err(e) => {
-                    Site(self.entry, binary.line).launch_error(OsStr::new("chrono-harness"), e);
-                    None
-                }
-            };
+            let path = super::selection_output(
+                select()
+                    .map(|output| (output.status.success(), output.stdout))
+                    .map_err(|e| {
+                        Site(self.entry, binary.line).launch_error(OsStr::new("chrono-harness"), e)
+                    }),
+            );
             let selected = path.is_some();
-            let bytes = path.take().unwrap_or_default();
+            let bytes = path.unwrap_or_default();
             let end = crate::template::command_path_end(&bytes);
             let file = OsString::from_vec(crate::verified_bindings::hosted_setup::shell_bytes(
                 &bytes[..end],
             ));
             let accessible =
                 rustix::fs::access(Path::new(&file), rustix::fs::Access::EXEC_OK).is_ok();
-            match super::binary_selection(selected, accessible) {
-                super::BinarySelection::Missing => {
-                    coverage("native release entry was not identified")
-                }
-                super::BinarySelection::Inaccessible => {
-                    coverage("native release executable is missing")
-                }
-                super::BinarySelection::Ready => {
+            super::export_binary(
+                selected,
+                accessible,
+                || {
                     test.env(&binary.variable, file);
-                    0
-                }
-            }
+                },
+                |message| {
+                    coverage(message);
+                },
+            )
         }
 
         // verus-boundary a5aa285c774b857d0923929daf917caf5dc50b850e783239d2fdfe1d3e2f39de Set up native Cargo test arguments and pipe handles, sending both child statuses and the runner or grep commands to consumer_check.
@@ -1706,7 +1755,7 @@ pub mod command {
     }
 
     impl Operations<usize> for Native<'_> {
-        // verus-boundary d497c5d827054208f1ba446b8a3c4941ed56072fdadfa2fc39a97c4cb3f2babe Supply the source-check process status, coverage diagnostic and pending signal to proof_exit and stop_after_wait.
+        // verus-boundary 0dba90cbd593dcb2e294acf98d767d64b3ee00298c272654a3bf670f5cfd9164 Supply the source-check status, coverage writer and pending signal to report_proof and stop_after_wait.
         fn apply(&mut self, index: usize) -> u8 {
             let proof = &self.recipe.proofs[index];
             let status = Site(self.entry, proof.line).foreground(
@@ -1717,12 +1766,9 @@ pub mod command {
                 self.bash3,
                 || (proof.signal_line, proof.signal_command.clone()),
             );
-            if status != 0 {
-                if let Some(message) = &proof.failure {
-                    coverage(message);
-                }
-            }
-            let status = super::proof_exit(status, proof.failure.is_some());
+            let status = super::report_proof(status, proof.failure.as_deref(), |message| {
+                coverage(message);
+            });
             super::stop_after_wait(status, PENDING.load(Ordering::Relaxed))
         }
     }

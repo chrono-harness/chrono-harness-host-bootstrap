@@ -67,23 +67,14 @@ pub fn compiler<T: DeserializeOwned>(input: Value) -> Result<T, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d1ab60e05f30fa213b5a6d26afe67fc42fe946b34e2ab8bb7f8ad5130ab7deff Decode Cargo JSON from disk and report the verified select_native_library and native_dep_info_stem results.
+// verus-boundary 1c83b964422d25292bd4ed09463d1b4eb6859d9540b4c677672a6486b48937bd Read and decode the Cargo JSON stream for native_library_stem.
 pub fn native_cargo_library(manifest: &str, original: &Path) -> Result<Vec<u8>, String> {
-    use crate::verified_cargo::{NativeLibrary, native_dep_info_stem, select_native_library};
-
     let file = File::open(original).map_err(|error| format!("{}: {error}", original.display()))?;
     let rows = serde_json::Deserializer::from_reader(BufReader::new(file))
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("{}: {error}", original.display()))?;
-    match select_native_library(&rows, manifest) {
-        NativeLibrary::InvalidFilenames => {
-            Err("matched native Cargo artifact has no filenames".into())
-        }
-        NativeLibrary::Missing => Err("no native Cargo metadata artifact matched".into()),
-        NativeLibrary::Ambiguous => Err("multiple native Cargo metadata artifacts matched".into()),
-        NativeLibrary::Unique(path) => Ok(native_dep_info_stem(path.as_bytes())),
-    }
+    crate::verified_cargo::native_library_stem(&rows, manifest)
 }
 
 #[cfg(not(verus_keep_ghost))]
