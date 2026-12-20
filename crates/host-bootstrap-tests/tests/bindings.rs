@@ -1654,6 +1654,52 @@ fn native_cargo_output_needs_one_matching_metadata_path() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn owner_inventory_and_stage_protection_preserve_failures() {
+    use chrono_host_bootstrap::{lifecycle::recheck_owner, owner::*};
+    assert_eq!(
+        inventory_record(b"worktree /primary\0worktree /other"),
+        b"worktree /primary"
+    );
+    assert_eq!(inventory_record(b"\0worktree /later"), b"");
+    assert_eq!(inventory_record(b"worktree /raw\xff"), b"worktree /raw\xff");
+    assert_eq!(adoption_search(None), Ok(None));
+    assert_eq!(adoption_search(Some(None)), Err("non UTF-8 PATH"));
+    assert_eq!(adoption_search(Some(Some("/bin"))), Ok(Some("/bin")));
+    assert_eq!(current_target::<u8, u8, _>(false, || panic!()), Ok(None));
+    assert_eq!(current_target::<u8, _, _>(true, || Err(2)), Err(2));
+    assert_eq!(current_target::<_, u8, _>(true, || Ok(4)), Ok(Some(4)));
+    assert_eq!(
+        protect_stage::<u8, _, _>(false, || panic!(), || panic!()),
+        Ok(())
+    );
+    assert_eq!(protect_stage(true, || Err(3), || panic!()), Err(3));
+    let calls = std::cell::RefCell::new(Vec::new());
+    assert_eq!(
+        protect_stage(
+            true,
+            || {
+                calls.borrow_mut().push(1);
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push(2);
+                Err(4)
+            }
+        ),
+        Err(4)
+    );
+    assert_eq!(*calls.borrow(), [1, 2]);
+    assert!(recheck_owner(false, || panic!()).is_err());
+    assert_eq!(
+        recheck_owner(true, || Err("read".into())),
+        Err("read".into())
+    );
+    assert!(recheck_owner(true, || Ok(false)).is_err());
+    assert!(recheck_owner(true, || Ok(true)).is_ok());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn owner_selection_never_falls_back_after_a_read_error() {
     use chrono_host_bootstrap::lifecycle::*;
     assert_eq!(

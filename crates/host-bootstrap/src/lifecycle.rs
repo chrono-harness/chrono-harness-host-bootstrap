@@ -247,6 +247,24 @@ pub fn owner_transaction<T,E,M,C,D,A>(migrate:M,construct:C,deploy:D,adopt:A)
     adopt()
 }
 
+pub fn recheck_owner<F: FnOnce() -> Result<bool,String>>(matched: bool, read: F)
+    -> (out: Result<(),String>)
+    requires read.requires(()),
+    ensures if !matched {
+        out.is_err() && out->Err_0@ == "qualified selected owner changed before construction"@
+    } else {
+        (out.is_err() && read.ensures((),Err::<bool,String>(out->Err_0))) ||
+        (out.is_ok() && read.ensures((),Ok::<bool,String>(true))) ||
+        (out.is_err() && out->Err_0@ == "qualified selected owner changed before construction"@
+            && read.ensures((),Ok::<bool,String>(false)))
+    },
+{
+    if !matched || !read()? {
+        return Err("qualified selected owner changed before construction".to_string());
+    }
+    Ok(())
+}
+
 pub fn upgrade_ready(dirty:Option<bool>,error:bool) -> (out:Result<(),&'static str>)
     ensures out==if dirty==Some(false) && !error {Ok(())}
         else {Err("owner upgrade requires clean committed candidate source")},
@@ -509,7 +527,7 @@ struct Upgrade {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 150cf04692b41b3486d493e7e6ab6ad70b0eb05ae78f8384c94fb840e358422c Adapt Git and file observations, retention and the migrate, bootstrap and deploy-owner commands to upgrade_path, owner_transaction, current_adoption and finish_attempt.
+// verus-boundary 3a00ea3733b0c22916ec4a1263b6212dbf9f3fbef03933f62acca8515d8c4a9b Read the owner declaration and files for upgrade_path, recheck_owner, owner_transaction and finish_attempt, and bind native publication.
 pub fn upgrade(
     root: &Path,
     config: &str,
@@ -601,15 +619,15 @@ pub fn upgrade(
         qualification.report_slot.as_deref(),
     )?;
     let bytes = fs::read(&selected).map_err(|error| error.to_string())?;
-    if !qualified_copy_matches(
-        sha256(&original) == qualification.sha256,
-        sha256(&bytes) == qualification.selected.sha256,
-        bytes.len() as u64,
-        qualification.selected.size,
-    ) || owner::file_binding(&selected)? != qualification.selected
-    {
-        return Err("qualified selected owner changed before construction".into());
-    }
+    recheck_owner(
+        qualified_copy_matches(
+            sha256(&original) == qualification.sha256,
+            sha256(&bytes) == qualification.selected.sha256,
+            bytes.len() as u64,
+            qualification.selected.size,
+        ),
+        || Ok(owner::file_binding(&selected)? == qualification.selected),
+    )?;
     let parent = profile::path(
         root,
         ".chrono-harness/state/bootstrap-owner-upgrade",
@@ -647,11 +665,10 @@ pub fn upgrade(
         write_attempt(publication.as_ref(), &carrier, &bytes)?;
         fs::set_permissions(&carrier, fs::Permissions::from_mode(0o755))
             .map_err(|error| error.to_string())?;
-        if owner::file_binding(&selected)? != qualification.selected
-            || file_identity(&carrier)?.0 != qualification.selected.sha256
-        {
-            return Err("qualified selected owner changed before construction".into());
-        }
+        recheck_owner(
+            owner::file_binding(&selected)? == qualification.selected,
+            || Ok(file_identity(&carrier)?.0 == qualification.selected.sha256),
+        )?;
         write_attempt(
             publication.as_ref(),
             &directory.join("upgrade.json"),
