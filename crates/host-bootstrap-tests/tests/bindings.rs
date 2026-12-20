@@ -1260,3 +1260,48 @@ fn batch_rejects_cycles_and_never_publishes_links_after_an_install_error() {
         Ok::<Option<u8>, u8>(None)
     );
 }
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_dispatch_keeps_pipeline_errors_and_pending_signals() {
+    use policy::component_check::*;
+    assert_eq!(
+        dispatch_mode(Mode::Usage, false, true, false, 1, true),
+        Err(true)
+    );
+    assert_eq!(
+        dispatch_mode(Mode::Native, true, false, false, 1, false),
+        Err(false)
+    );
+    assert_eq!(
+        dispatch_mode(Mode::Native, false, true, true, 1, true),
+        Ok(Mode::Native)
+    );
+    assert_eq!(consumer_check(3, 2, true, || panic!(), || panic!()), 2);
+    assert_eq!(consumer_check(3, 0, false, || panic!(), || panic!()), 3);
+    assert_eq!(consumer_check(0, 0, true, || 5, || panic!()), 5);
+    assert_eq!(consumer_check(0, 0, false, || panic!(), || 7), 7);
+    assert_eq!(
+        cleanup_guard(
+            7,
+            15,
+            |guard, code| {
+                assert_eq!(guard, 7);
+                code
+            },
+            |_| panic!()
+        ),
+        143
+    );
+    assert_eq!(cleanup_guard(7, 0, |_, _| panic!(), |guard| guard), 7);
+    let mut slot = Some(2);
+    assert_eq!(protect_directory(&mut slot, Err(4), |code| code), 4);
+    assert_eq!(slot, Some(2));
+    assert_eq!(protect_directory(&mut slot, Ok(5), |_: u8| panic!()), 0);
+    assert_eq!(slot, Some(5));
+    let mut text = vec![];
+    assert_eq!(render_token(&mut text, b"%1$s", b"%s", b"12"), 4);
+    assert_eq!(render_token(&mut text, b"%2$d", b"n", b"12"), 4);
+    assert_eq!(render_token(&mut text, b"%%", b"n", b"12"), 2);
+    assert_eq!(render_token(&mut text, b"%x", b"n", b"12"), 1);
+    assert_eq!(&text, b"%s12%%");
+}
