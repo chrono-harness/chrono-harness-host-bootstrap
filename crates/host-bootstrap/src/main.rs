@@ -444,57 +444,72 @@ fn finish(result: Result<(), BuildFailure>) -> u8 {
     status
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 66b9eb4e9f5e7b8c50975a5c64fda6b987f973e846820e86fc1ac5d19f1b9b55 Start the native diagnostics process, supply the decoded ready line to with_log and compare child exit with diagnostic_exit.
+// verus-boundary b36f5b735f9103e67d7e09bdd6f90469ad2bd232cbcd43ce0cb63425667b0c3a Supply the metadata observation, child pipes, JSON events and wait status to dispatch_logging, with_log, write_events and diagnostic_exit.
 fn logged(root: &Path, operation: &str) -> Result<u8, String> {
     use std::{
         io::{BufRead, BufReader, Write},
         process::{Command, Stdio},
     };
-    match root.join(".chrono-harness/logging.json").symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(finish(run())),
-        Err(e) => return Err(e.to_string()),
-        Ok(_) => {}
-    }
-    let mut child = Command::new("chrono-diagnostics")
-        .arg("cli-events-v1")
-        .arg(root)
-        .args(["chrono-host-bootstrap", operation])
-        .arg(std::process::id().to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("chrono-diagnostics cli-events-v1: {e}"))?;
-    let mut writer = child.stdin.take().expect("piped stdin");
-    let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
-    let result = (|| -> Result<u8, String> {
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        let result = with_log(
-            serde_json::from_str::<serde_json::Value>(&line).ok() == Some(json!({"ready":true})),
-            run,
-        )?;
-        if let Err(error) = &result {
-            serde_json::to_writer(
-                &mut writer,
-                &json!({"diagnostic":format!("E_BOOTSTRAP: {}",error.message)}),
-            )
-            .map_err(|e| e.to_string())?;
-            writer.write_all(b"\n").map_err(|e| e.to_string())?;
-        }
-        let status = finish(result);
-        serde_json::to_writer(&mut writer, &json!({"exit_code":status}))
-            .map_err(|e| e.to_string())?;
-        writer
-            .write_all(b"\n")
-            .and_then(|()| writer.flush())
-            .map_err(|e| e.to_string())?;
-        Ok(status)
-    })();
-    drop(writer);
-    let status = child.wait().map_err(|e| e.to_string())?;
-    chrono_host_bootstrap::construction::diagnostic_exit(result, status.code(), |wanted| {
-        format!("chrono-diagnostics cli-events-v1 exited {status} after {wanted}")
-    })
+    let config = root
+        .join(".chrono-harness/logging.json")
+        .symlink_metadata()
+        .map(|_| ())
+        .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()));
+    chrono_host_bootstrap::construction::dispatch_logging(
+        config,
+        || finish(run()),
+        || {
+            let mut child = Command::new("chrono-diagnostics")
+                .arg("cli-events-v1")
+                .arg(root)
+                .args(["chrono-host-bootstrap", operation])
+                .arg(std::process::id().to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("chrono-diagnostics cli-events-v1: {e}"))?;
+            let mut writer = child.stdin.take().expect("piped stdin");
+            let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
+            let result = (|| -> Result<u8, String> {
+                let mut line = String::new();
+                reader.read_line(&mut line).map_err(|e| e.to_string())?;
+                let result = with_log(
+                    serde_json::from_str::<serde_json::Value>(&line).ok()
+                        == Some(json!({"ready":true})),
+                    run,
+                )?;
+                let (status, message) = chrono_host_bootstrap::construction::cli_result(result);
+                chrono_host_bootstrap::construction::write_events(
+                    &mut writer,
+                    status,
+                    message,
+                    |stream, error| {
+                        serde_json::to_writer(
+                            &mut *stream,
+                            &json!({"diagnostic":format!("E_BOOTSTRAP: {error}")}),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        stream.write_all(b"\n").map_err(|e| e.to_string())?;
+                        Ok(stream)
+                    },
+                    |message| eprintln!("E_BOOTSTRAP: {message}"),
+                    |stream, code| {
+                        serde_json::to_writer(&mut *stream, &json!({"exit_code":code}))
+                            .map_err(|e| e.to_string())?;
+                        stream
+                            .write_all(b"\n")
+                            .and_then(|()| stream.flush())
+                            .map_err(|e| e.to_string())
+                    },
+                )
+            })();
+            drop(writer);
+            let status = child.wait().map_err(|e| e.to_string())?;
+            chrono_host_bootstrap::construction::diagnostic_exit(result, status.code(), |wanted| {
+                format!("chrono-diagnostics cli-events-v1 exited {status} after {wanted}")
+            })
+        },
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 072e873c4eead11b9d442066bdbb00be1f7e1b027cf66c3adddb8c2c139de6de Route OS command arguments to their native handlers and use log_host for the host and operation passed to logged.

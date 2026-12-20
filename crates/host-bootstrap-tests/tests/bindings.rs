@@ -932,6 +932,75 @@ fn upgrade_keeps_the_first_failure_and_requires_current_adoption() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn only_missing_log_configuration_allows_direct_execution() {
+    use chrono_host_bootstrap::construction::dispatch_logging;
+    assert_eq!(
+        dispatch_logging(Err((true, "missing")), || 7, || panic!()),
+        Ok(7)
+    );
+    assert_eq!(
+        dispatch_logging(Err((false, "denied")), || panic!(), || panic!()),
+        Err("denied")
+    );
+    assert_eq!(
+        dispatch_logging(Ok(()), || panic!(), || Err("start")),
+        Err("start")
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn diagnostic_delivery_precedes_exit_and_preserves_errors() {
+    use chrono_host_bootstrap::construction::write_events;
+    let dropped = write_events(
+        (),
+        9,
+        Some("failure".into()),
+        |_, _| Err("closed".into()),
+        |_| panic!(),
+        |_, _| panic!(),
+    );
+    assert_eq!(dropped, Err("closed".into()));
+    let trace = std::cell::RefCell::new(vec![]);
+    let failed = write_events(
+        5,
+        23,
+        Some("build".into()),
+        |writer, message| {
+            assert_eq!(message, "build");
+            trace.borrow_mut().push("diagnostic");
+            Ok(writer + 1)
+        },
+        |message| {
+            assert_eq!(message, "build");
+            trace.borrow_mut().push("stderr");
+        },
+        |writer, status| {
+            assert_eq!((writer, status), (6, 23));
+            trace.borrow_mut().push("exit");
+            Err("flush".into())
+        },
+    );
+    assert_eq!(failed, Err("flush".into()));
+    assert_eq!(*trace.borrow(), ["diagnostic", "stderr", "exit"]);
+    assert_eq!(
+        write_events(
+            (),
+            0,
+            None,
+            |_, _| panic!(),
+            |_| panic!(),
+            |_, code| {
+                assert_eq!(code, 0);
+                Ok(())
+            }
+        ),
+        Ok(0)
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn existing_owner_and_diagnostics_preserve_failure_status() {
     use chrono_host_bootstrap::{construction::BuildFailure, lifecycle::*};
     assert_eq!(
