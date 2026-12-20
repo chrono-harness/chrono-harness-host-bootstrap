@@ -763,7 +763,7 @@ fn source_target(root: &Path) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8218dac1ae7276b1619ef7df4f3d0d41108a1aa472c79be753ca4aa6f2359cfc Resolve native paths for migrate and separate_output, supplying JSON token replacement and mode reads to workflow_edit.
+// verus-boundary 073986417d5c8651e6477cfff6e434d9ef3dd154cf1aee042a167503c0b28950 Resolve native paths for migrate and separate_output, supplying JSON token replacement and mode reads to workflow_edit.
 fn workflow_changes(
     root: &Path,
     answers: &str,
@@ -794,13 +794,14 @@ fn workflow_changes(
         }
         let bytes = fs::read(&path).map_err(|e| format!("{registered}: {e}"))?;
         let (raw, target) = workflow_target(&registered, &bytes)?;
+        // RawValue borrows this exact top-level token from the input.
+        let start = raw.as_ptr().addr() - bytes.as_ptr().addr();
+        let token = start..start + raw.len();
         if let Some(change) =
             workflow_edit(&target, old_branch, || -> Result<FileChange, String> {
-                // RawValue borrows this exact top-level token from the input, preserving all other bytes.
-                let start = raw.as_ptr().addr() - bytes.as_ptr().addr();
                 let mut next = bytes.clone();
                 next.splice(
-                    start..start + raw.len(),
+                    token,
                     serde_json::to_vec(branch).map_err(|e| e.to_string())?,
                 );
                 let mode = fs::metadata(&path)
