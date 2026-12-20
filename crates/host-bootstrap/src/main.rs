@@ -22,6 +22,36 @@ pub fn begin_mode<E,C,P,M>(only:bool,declared:bool,capabilities:C,participate:P,
     Ok(false)
 }
 
+pub fn build_if_needed<C,T,E,P,B>(participation: Result<bool,E>, config: C, previous: P, build: B)
+    -> (out: Result<(),E>)
+    where P: FnOnce(&C) -> Result<Option<T>,E>, B: FnOnce(C,Option<T>) -> Result<(),E>,
+    requires previous.requires((&config,)), forall|owner:Option<T>| build.requires((config,owner)),
+    ensures match participation {
+        Err(error) => out == Err(error),
+        Ok(true) => out == Ok(()),
+        Ok(false) => (out.is_err() && previous.ensures((&config,),Err::<Option<T>,E>(out->Err_0)))
+            || (exists|owner:Option<T>| #[trigger] previous.ensures((&config,),Ok::<Option<T>,E>(owner))
+                && build.ensures((config,owner),out)),
+    },
+{
+    if participation? { return Ok(()); }
+    let owner = previous(&config)?;
+    build(config,owner)
+}
+
+pub fn publish_stage<E,F: FnOnce() -> Result<(),E>>(built: Result<(),E>, stage: bool, emit: F)
+    -> (out: Result<(),E>)
+    requires emit.requires(()),
+    ensures match built {
+        Err(e) => out == Err(e),
+        Ok(()) => if stage { emit.ensures((),out) } else { out == Ok(()) },
+    },
+{
+    built?;
+    if stage { emit()?; }
+    Ok(())
+}
+
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub enum BuildStep { Prerequisites, Select, Operations, Install(usize), Stage }
 
@@ -115,81 +145,91 @@ use serde_json::json;
 use std::{io::Write, path::Path, process::ExitCode};
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9f56fc70b27212b19c2362340ea110d3a1877845e226b22fb576a038c3340fa5 Read host and SDK inputs and pass stage and participation to begin_mode before running build_steps against the native Construction and publishing the report.
+// verus-boundary fccb817cc075a754858689c0a56aee18ec8e27d149d6232d77dd82c2a4c03cb2 Read host, SDK and owner observations for begin_mode and build_if_needed, dispatch build_steps to Construction and emit publish_stage output.
 fn bootstrap(host: &str, config: &str, stage_only: bool) -> Result<(), BuildFailure> {
     let root = std::fs::canonicalize(Path::new(host)).map_err(|error| error.to_string())?;
     let environment = std::env::vars_os().collect();
     let native = bindings::native_platform()?;
     let loaded = profile::Loaded::read(&root, config, &native, &environment)?;
-    if begin_mode(
+    let participation = begin_mode(
         stage_only,
         loaded.profile.owner_stage.is_some(),
         || owner::require_capabilities(&root, &environment).map_err(BuildFailure::from),
         || lifecycle::participate(&root, config, &loaded.profile, &native, &environment),
         || BuildFailure::from("owner stage declaration is missing"),
-    )? {
-        return Ok(());
-    }
-    let previous = loaded
-        .profile
-        .owner_stage
-        .as_ref()
-        .map(|stage| {
-            owner::require_capabilities(&root, &environment)?;
-            owner::file_binding(&profile::path(
-                &root,
-                &stage.selected,
-                b".chrono-harness/bin/",
-            )?)
-        })
-        .transpose()?;
-    let stage = previous.is_some();
-    let mut construction = Construction::begin(&root, loaded, &environment)?;
-    let mut stdout = std::io::stdout();
-    let mut stderr = std::io::stderr();
-    let outcome = (|| {
-        for step in build_steps(construction.profile.install.len(), stage) {
-            match step {
-                BuildStep::Prerequisites => construction.prerequisites(&mut stdout, &mut stderr)?,
-                BuildStep::Select => construction.select()?,
-                BuildStep::Operations => {
-                    construction.operations_reusing_owner(&native, &mut stdout, &mut stderr)?
-                }
-                BuildStep::Install(i) => {
-                    let item = &construction.profile.install[i];
-                    let source = root.join(&item.source);
-                    let destination = item.destination.clone();
-                    construction.install_tool(&source, &destination)?;
-                }
-                BuildStep::Stage => construction.stage_owner(
-                    previous
-                        .as_ref()
-                        .ok_or("owner stage declaration is missing")?,
-                )?,
-            }
-        }
-        Ok(())
-    })();
-    let published = construction.finish(outcome)?;
-    eprintln!(
-        "bootstrap original report: {}",
-        published.original.display()
     );
-    published.outcome?;
-    if stage {
-        let reference = published
-            .original
-            .strip_prefix(&root)
-            .map_err(|error| error.to_string())?
-            .to_str()
-            .ok_or("non UTF-8 owner original report")?;
-        let digest = chrono_host_bootstrap::files::file_identity(&published.original)?.0;
-        println!(
-            "chrono-owner-stage-result {}",
-            json!({"path":reference,"sha256":digest})
-        );
-    }
-    Ok(())
+    build_if_needed(
+        participation,
+        loaded,
+        |loaded| {
+            loaded
+                .profile
+                .owner_stage
+                .as_ref()
+                .map(|stage| {
+                    owner::require_capabilities(&root, &environment)?;
+                    owner::file_binding(&profile::path(
+                        &root,
+                        &stage.selected,
+                        b".chrono-harness/bin/",
+                    )?)
+                })
+                .transpose()
+                .map_err(BuildFailure::from)
+        },
+        |loaded, previous| {
+            let stage = previous.is_some();
+            let mut construction = Construction::begin(&root, loaded, &environment)?;
+            let mut stdout = std::io::stdout();
+            let mut stderr = std::io::stderr();
+            let outcome = (|| {
+                for step in build_steps(construction.profile.install.len(), stage) {
+                    match step {
+                        BuildStep::Prerequisites => {
+                            construction.prerequisites(&mut stdout, &mut stderr)?
+                        }
+                        BuildStep::Select => construction.select()?,
+                        BuildStep::Operations => construction.operations_reusing_owner(
+                            &native,
+                            &mut stdout,
+                            &mut stderr,
+                        )?,
+                        BuildStep::Install(i) => {
+                            let item = &construction.profile.install[i];
+                            let source = root.join(&item.source);
+                            let destination = item.destination.clone();
+                            construction.install_tool(&source, &destination)?;
+                        }
+                        BuildStep::Stage => construction.stage_owner(
+                            previous
+                                .as_ref()
+                                .ok_or("owner stage declaration is missing")?,
+                        )?,
+                    }
+                }
+                Ok(())
+            })();
+            let published = construction.finish(outcome)?;
+            eprintln!(
+                "bootstrap original report: {}",
+                published.original.display()
+            );
+            publish_stage(published.outcome, stage, || {
+                let reference = published
+                    .original
+                    .strip_prefix(&root)
+                    .map_err(|error| error.to_string())?
+                    .to_str()
+                    .ok_or("non UTF-8 owner original report")?;
+                let digest = chrono_host_bootstrap::files::file_identity(&published.original)?.0;
+                println!(
+                    "chrono-owner-stage-result {}",
+                    json!({"path":reference,"sha256":digest})
+                );
+                Ok(())
+            })
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
