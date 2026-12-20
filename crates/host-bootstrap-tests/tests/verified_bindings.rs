@@ -2341,3 +2341,47 @@ fn cli_refuses_a_zero_failure_status_or_a_different_diagnostic_exit() {
     assert_eq!(diagnostic_exit(Ok(0), None, |wanted| wanted), Err(0));
     assert_eq!(diagnostic_exit(Ok(5), Some(0), |wanted| wanted), Err(5));
 }
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn foreground_wait_preserves_launch_errors_and_cleanup_signal_policy() {
+    use policy::component_check::{
+        SignalReport::*, child_code, foreground, launch_failure, signal_label, waited,
+    };
+    assert_eq!(launch_failure(true, true), (127, true));
+    assert_eq!(launch_failure(true, false), (127, false));
+    assert_eq!(launch_failure(false, true), (126, false));
+    assert_eq!(
+        waited(Err::<(), _>(127), |_| panic!()),
+        Err::<(u32, u8), _>(127)
+    );
+    assert_eq!(waited(Ok(7), |pid| Ok((pid, 42))), Ok((7, 42)));
+    assert_eq!(waited(Ok(7), |_| Err(1)), Err::<(u32, u8), _>(1));
+    assert_eq!(child_code(Err(126)), 126);
+    assert_eq!(child_code(Ok((None, Some(15)))), 143);
+    assert_eq!(
+        foreground(Err::<(), _>(127), Some(true), true, false),
+        Err(1)
+    );
+    assert_eq!(
+        foreground(Err::<(), _>(127), Some(true), false, false),
+        Err(127)
+    );
+    assert_eq!(
+        foreground(Err::<(), _>(127), Some(false), true, false),
+        Err(127)
+    );
+    assert_eq!(
+        foreground(Ok(19), None, false, false),
+        Ok((19, false, Quiet))
+    );
+    assert_eq!(
+        foreground(Ok(19), Some(true), true, false),
+        Ok((19, true, Pipeline))
+    );
+    assert_eq!(
+        foreground(Ok(19), Some(false), true, true),
+        Ok((19, false, Label))
+    );
+    assert_eq!(signal_label(9, 15, 1, 9), Some("Killed"));
+    assert_eq!(signal_label(2, 15, 1, 9), None);
+}
