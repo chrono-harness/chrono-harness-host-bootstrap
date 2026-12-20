@@ -3,15 +3,88 @@
 use super::{
     artifact_identity::{equal_bytes, equal_text},
     byte_prefix,
+    hosted_setup::needs_package,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::{
     artifact_identity::{equal_bytes, equal_text},
     byte_prefix,
+    hosted_setup::needs_package,
 };
 use vstd::prelude::*;
 
 verus! {
+
+pub fn package_update<E,Q,F>(platform:&[u8],expected:&[u8], query:Q, refresh:F)
+    -> (out:Result<u8,E>)
+    where Q:FnOnce()->Result<Vec<u8>,E>, F:FnOnce()->Result<u8,E>,
+    requires query.requires(()), refresh.requires(()),
+    ensures if platform@ != vstd::utf8::encode_utf8("Linux"@) { out == Ok(0u8) }
+        else { (out.is_err() && query.ensures((),Err::<Vec<u8>,E>(out->Err_0))) ||
+            exists|v:Vec<u8>| #[trigger] query.ensures((),Ok::<Vec<u8>,E>(v)) &&
+                if v@ == expected@ { out == Ok(0u8) } else { refresh.ensures((),out) }
+        },
+{
+    if !equal_bytes(platform,"Linux".as_bytes()) { return Ok(0); }
+    let installed=query()?;
+    if !needs_package(expected,installed.as_slice()) { return Ok(0); }
+    refresh()
+}
+
+pub fn on_success<E,F:FnOnce()->Result<u8,E>>(first:Result<u8,E>, next:F) -> (out:Result<u8,E>)
+    requires next.requires(()),
+    ensures if first == Ok(0u8) { next.ensures((),out) } else { out == first },
+{
+    if let Ok(0) = first { next() } else { first }
+}
+
+
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum EntryStyle { Plain, Mac, Posix }
+
+pub fn entry_style(public:bool, mac:bool) -> (style:EntryStyle)
+    ensures (style is Plain) == !public, (style is Mac) == (public && mac),
+        (style is Posix) == (public && !mac),
+{
+    if !public { EntryStyle::Plain } else if mac { EntryStyle::Mac } else { EntryStyle::Posix }
+}
+
+pub fn lookup_failure(public:bool, missing:bool, denied:bool, mac:bool, single:bool)
+    -> (out:Option<(bool,&'static str,u8)>)
+    ensures out.is_some() == (public && (missing || denied)),
+        out.is_some() ==> (out.unwrap().0 == (!missing && mac && single)
+            && out.unwrap().1@ == (if !missing { "Permission denied"@ }
+                else if mac { "command not found"@ } else { "not found"@ })
+            && out.unwrap().2 == (if missing || !mac { 127u8 } else { 1u8 })),
+{
+    if !public || !(missing || denied) { return None; }
+    let message = if !missing { "Permission denied" } else if mac { "command not found" } else { "not found" };
+    Some((!missing && mac && single,message,missing_command_status(missing,mac)))
+}
+
+pub fn parameter<'a>(mac:bool, required:Option<&'a str>) -> (out:(&'a str,u8))
+    ensures out.0@ == match required { Some(text)=>text@,
+        None => if mac { "unbound variable"@ } else { "parameter not set"@ } },
+        out.1 == if mac { 1u8 } else { 2u8 },
+{
+    let text=match required { Some(s)=>s, None=>if mac { "unbound variable" } else { "parameter not set" } };
+    (text, if mac {1} else {2})
+}
+
+pub fn executable_probe<F:FnOnce()->bool>(file:bool,access:F) -> (ok:bool)
+    requires access.requires(()),
+    ensures if file { access.ensures((),ok) } else { !ok },
+{ file && access() }
+
+pub fn pipeline<T,A,E>(last:Result<T,E>, worker:Result<A,E>) -> (out:Result<T,E>)
+    ensures out == match worker { Ok(_) => last, Err(e) => Err(e) },
+{
+    worker?;
+    last
+}
+
+
 
 pub fn direct_config<E,F:FnOnce()->Result<(),E>,G:FnOnce()->E>(nested:bool, load:F, invalid:G)
     -> (out:Result<(),E>)
@@ -1060,6 +1133,7 @@ pub fn ci_install_table(check_storage_and_links: bool) -> String {
 /// Execute the same registered link operation with an existing mise or a
 /// checksum-checked, short-lived manager from the hosted platform recipe.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 014a4f1e8a0a5106303964005c7c191ab4e5ae1615558f35b109b911033b72c7 Provide the public installation callback to with_ci_manager.
 pub fn ci_install_tools(tools: &[std::ffi::OsString]) -> Result<u8, String> {
     with_ci_manager(
         "bootstrap-mise.",
@@ -1071,32 +1145,36 @@ pub fn ci_install_tools(tools: &[std::ffi::OsString]) -> Result<u8, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary abc40a0cbc3897c407efa19c6b460c86029e563034e529d58768cf5ece79eb5a Format the observed public shell path, line and diagnostic using entry_style.
 fn entry_message(line: u32, message: &str) -> String {
-    match std::env::var_os("CHRONO_PUBLIC_SH_ENTRY") {
-        Some(path) if cfg!(target_os = "macos") => {
-            format!("{}: line {line}: {message}", Path::new(&path).display())
-        }
-        Some(path) => format!("{}: {line}: {message}", Path::new(&path).display()),
-        None => message.to_owned(),
+    let path = std::env::var_os("CHRONO_PUBLIC_SH_ENTRY");
+    let style = entry_style(path.is_some(), cfg!(target_os = "macos"));
+    let path = path.as_deref().unwrap_or_default();
+    match style {
+        EntryStyle::Mac => format!("{}: line {line}: {message}", Path::new(path).display()),
+        EntryStyle::Posix => format!("{}: {line}: {message}", Path::new(path).display()),
+        EntryStyle::Plain => message.to_owned(),
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary cfd79ec6fc293da9f2da9eb96dee9286dbede1854a0104c65c68f4c0440c0833 Pass native spawn errors to lookup_failure, resolve the requested PATH diagnostic and encode the Unix status.
 fn entry_output(command: &mut Command, line: u32) -> Result<std::process::Output, String> {
     use std::os::unix::process::ExitStatusExt;
     match command.output() {
         Ok(output) => Ok(output),
-        Err(e)
-            if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some()
-                && matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) =>
-        {
-            let missing = e.kind() == io::ErrorKind::NotFound;
-            let mac = cfg!(target_os = "macos");
+        Err(e) => {
             let mut program = PathBuf::from(command.get_program());
-            if !missing && mac && program.components().count() == 1 {
+            let Some((search, reason, code)) = lookup_failure(
+                std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some(),
+                e.kind() == io::ErrorKind::NotFound,
+                e.kind() == io::ErrorKind::PermissionDenied,
+                cfg!(target_os = "macos"),
+                program.components().count() == 1,
+            ) else {
+                return Err(e.to_string());
+            };
+            if search {
                 if let Some(path) = std::env::var_os("PATH").and_then(|p| {
                     std::env::split_paths(&p)
                         .map(|dir| dir.join(&program))
@@ -1105,29 +1183,21 @@ fn entry_output(command: &mut Command, line: u32) -> Result<std::process::Output
                     program = path;
                 }
             }
-            let reason = if !missing {
-                "Permission denied"
-            } else if mac {
-                "command not found"
-            } else {
-                "not found"
-            };
             eprintln!(
                 "{}",
                 entry_message(line, &format!("{}: {reason}", program.display()))
             );
-            let code = missing_command_status(missing, mac);
             Ok(std::process::Output {
                 status: std::process::ExitStatus::from_raw(i32::from(code) << 8),
                 stdout: Vec::new(),
                 stderr: Vec::new(),
             })
         }
-        Err(e) => Err(e.to_string()),
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c8ecf6feac84e96e61a415cd61c2b9d1203f95fd1da5bb19e17d194c9fac9e6b Supply inherited streams and the process exit or signal to shell_exit.
 fn entry_run(command: &mut Command, line: u32) -> Result<u8, String> {
     use std::os::unix::process::ExitStatusExt;
     let status = entry_output(
@@ -1145,15 +1215,12 @@ fn entry_run(command: &mut Command, line: u32) -> Result<u8, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary aa4b9fe55e34554df841a17e42a2560dfc36c2da05033494f45ad2a13c9b69e4 Print the parameter diagnostic returned by parameter.
 fn missing_parameter(line: u32, name: &str, required: Option<&str>) -> u8 {
     let mac = cfg!(target_os = "macos");
-    let detail = required.unwrap_or(if mac {
-        "unbound variable"
-    } else {
-        "parameter not set"
-    });
+    let (detail, code) = parameter(mac, required);
     eprintln!("{}", entry_message(line, &format!("{name}: {detail}")));
-    if mac { 1 } else { 2 }
+    code
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1213,15 +1280,19 @@ struct CompilerBinding {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 525b125e3a23909b3b2c61ace3413d4beef1dc8a17341067b16ff7d2b793eb79 Iterate native PATH components and supply file and EXEC_OK probes to executable_probe.
 fn path_has_program(name: &str) -> bool {
     let paths = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&paths).any(|dir| {
         let path = dir.join(name);
-        path.is_file() && rustix::fs::access(&path, rustix::fs::Access::EXEC_OK).is_ok()
+        executable_probe(path.is_file(), || {
+            rustix::fs::access(&path, rustix::fs::Access::EXEC_OK).is_ok()
+        })
     })
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5b4517f9ac41296df40c1d8fc6a18ccae5fd9d7f137a6cb611e0dcc984c0a77d Construct a native Command with the optional mise trust directory.
 fn staged_command(name: &str, directory: Option<&Path>) -> Command {
     let mut command = Command::new(name);
     if let Some(directory) = directory {
@@ -1231,6 +1302,7 @@ fn staged_command(name: &str, directory: Option<&Path>) -> Command {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 522a2bf1c45fe6b92f0f8feea492ba5daf2bb3f44ea2a43c1f8b7dbb880f958f Create the stage file, pipe and command arguments and join the awk worker for pipeline.
 fn refresh_component_recipe(
     plan: &ComponentInstall,
     recipe: &Path,
@@ -1284,9 +1356,11 @@ fn refresh_component_recipe(
             });
             let result = entry_output(sed.stdin(reader), plan.lines.refresh);
             drop(sed);
-            awk.join()
-                .map_err(|_| "awk worker did not finish".to_string())??;
-            result
+            let worker = awk
+                .join()
+                .map_err(|_| "awk worker did not finish".to_string())
+                .and_then(|r| r);
+            pipeline(result, worker)
         })?
     } else {
         entry_output(sed.arg(recipe).stdin(Stdio::inherit()), plan.lines.refresh)?
@@ -1298,6 +1372,7 @@ fn refresh_component_recipe(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 975ec8cf4cb4e29048da8c35dd5780cea587168f2cb0ed8b56ed1f2b6a56ca02 Supply uname, dpkg-query, stage file and apt commands to package_update and on_success.
 fn prepare_component_binutils(
     plan: &ComponentBinutils,
     stage: &Path,
@@ -1309,55 +1384,54 @@ fn prepare_component_binutils(
         command("uname").arg("-s").stderr(Stdio::inherit()),
         plan.platform_line,
     )?;
-    if &platform.stdout[..command_path_end(&platform.stdout)] != b"Linux" {
-        return Ok(0);
-    }
-    let query = entry_output(
-        command("dpkg-query")
-            .args(["-W", "-f=${Version}", "binutils-x86-64-linux-gnu"])
-            .stderr(Stdio::inherit()),
-        plan.query_line,
-    )?;
-    if !crate::verified_bindings::hosted_setup::needs_package(
+    package_update(
+        &platform.stdout[..command_path_end(&platform.stdout)],
         plan.version.as_bytes(),
-        &query.stdout[..command_path_end(&query.stdout)],
-    ) {
-        return Ok(0);
-    }
-    *line = plan.source_line;
-    let list = stage.join("binutils.list");
-    let mut file = fs::File::create(&list).map_err(|error| error.to_string())?;
-    writeln!(file, "{}", plan.source).map_err(|error| error.to_string())?;
-    drop(file);
-    let mut source_list = std::ffi::OsString::from("Dir::Etc::sourcelist=");
-    source_list.push(list);
-    let apt = || {
-        let mut cmd = command("sudo");
-        cmd.args(["apt-get", "-o"]).arg(&source_list).args([
-            "-o",
-            "Dir::Etc::sourceparts=-",
-            "-o",
-            "APT::Get::List-Cleanup=false",
-        ]);
-        cmd
-    };
-    *line = plan.update_line;
-    let status = entry_run(apt().arg("update"), *line)?;
-    if status != 0 {
-        return Ok(status);
-    }
-    *line = plan.install_line;
-    entry_run(
-        apt()
-            .args([
-                "install",
-                "--yes",
-                "--no-remove",
-                "--no-install-recommends",
-                "--allow-downgrades",
-            ])
-            .arg(format!("binutils={}", plan.version)),
-        *line,
+        || {
+            let mut query = entry_output(
+                command("dpkg-query")
+                    .args(["-W", "-f=${Version}", "binutils-x86-64-linux-gnu"])
+                    .stderr(Stdio::inherit()),
+                plan.query_line,
+            )?;
+            query.stdout.truncate(command_path_end(&query.stdout));
+            Ok(query.stdout)
+        },
+        || {
+            *line = plan.source_line;
+            let list = stage.join("binutils.list");
+            let mut file = fs::File::create(&list).map_err(|error| error.to_string())?;
+            writeln!(file, "{}", plan.source).map_err(|error| error.to_string())?;
+            drop(file);
+            let mut source_list = std::ffi::OsString::from("Dir::Etc::sourcelist=");
+            source_list.push(list);
+            let apt = || {
+                let mut cmd = command("sudo");
+                cmd.args(["apt-get", "-o"]).arg(&source_list).args([
+                    "-o",
+                    "Dir::Etc::sourceparts=-",
+                    "-o",
+                    "APT::Get::List-Cleanup=false",
+                ]);
+                cmd
+            };
+            *line = plan.update_line;
+            on_success(entry_run(apt().arg("update"), *line), || {
+                *line = plan.install_line;
+                entry_run(
+                    apt()
+                        .args([
+                            "install",
+                            "--yes",
+                            "--no-remove",
+                            "--no-install-recommends",
+                            "--allow-downgrades",
+                        ])
+                        .arg(format!("binutils={}", plan.version)),
+                    *line,
+                )
+            })
+        },
     )
 }
 
@@ -1477,6 +1551,7 @@ pub fn ci_install_component(request: &Path, args: &[std::ffi::OsString]) -> Resu
 
 /// Resolve the manager and retain its temporary directory throughout the installation.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 33bc8b7162590260243d236bb0cd0336aac59bf7bf8936102abb5ff69bbfa287 Pass the caller OS string and installation callback to run_ci_manager without a component recipe.
 pub(crate) fn with_ci_manager(
     stage_prefix: &str,
     data_directory: Option<&std::ffi::OsStr>,
@@ -1715,6 +1790,7 @@ fn run_ci_manager(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e1d8f4518e1bd10d4a00fde13d35e8e33bc592372c85e1567896d9db42f1cf9c Pass native tool arguments and the trust setting to link_tools_at.
 pub fn ci_link_tools(
     manager: &std::ffi::OsStr,
     tools: &[std::ffi::OsString],
@@ -1736,6 +1812,7 @@ fn link_tools_at(
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::process::ExitStatusExt;
 
+    // verus-boundary bf4ff0f7e34e2fd41dd4912bb8e5feb8b3fbbec5bb195edc9ad1dda3c04350f5 Decode Unix exit and signal observations for shell_exit.
     fn exit(status: std::process::ExitStatus) -> u8 {
         crate::verified_bindings::native_policy::shell_exit(status.code(), status.signal())
     }

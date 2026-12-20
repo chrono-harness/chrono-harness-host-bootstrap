@@ -3391,3 +3391,66 @@ fn workflow_selection_preserves_independent_targets_and_rejects_invalid_registri
     assert_eq!(include_check(false, true, true, || "empty"), Ok(false));
     assert_eq!(include_check(false, true, false, || "empty"), Ok(true));
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn entry_lookup_and_pipeline_preserve_platform_and_worker_failures() {
+    use chrono_host_bootstrap::template::*;
+    assert_eq!(lookup_failure(false, true, false, false, true), None);
+    assert_eq!(lookup_failure(true, false, false, true, true), None);
+    assert_eq!(
+        lookup_failure(true, true, false, true, true),
+        Some((false, "command not found", 127))
+    );
+    assert_eq!(
+        lookup_failure(true, false, true, true, true),
+        Some((true, "Permission denied", 1))
+    );
+    assert_eq!(
+        lookup_failure(true, false, true, false, true),
+        Some((false, "Permission denied", 127))
+    );
+    assert_eq!(parameter(false, None), ("parameter not set", 2));
+    assert_eq!(parameter(true, Some("required")), ("required", 1));
+    assert!(!executable_probe(false, || panic!()));
+    assert_eq!(pipeline::<u8, u8, _>(Err("sed"), Err("awk")), Err("awk"));
+    assert_eq!(pipeline::<_, _, ()>(Ok(17), Ok(9)), Ok(17));
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn package_installer_runs_only_after_a_required_successful_update() {
+    use chrono_host_bootstrap::template::{on_success, package_update};
+    assert_eq!(
+        package_update::<(), _, _>(b"Darwin", b"v", || panic!(), || panic!()),
+        Ok(0)
+    );
+    assert_eq!(
+        package_update::<(), _, _>(b"Linux", b"v", || Ok(vec![118]), || panic!()),
+        Ok(0)
+    );
+    assert_eq!(
+        package_update(b"Linux", b"v", || Err("query"), || panic!()),
+        Err("query")
+    );
+    for code in [Ok(7), Err("launch")] {
+        assert_eq!(
+            package_update(
+                b"Linux",
+                b"v",
+                || Ok(vec![]),
+                || on_success(code, || panic!())
+            ),
+            code
+        );
+    }
+    assert_eq!(
+        package_update(
+            b"Linux",
+            b"v",
+            || Ok(vec![119]),
+            || on_success(Ok(0), || Err("install"))
+        ),
+        Err("install")
+    );
+}
