@@ -197,7 +197,9 @@ pub use native::install;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{Component, Failure, Link, Storage, binding, install_rust, plain_asset};
+    use super::{
+        Component as ComponentSource, Failure, Link, Storage, binding, install_rust, plain_asset,
+    };
     use crate::{
         template::{command_path_end, component_path, with_ci_manager},
         verified_bindings::{ci_storage, native_policy::shell_exit},
@@ -387,13 +389,13 @@ mod native {
         let mut selected = std::collections::BTreeMap::new();
         for (name, variable) in &request.components {
             match super::component(hosted, nonempty(variable)) {
-                Component::Missing => {
+                ComponentSource::Missing => {
                     return Err(Failure::Error(format!(
                         "{variable}: missing fixed {name} from the installation Action"
                     )));
                 }
-                Component::Download => (),
-                Component::Fixed(path) => {
+                ComponentSource::Download => (),
+                ComponentSource::Fixed(path) => {
                     selected.insert(name, path);
                 }
             }
