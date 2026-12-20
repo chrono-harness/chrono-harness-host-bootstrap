@@ -331,7 +331,17 @@ fn main() -> ExitCode {
         (Some(tool @ ("cargo" | "rustc")), ["--version"])
             if env::var("RUSTUP_TOOLCHAIN").as_deref() == Ok("1.95.0") =>
         {
-            println!("{tool} 1.95.0 (fixture)");
+            if let Some(path) = env::var_os("TEST_REPLACE") {
+                std::fs::rename(path, executable).unwrap();
+            }
+            if env::var_os("TEST_FAIL").is_some() {
+                eprintln!("probe unavailable");
+                return ExitCode::from(17);
+            }
+            println!(
+                "{tool} {}",
+                env::var("TEST_VERSION").unwrap_or("1.95.0 (fixture)".into())
+            );
         }
         _ => return ExitCode::from(99),
     }

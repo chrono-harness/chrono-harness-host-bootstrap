@@ -450,8 +450,7 @@ impl<'a> Construction<'a> {
         for directory in &prepared.host_directories {
             fs::create_dir_all(directory).map_err(|error| error.to_string())?;
         }
-        let selected =
-            prepared.activate(self.root, Some(&self.declarations), &self.profile.tools)?;
+        let selected = prepared.activate(self.root, Some(&self.declarations))?;
         self.report
             .versions
             .insert("cargo".into(), selected.versions.cargo.clone());
@@ -563,7 +562,6 @@ impl<'a> Construction<'a> {
                 environment_text(&selected.environment, "PATH")?.as_deref(),
             )?,
             &self.profile.rust_toolchain,
-            &self.profile.tools,
             &selected.environment,
         )?;
         let original = selected

@@ -3,6 +3,17 @@
   "repository": "chrono-harness/chrono-harness-host-bootstrap",
   "requirements": [
     {
+      "id": "host-bootstrap/tool-selection",
+      "title": "按平台选择 Rust 工具并绑定本次执行",
+      "behavior": "Rustup 使用配置中的工具链选择本机程序。登记声明工具来源，运行原件保留实际路径、版本和摘要。",
+      "acceptance": [
+        "直接声明和 v2 平台登记不允许预置程序身份。兼容升级不重写登记，命令失败保留原诊断。",
+        "探测与构建期间发现的替换、编译器重定向和不相符的复用证据不能产生通过结果。"
+      ],
+      "requires": [],
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/276"]
+    },
+    {
       "id": "host-bootstrap/native-scratch",
       "title": "原生检查目录按最后活动回收",
       "behavior": "自动回收使用整机根目录锁、已登记业务根、完整归属和独占目录租约。修改时间须同时满足六小时下限与宿主诊断窗口。",
@@ -88,5 +99,13 @@
       ]
     }
   ],
-  "deliveries": []
+  "deliveries": [
+    {
+      "requirement": "host-bootstrap/tool-selection",
+      "tag": "v0.2.0",
+      "change": "added",
+      "state": "planned",
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/276"]
+    }
+  ]
 }

@@ -2,9 +2,9 @@
 #[cfg(not(verus_keep_ghost))]
 use crate::codec::{json, typed};
 #[cfg(not(verus_keep_ghost))]
-use crate::files::{file_identity, resolve_program};
+use crate::files::file_identity;
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_bindings::{self as policy, ConfiguredAction, DeclarationSource, Executable};
+use crate::verified_bindings::{self as policy, DeclarationSource, Executable};
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
@@ -34,13 +34,25 @@ pub fn native_platform() -> Result<NativePlatform, String> {
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Binding {
+    Rustup,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Binding {
-    pub path: Option<String>,
-    pub sha256: String,
-    pub version: String,
-    #[serde(default)]
-    pub allow_relocation: bool,
+struct Registry {
+    #[serde(rename = "schema")]
+    _schema: String,
+    platforms: BTreeMap<String, Platform>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Platform {
+    tools: Tools<Binding>,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -54,7 +66,6 @@ pub struct Tools<T> {
 #[cfg(not(verus_keep_ghost))]
 pub struct Declarations {
     pub tools: Tools<Binding>,
-    registry: bool,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -83,123 +94,59 @@ impl Declarations {
             required,
             platform_matches,
         );
-        let registry = matches!(source, DeclarationSource::Registry);
         let tools = match source {
             DeclarationSource::Reject => {
                 return Err("conflicting or missing native bootstrap binding declarations".into());
             }
             DeclarationSource::Unbound => return Ok(None),
-            DeclarationSource::Direct => typed::<Tools<Binding>>(&config["tool_bindings"])?,
+            DeclarationSource::Direct => typed::<Tools<Binding>>(&config["tool_bindings"])
+                .map_err(|e| {
+                    format!("tool_bindings: use cargo and rustc with source rustup: {e}")
+                })?,
             DeclarationSource::Registry => {
-                let _: String = typed(&config["tool_bindings_registry"])?;
+                let path: String = typed(&config["tool_bindings_registry"])?;
                 let bytes =
                     registry_bytes.ok_or("bootstrap toolchain registry bytes are missing")?;
-                let registered = json(bytes)?;
-                let schema: String = typed(&registered["schema"])?;
-                let toolchain: String = typed(&registered["rust_toolchain"])?;
-                let expected: String = typed(&config["rust_toolchain"])?;
-                if !policy::registry_matches(&schema, &toolchain, &expected) {
-                    return Err("bootstrap toolchain registry differs".into());
+                let registered = json(bytes).map_err(|e| format!("{path}: {e}"))?;
+                if !policy::registry_matches(registered["schema"].as_str().unwrap_or("")) {
+                    return Err(format!(
+                        "{path}: use chrono-bootstrap-toolchains/v2 with platform tools"
+                    ));
                 }
-                #[derive(Deserialize)]
-                struct RegistryTool {
-                    sha256: String,
-                    version: String,
-                }
+                let mut registry: Registry =
+                    typed(&registered).map_err(|e| format!("{path}: {e}"))?;
                 let key = format!("{}/{}", native.system, native.machine);
-                let original: Tools<RegistryTool> = typed(&registered["platforms"][&key]["tools"])?;
-                let binding = |tool: RegistryTool| Binding {
-                    path: None,
-                    sha256: tool.sha256,
-                    version: tool.version,
-                    allow_relocation: true,
-                };
-                Tools {
-                    cargo: binding(original.cargo),
-                    rustc: binding(original.rustc),
-                }
+                registry
+                    .platforms
+                    .remove(&key)
+                    .ok_or_else(|| format!("{path}: missing platforms.{key}"))?
+                    .tools
             }
         };
-        for (name, binding) in [("cargo", &tools.cargo), ("rustc", &tools.rustc)] {
-            if !policy::binding_valid(binding.sha256.as_bytes(), registry, binding.path.is_some()) {
-                return Err(format!("invalid {name} executable binding"));
-            }
-        }
-        Ok(Some(Self { tools, registry }))
+        Ok(Some(Self { tools }))
     }
 
-    /// 原命令只读查询 Rustup；先核选中文件摘要，再允许执行版本查询。
+    /// Rustup selects both tools. Bind only the observations of this invocation.
     pub fn select(
         &self,
         root: &Path,
         rustup: &Path,
         toolchain: &str,
-        configured: &BTreeMap<String, String>,
         environment: &Environment,
     ) -> Result<Tools<Executable>, String> {
-        let observe = |name: &str, binding: &Binding| -> Result<Executable, String> {
+        let observe = |name: &str, source: &Binding| -> Result<Executable, String> {
+            let Binding::Rustup = source;
             let output = capture(
                 root,
                 rustup,
                 &["which", "--toolchain", toolchain, name],
                 environment,
             )?;
-            let selected_path = PathBuf::from(output_text(output, "rustup which")?);
-            if !selected_path.is_absolute() {
+            let path = PathBuf::from(output_text(output, "rustup which")?);
+            if !path.is_absolute() {
                 return Err(format!("rustup selected non-absolute {name} path"));
             }
-            physical_file(&selected_path)?;
-            let selected =
-                probe_bound_tool(&file_identity(&selected_path)?.0, &binding.sha256, || {
-                    executable(root, &selected_path, name, environment)
-                })
-                .ok_or_else(|| format!("bound {name} identity mismatch"))??;
-            let expected = Executable {
-                path: binding
-                    .path
-                    .as_ref()
-                    .map(|path| root.join(path))
-                    .unwrap_or_default()
-                    .to_str()
-                    .ok_or("non UTF-8 executable path")?
-                    .to_owned(),
-                sha256: binding.sha256.clone(),
-                version: binding.version.clone(),
-            };
-            if !policy::selected_matches(&selected, &expected, binding.allow_relocation) {
-                return Err(format!("bound {name} identity or relocation mismatch"));
-            }
-            match policy::configured_action(
-                configured.get(name).map(String::as_str),
-                binding.path.as_deref(),
-                binding.allow_relocation,
-                self.registry,
-            ) {
-                ConfiguredAction::Missing => {
-                    return Err(format!("tool_bindings requires configured {name}"));
-                }
-                ConfiguredAction::Observe => {
-                    let path = environment
-                        .get(OsStr::new("PATH"))
-                        .map(|value| value.to_str().ok_or("non UTF-8 PATH"))
-                        .transpose()?;
-                    let configured_path = resolve_program(root, &configured[name], path)?;
-                    let actual = executable(root, &configured_path, name, environment)?;
-                    if !policy::payload_equal(&actual, &selected) {
-                        return Err(format!("configured {name} selection differs from binding"));
-                    }
-                }
-                ConfiguredAction::Retired | ConfiguredAction::NotDeclared => {}
-            }
-            let prefix = format!("{name} {toolchain}");
-            if !policy::version_matches(
-                selected.version.as_bytes(),
-                prefix.as_bytes(),
-                name == "cargo",
-            ) {
-                return Err(format!("{name} toolchain selection mismatch"));
-            }
-            Ok(selected)
+            executable(root, &path, name, environment)
         };
         let cargo = observe("cargo", &self.tools.cargo)?;
         let rustc = observe("rustc", &self.tools.rustc)?;
@@ -253,14 +200,17 @@ fn executable(
     environment: &Environment,
 ) -> Result<Executable, String> {
     physical_file(path)?;
-    let version = output_text(capture(root, path, &["--version"], environment)?, name)?;
-    let prefix = format!("{name} ");
-    if !policy::byte_prefix(version.as_bytes(), prefix.as_bytes()) {
-        return Err(format!("bound {name} version mismatch"));
+    let (before, _) = file_identity(path)?;
+    let output = capture(root, path, &["--version"], environment)?;
+    physical_file(path)?;
+    let (after, _) = file_identity(path)?;
+    let version = output_text(output, name)?;
+    if !probe_unchanged(&before, &after) {
+        return Err(format!("{name} changed during version probe"));
     }
     Ok(Executable {
         path: path.to_str().ok_or("non UTF-8 executable path")?.to_owned(),
-        sha256: file_identity(path)?.0,
+        sha256: before,
         version,
     })
 }
@@ -308,16 +258,11 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
-/// A mismatch stops before execution. A matching file preserves the
-/// version probe's output, including any launch or decoding failure.
-pub fn probe_bound_tool<T, F: FnOnce() -> T>(digest: &str, expected: &str, probe: F)
-    -> (observed: Option<T>)
-    requires probe.requires(()),
-    ensures
-        observed.is_some() == (digest@ == expected@),
-        observed.is_some() ==> probe.ensures((), observed.unwrap()),
+/// Compare only observations from opposite ends of the same command.
+pub fn probe_unchanged(before:&str,after:&str) -> (valid:bool)
+    ensures valid == (before@ == after@),
 {
-    if equal_text(digest, expected) { Some(probe()) } else { None }
+    equal_text(before,after)
 }
 
 pub fn native_platform_names<'a>(os: &'a str, arch: &'a str)

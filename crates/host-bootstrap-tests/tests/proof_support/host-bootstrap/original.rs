@@ -8,19 +8,10 @@ use vstd::prelude::*;
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
-fn a_digest_mismatch_never_invokes_the_version_probe() {
-    use chrono_host_bootstrap::bindings::probe_bound_tool;
-    let skipped: Option<()> =
-        probe_bound_tool("other", "pinned", || panic!("unbound version query"));
-    assert_eq!(skipped, None);
-    assert_eq!(
-        probe_bound_tool("pinned", "pinned", || Ok::<_, ()>("v")),
-        Some(Ok("v"))
-    );
-    assert_eq!(
-        probe_bound_tool("pinned", "pinned", || Err::<(), _>("launch")),
-        Some(Err("launch"))
-    );
+fn probe_rejects_a_replacement_during_execution() {
+    use chrono_host_bootstrap::bindings::probe_unchanged;
+    assert!(!probe_unchanged("before", "after"));
+    assert!(probe_unchanged("before", "before"));
 }
 
 #[cfg(not(verus_keep_ghost))]

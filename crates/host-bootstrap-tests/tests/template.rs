@@ -1741,6 +1741,18 @@ fn derived_host_rebinds_registered_workflows_once_and_preserves_custom_policy() 
             fs::write(root.join(path), direct.to_string()).unwrap();
         }
         fs::write(root.join(inherited), WORKFLOW).unwrap();
+        if matches!(
+            config["schema"].as_str(),
+            Some("chrono-git-configs/v2" | "chrono-git-configs/v3")
+        ) {
+            assert!(
+                run(root, None, NEW_HOST)
+                    .unwrap_err()
+                    .contains("chrono-git-configs/v1")
+            );
+            assert_eq!(fs::read_to_string(root.join(inherited)).unwrap(), WORKFLOW);
+            continue;
+        }
         run(root, None, NEW_HOST).unwrap();
         let expected = WORKFLOW.replace("ma\\u0069n", "trunk");
         assert_eq!(fs::read_to_string(root.join(inherited)).unwrap(), expected);

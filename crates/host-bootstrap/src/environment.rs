@@ -302,7 +302,6 @@ impl Prepared {
         self,
         root: &Path,
         declarations: Option<&Declarations>,
-        configured: &BTreeMap<String, String>,
     ) -> Result<Selected, Failure> {
         let mut environment = self.environment;
         let path = environment
@@ -362,19 +361,17 @@ impl Prepared {
             );
         }
         let bindings = declarations
-            .map(|declared| {
-                declared.select(root, &rustup, &self.toolchain, configured, &environment)
-            })
+            .map(|declared| declared.select(root, &rustup, &self.toolchain, &environment))
             .transpose()?;
         let version = |name: &str, selected: Option<&Executable>| -> Result<String, String> {
             let path = environment
                 .get(OsStr::new("PATH"))
                 .map(|v| v.to_str().ok_or("non UTF-8 PATH"))
                 .transpose()?;
-            let executable = match selected {
-                Some(value) => PathBuf::from(&value.path),
-                None => resolve_program(root, name, path)?,
-            };
+            if let Some(value) = selected {
+                return Ok(value.version.clone());
+            }
+            let executable = resolve_program(root, name, path)?;
             bindings::output_text(
                 bindings::capture(root, &executable, &["--version"], &environment)?,
                 name,
@@ -384,10 +381,6 @@ impl Prepared {
             cargo: version("cargo", bindings.as_ref().map(|value| &value.cargo))?,
             rustc: version("rustc", bindings.as_ref().map(|value| &value.rustc))?,
         };
-        let expected = format!("rustc {}", self.toolchain);
-        if !policy::version_matches(versions.rustc.as_bytes(), expected.as_bytes(), false) {
-            return Err("unexpected rustc version".into());
-        }
         if let Some(selected) = &bindings {
             environment.insert("RUSTC".into(), selected.rustc.path.clone().into());
             environment.insert("RUSTC_WRAPPER".into(), "".into());
@@ -409,8 +402,7 @@ pub fn select(
     native: &NativePlatform,
     registry: Option<&[u8]>,
     inherited: &Environment,
-    configured: &BTreeMap<String, String>,
 ) -> Result<Selected, Failure> {
     let declarations = Declarations::parse(config, native, registry)?;
-    Prepared::parse(root, config, inherited)?.activate(root, declarations.as_ref(), configured)
+    Prepared::parse(root, config, inherited)?.activate(root, declarations.as_ref())
 }

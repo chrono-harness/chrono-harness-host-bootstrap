@@ -725,10 +725,10 @@ pub fn platform_matches(declared: Option<&NativePlatform>, native: &NativePlatfo
     }
 }
 
-pub fn registry_matches(schema: &str, version: &str, expected_version: &str) -> (valid: bool)
-    ensures valid <==> (schema@ == "chrono-bootstrap-toolchains/v1"@ && version@ == expected_version@),
+pub fn registry_matches(schema: &str) -> (valid: bool)
+    ensures valid <==> (schema@ == "chrono-bootstrap-toolchains/v2"@),
 {
-    equal_text(schema, "chrono-bootstrap-toolchains/v1") && equal_text(version, expected_version)
+    equal_text(schema, "chrono-bootstrap-toolchains/v2")
 }
 
 pub fn byte_prefix(bytes: &[u8], prefix: &[u8]) -> (matched: bool)
@@ -750,17 +750,6 @@ pub fn byte_prefix(bytes: &[u8], prefix: &[u8]) -> (matched: bool)
     true
 }
 
-// prefix 是调用方组装的精确工具名、空格和工具链版本。
-pub fn version_matches(bytes: &[u8], prefix: &[u8], allow_exact: bool) -> (valid: bool)
-    ensures valid <==> (prefix@.len() <= bytes@.len()
-        && (forall|i: int| 0 <= i < prefix@.len() ==> bytes@[i] == prefix@[i])
-        && ((allow_exact && bytes@.len() == prefix@.len())
-            || (bytes@.len() > prefix@.len() && bytes@[prefix@.len() as int] == 32))),
-{
-    byte_prefix(bytes, prefix) && ((allow_exact && bytes.len() == prefix.len())
-        || (bytes.len() > prefix.len() && bytes[prefix.len()] == 32))
-}
-
 pub fn declaration_source(
     registry: bool, direct: bool, native: bool, required: bool, native_matches: bool,
 ) -> (out: DeclarationSource)
@@ -779,14 +768,6 @@ pub fn declaration_source(
         DeclarationSource::Reject
     } else if direct { DeclarationSource::Direct }
     else { DeclarationSource::Unbound }
-}
-
-pub fn binding_valid(bytes: &[u8], registry: bool, has_path: bool) -> (valid: bool)
-    ensures valid <==> (bytes@.len() == 64
-        && (forall|i: int| 0 <= i < bytes@.len() ==> hash_byte(bytes@[i]))
-        && (registry || has_path)),
-{
-    valid_sha256(bytes) && (registry || has_path)
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, serde::Deserialize, serde::Serialize))]
@@ -817,40 +798,6 @@ pub fn selected_matches(
 {
     payload_equal(selected, expected)
         && (relocatable || equal_text(selected.path.as_str(), expected.path.as_str()))
-}
-
-pub enum ConfiguredAction { Observe, Retired, Missing, NotDeclared }
-
-pub fn configured_action(
-    configured: Option<&str>, declared_path: Option<&str>, relocatable: bool,
-    registry: bool,
-) -> (out: ConfiguredAction)
-    ensures
-        (out is Retired) <==> (configured is Some && declared_path is Some
-            && relocatable && configured.unwrap()@ == declared_path.unwrap()@),
-        (out is Observe) <==> (configured is Some
-            && !(declared_path is Some && relocatable
-                && configured.unwrap()@ == declared_path.unwrap()@)),
-        (out is Missing) <==> (configured is None && !registry),
-        (out is NotDeclared) <==> (configured is None && registry),
-{
-    match configured {
-        None => {
-            if registry { ConfiguredAction::NotDeclared }
-            else { ConfiguredAction::Missing }
-        },
-        Some(actual) => {
-            match declared_path {
-                Some(expected) => {
-                    if relocatable && equal_text(actual, expected) {
-                        return ConfiguredAction::Retired;
-                    }
-                },
-                None => {},
-            }
-            ConfiguredAction::Observe
-        },
-    }
 }
 
 // 调用方先按现行合同解析 selected／非空 inherited 的物理路径；空值原样保留。
