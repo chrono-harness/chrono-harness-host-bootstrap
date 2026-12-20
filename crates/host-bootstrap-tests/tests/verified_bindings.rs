@@ -2117,3 +2117,152 @@ fn fixed_installation_never_downgrades_a_hosted_component_failure() {
         Err("disk".into())
     );
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn owner_reuse_and_publication_stop_at_the_first_error() {
+    use chrono_host_bootstrap::owner::{
+        adoption_args, capabilities, qualify_original, query_reply, reuse_candidate,
+    };
+    let adoption = || Ok(Some((7, String::from("current"))));
+    assert_eq!(
+        reuse_candidate(false, || panic!(), adoption, None),
+        Ok(None)
+    );
+    assert_eq!(
+        reuse_candidate(true, || Err("inventory".into()), adoption, None),
+        Err("inventory".into())
+    );
+    assert_eq!(
+        reuse_candidate(true, || Ok(false), || panic!(), None),
+        Ok(None::<i32>)
+    );
+    assert_eq!(
+        reuse_candidate(true, || Ok(true), || Ok(None), None),
+        Ok(None::<i32>)
+    );
+    assert_eq!(
+        reuse_candidate(true, || Ok(true), || Err("query".into()), None),
+        Err::<Option<i32>, _>("query".into())
+    );
+    for observed in [None, Some("different")] {
+        assert_eq!(
+            reuse_candidate(true, || Ok(true), adoption, observed).unwrap_err(),
+            "owner construction must belong to the current candidate"
+        );
+    }
+    assert_eq!(
+        reuse_candidate(true, || Ok(true), adoption, Some("current")),
+        Ok(Some(7))
+    );
+    assert_eq!(
+        qualify_original(Err::<Option<i32>, _>(1), |_| panic!(), || panic!()),
+        Err::<i32, _>(1)
+    );
+    assert_eq!(
+        qualify_original(Ok(Some(7)), |id| Err(id), || panic!()),
+        Err::<i32, _>(7)
+    );
+    assert_eq!(
+        qualify_original(Ok(None::<i32>), |_| panic!(), || Ok(8)),
+        Ok::<_, i32>(8)
+    );
+    assert!(capabilities(false, || panic!()).is_err());
+    assert!(capabilities(true, || Ok(false)).is_err());
+    assert_eq!(
+        capabilities(true, || Err("descriptor".into())).unwrap_err(),
+        "descriptor"
+    );
+    assert!(capabilities(true, || Ok(true)).is_ok());
+    assert_eq!(
+        adoption_args("/", "bin", false, Some("id")),
+        ["adopted-owner-v1", "/", "bin"]
+    );
+    assert_eq!(
+        adoption_args("/", "bin", true, None),
+        ["adopted-owner-v1", "/", "bin", "--if-installed"]
+    );
+    assert_eq!(
+        adoption_args("/", "bin", true, Some("id")),
+        ["adopted-owner-v1", "/", "bin", "--if-installed", "id"]
+    );
+    assert_eq!(query_reply(false, || 91, || panic!()), Err::<(), _>(91));
+    assert_eq!(query_reply(true, || panic!(), || Err(13)), Err::<(), _>(13));
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn stage_recovery_never_swallows_failed_observations() {
+    use chrono_host_bootstrap::owner::{
+        StageSource::*, inventory_root, recovery_report, stable_file, stage_source,
+    };
+    assert_eq!(inventory_root(b"worktree /a \xff").unwrap(), b"/a \xff");
+    assert!(inventory_root(b"worktree ").is_err());
+    assert!(inventory_root(b"worktree relative").is_err());
+    assert!(inventory_root(b"branch /main").is_err());
+    let before = (10, 4, 3);
+    assert!(stable_file("1", "1", before, before, 10));
+    assert!(!stable_file("1", "2", before, before, 10));
+    assert!(!stable_file("1", "1", before, (10, 4, 4), 10));
+    assert!(!stable_file("1", "1", before, before, 9));
+    assert_eq!(
+        stage_source(false, "a", || panic!(), || panic!()),
+        Ok::<_, i32>(Retained)
+    );
+    assert_eq!(stage_source(true, "a", || Err(7), || panic!()), Err(7));
+    assert_eq!(
+        stage_source(true, "a", || Ok(false), || panic!()),
+        Ok::<_, i32>(Recover)
+    );
+    assert_eq!(stage_source(true, "a", || Ok(true), || Err(8)), Err(8));
+    assert_eq!(
+        stage_source(true, "a", || Ok(true), || Ok("a".into())),
+        Ok::<_, i32>(Slot)
+    );
+    assert_eq!(
+        stage_source(true, "a", || Ok(true), || Ok("b".into())),
+        Ok::<_, i32>(Recover)
+    );
+    assert!(recovery_report(true, true, Some("id"), "id"));
+    assert!(!recovery_report(false, true, Some("id"), "id"));
+    assert!(!recovery_report(true, false, Some("id"), "id"));
+    assert!(!recovery_report(true, true, None, "id"));
+    assert!(!recovery_report(true, true, Some("old"), "id"));
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn protected_install_requires_local_or_shared_identity_and_same_content() {
+    use chrono_host_bootstrap::owner::{shared_install, shared_target};
+    let current = Some(("bin", "old"));
+    assert!(
+        shared_install(
+            false,
+            || -> Result<(), String> { panic!() },
+            || panic!(),
+            |_| panic!()
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        shared_install(true, || Ok(1), || Ok(false), |_| panic!()).unwrap_err(),
+        "lifecycle install destination differs from participation"
+    );
+    assert_eq!(
+        shared_install(true, || Ok(1), || Ok(true), |_| Err("read".into())).unwrap_err(),
+        "read"
+    );
+    assert!(shared_target(true, None, || panic!(), || panic!()).is_err());
+    assert!(shared_target(false, None, || Ok("bin".into()), || panic!()).is_ok());
+    assert_eq!(
+        shared_target(false, None, || Err("missing".into()), || panic!()).unwrap_err(),
+        "missing"
+    );
+    assert!(shared_target(false, current, || Ok("other".into()), || panic!()).is_ok());
+    assert!(shared_target(false, current, || Ok("bin".into()), || Ok("new".into())).is_err());
+    assert!(shared_target(true, current, || panic!(), || Ok("old".into())).is_ok());
+    assert_eq!(
+        shared_target(true, current, || panic!(), || Err("unreadable".into())).unwrap_err(),
+        "unreadable"
+    );
+}
