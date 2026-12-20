@@ -3454,3 +3454,154 @@ fn package_installer_runs_only_after_a_required_successful_update() {
         Err("install")
     );
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn stage_plan_rejects_bad_tool_names_and_unsupported_recipe_paths() {
+    use chrono_host_bootstrap::template::*;
+    let names = ["a".into(), "2-".into()];
+    assert!(validate_plan(b"_.-", Some(true), Some(&names)).is_ok());
+    for prefix in [b"".as_slice(), b"a/b", b"a b"] {
+        assert!(validate_plan(prefix, Some(true), None).is_err());
+    }
+    assert!(validate_plan(b"x", Some(false), None).is_err());
+    assert!(validate_plan(b"x", None, Some(&names)).is_err());
+    assert!(validate_plan(b"x", Some(true), Some(&[])).is_err());
+    assert!(validate_plan(b"x", Some(true), Some(&["first".into(), "bad_name".into()])).is_err());
+    assert!(!valid_declaration(b"-name", b"CHECK"));
+    assert!(!valid_declaration(b"name", b"CHECK_1"));
+    assert!(valid_declaration(b"name-1", b"CHECK_ME"));
+    assert!(valid_declaration(b"name", b""));
+    assert_eq!(origin_parts(Some(None), Some(("host", "name"))), None);
+    assert_eq!(
+        origin_parts(None, Some(("host", "name"))),
+        Some(("host", "name"))
+    );
+    assert!(!same_directory(1, 2, 1, 3));
+    assert!(diagnostic_line(false, "abc").is_err());
+    assert!(check_stage(true, true, false).is_err());
+    assert!(check_stage(false, true, true).is_err());
+    assert!(check_stage(true, false, true).is_err());
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn installation_stops_before_executing_any_unverified_manager() {
+    use chrono_host_bootstrap::template::*;
+    assert_eq!(choose_manager(false, false, false), Manager::Reject);
+    assert_eq!(choose_manager(true, true, false), Manager::Existing);
+    assert_eq!(choose_manager(true, true, true), Manager::Stage);
+    assert_eq!(choose_manager(false, true, false), Manager::Stage);
+    assert_eq!(
+        stage_after_refresh::<(), _>(Ok(15), || panic!(), true),
+        Ok(Err(15))
+    );
+    assert_eq!(
+        stage_after_refresh(Ok(0), || Err("packages"), true),
+        Err("packages")
+    );
+    assert_eq!(
+        stage_after_refresh::<(), _>(Ok(0), || Ok(0), true),
+        Ok(Ok(true))
+    );
+    assert_eq!(
+        bind_manager::<(), _, _, _>(Ok(2), || panic!(), || panic!(), || panic!()),
+        Ok(2)
+    );
+    assert_eq!(
+        bind_manager::<(), _, _, _>(Ok(0), || Ok(8), || panic!(), || panic!()),
+        Ok(8)
+    );
+    assert_eq!(
+        bind_manager(Ok(0), || Ok(0), || Err("chmod"), || panic!()),
+        Err("chmod")
+    );
+    assert_eq!(
+        bind_manager::<(), _, _, _>(Ok(0), || Ok(0), || Ok(0), || Ok(9)),
+        Ok(9)
+    );
+    assert_eq!(
+        cleanup_result(Err("error"), false, 44, true, |_| panic!(), |_| panic!()),
+        Err("error")
+    );
+    assert_eq!(
+        cleanup_result(
+            Err("error"),
+            true,
+            44,
+            true,
+            |e| assert_eq!(e, "error"),
+            |line| {
+                assert_eq!(line, 44);
+                Ok(0)
+            }
+        ),
+        Ok(1)
+    );
+    assert_eq!(
+        cleanup_result::<(), _, _>(
+            Ok(8),
+            true,
+            44,
+            false,
+            |_| panic!(),
+            |line| {
+                assert_eq!(line, 1);
+                Ok(13)
+            }
+        ),
+        Ok(13)
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn zero_trap_exit_still_stops_linking_and_fallback_requires_successful_install() {
+    use chrono_host_bootstrap::template::*;
+    for code in [0, 1, 19] {
+        assert_eq!(
+            link_sequence::<(), _>(3, |i| match i {
+                0 => Ok(None),
+                1 => Ok(Some(code)),
+                _ => panic!(),
+            }),
+            Ok(Some(code))
+        );
+    }
+    assert_eq!(
+        link_sequence(2, |i| {
+            assert_eq!(i, 0);
+            Err("link")
+        }),
+        Err("link")
+    );
+    assert_eq!(link_sequence::<(), _>(2, |_| Ok(None)), Ok(None));
+    assert_eq!(
+        resolve_tool::<(), _, _>(true, vec![1], || panic!(), || panic!()),
+        Ok(Ok(vec![1]))
+    );
+    assert_eq!(
+        resolve_tool::<(), _, _>(false, vec![], || Ok(8), || panic!()),
+        Ok(Err(8))
+    );
+    assert_eq!(
+        resolve_tool::<(), _, _>(false, vec![1], || Ok(0), || Ok((false, 7, vec![2]))),
+        Ok(Err(7))
+    );
+    assert_eq!(
+        resolve_tool::<(), _, _>(false, vec![1], || Ok(0), || Ok((true, 0, vec![2]))),
+        Ok(Ok(vec![2]))
+    );
+    assert_eq!(
+        fixed_tool(b"wrong", b"dir/", b"/bin", || panic!()),
+        FixedTool::Invalid
+    );
+    assert_eq!(
+        fixed_tool(b"dir/1/bin", b"dir/", b"/bin", || false),
+        FixedTool::NotExecutable
+    );
+    assert_eq!(
+        fixed_tool(b"dir/1/bin", b"dir/", b"/bin", || true),
+        FixedTool::Use
+    );
+}

@@ -2,18 +2,277 @@
 #[cfg(verus_keep_ghost)]
 use super::{
     artifact_identity::{equal_bytes, equal_text},
-    byte_prefix,
+    byte_prefix, ci_manager,
     hosted_setup::needs_package,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::{
     artifact_identity::{equal_bytes, equal_text},
-    byte_prefix,
+    byte_prefix, ci_manager,
     hosted_setup::needs_package,
 };
 use vstd::prelude::*;
 
 verus! {
+
+pub fn origin_parts<'a>(url:Option<Option<(&'a str,&'a str)>>, scp:Option<(&'a str,&'a str)>)
+    -> (out:Option<(&'a str,&'a str)>)
+    ensures out == match url { Some(pair) => pair, None => scp },
+{ match url { Some(pair) => pair, None => scp } }
+
+pub fn stage_after_refresh<E,F:FnOnce()->Result<u8,E>>(refresh:Result<u8,E>, prepare:F, existing:bool)
+    -> (out:Result<Result<bool,u8>,E>)
+    requires prepare.requires(()),
+    ensures match refresh {
+        Err(e) => out == Err(e),
+        Ok(0) => match out {
+            Err(e) => prepare.ensures((),Err::<u8,E>(e)),
+            Ok(Err(code)) => code!=0 && prepare.ensures((),Ok::<u8,E>(code)),
+            Ok(Ok(use_installed)) => use_installed == existing && prepare.ensures((),Ok::<u8,E>(0u8)),
+        },
+        Ok(code) => out == Ok(Err(code)),
+    },
+{
+    let code=on_success(refresh,prepare)?;
+    if code==0 { Ok(Ok(existing)) } else { Ok(Err(code)) }
+}
+
+pub fn same_directory(dev:u64,inode:u64,actual_dev:u64,actual_inode:u64) -> (same:bool)
+    ensures same == (dev == actual_dev && inode == actual_inode),
+{ dev == actual_dev && inode == actual_inode }
+
+pub fn diagnostic_line(registered:bool,tool:&str) -> (out:Result<(),String>)
+    ensures out.is_ok() == registered, out.is_err() ==> out->Err_0@ == "missing CI diagnostic line for "@ + tool@,
+{
+    if registered { return Ok(()); }
+    let mut msg="missing CI diagnostic line for ".to_string();
+    msg.push_str(tool);
+    Err(msg)
+}
+
+
+
+#[verifier::prophetic]
+pub open spec fn linked<E,F:Fn(usize)->Result<Option<u8>,E>>(step:F, i:usize) -> bool {
+    exists|r:Result<Option<u8>,E>| #[trigger] step.ensures((i,),r) && r.is_ok() && r->Ok_0.is_none()
+}
+
+/// An explicit exit, including zero from a public shell trap, ends the tool loop.
+pub fn link_sequence<E,F:Fn(usize)->Result<Option<u8>,E>>(count:usize,step:F) -> (out:Result<Option<u8>,E>)
+    requires forall|i:usize| i<count ==> step.requires((i,)),
+    ensures if out.is_ok() && out->Ok_0.is_none() {
+        forall|j:usize| j<count ==> linked(step,j)
+    } else { exists|i:usize| i<count && #[trigger] step.ensures((i,),out)
+        && forall|j:usize| j<i ==> linked(step,j) },
+{
+    let mut i=0;
+    while i<count
+        invariant i<=count, forall|j:usize| j<count ==> step.requires((j,)),
+            forall|j:usize| j<i ==> linked(step,j),
+        decreases count-i,
+    {
+        let state=step(i);
+        if let Ok(None)=state { assert(linked(step,i)); }
+        else { return state; }
+        i+=1;
+    }
+    Ok(None)
+}
+
+pub fn resolve_tool<E,I,W>(ready:bool, bytes:Vec<u8>, install:I, which:W)
+    -> (out:Result<Result<Vec<u8>,u8>,E>)
+    where I:FnOnce()->Result<u8,E>, W:FnOnce()->Result<(bool,u8,Vec<u8>),E>,
+    requires install.requires(()),which.requires(()),
+    ensures if ready { out == Ok(Ok(bytes)) }
+        else {
+            (out.is_err() && install.ensures((),Err::<u8,E>(out->Err_0))) ||
+            (out.is_ok() && out->Ok_0.is_err() && out->Ok_0->Err_0 != 0
+                && install.ensures((),Ok::<u8,E>(out->Ok_0->Err_0))) ||
+            (install.ensures((),Ok::<u8,E>(0u8)) && (
+                (out.is_err() && which.ensures((),Err::<(bool,u8,Vec<u8>),E>(out->Err_0))) ||
+                exists|v:(bool,u8,Vec<u8>)| #[trigger] which.ensures((),Ok::<(bool,u8,Vec<u8>),E>(v)) &&
+                    out == if v.0 { Ok(Ok(v.2)) } else { Ok(Err(v.1)) }
+            ))
+        },
+{
+    if ready { return Ok(Ok(bytes)); }
+    let status=install()?;
+    if status!=0 { return Ok(Err(status)); }
+    let (ok,exit,path)=which()?;
+    if ok { Ok(Ok(path)) } else { Ok(Err(exit)) }
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum FixedTool { Invalid, NotExecutable, Use }
+
+pub fn fixed_tool<F:FnOnce()->bool>(path:&[u8],prefix:&[u8],suffix:&[u8],access:F) -> (out:FixedTool)
+    requires access.requires(()),
+    ensures (out is Invalid) == !(prefix.len()+suffix.len()<=path.len()
+        && path@.take(prefix.len() as int)==prefix@
+        && path@.skip(path.len() as int - suffix.len() as int)==suffix@),
+        out !is Invalid ==> access.ensures((),out is Use),
+{
+    if !component_path(path,prefix,suffix) { FixedTool::Invalid }
+    else if !access() { FixedTool::NotExecutable }
+    else { FixedTool::Use }
+}
+
+
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum Manager { Reject, Existing, Stage }
+
+pub fn choose_manager(available:bool,hosted:bool,recipe:bool) -> (choice:Manager)
+    ensures (choice is Reject) == (!available && !hosted),
+        (choice is Existing) == (available && !(hosted && recipe)),
+        (choice is Stage) == (hosted && (!available || recipe)),
+{
+    let mode=ci_manager(available,hosted);
+    proof {
+        reveal_strlit("existing"); reveal_strlit("platform"); reveal_strlit("unavailable");
+        assert("existing"@[0] != "platform"@[0]);
+    }
+    if equal_text(mode,"unavailable") { Manager::Reject }
+    else if equal_text(mode,"existing") && !stage_component_recipe(recipe,hosted) { Manager::Existing }
+    else { Manager::Stage }
+}
+
+pub fn check_stage(parent:bool,prefix:bool,directory:bool) -> (out:Result<(),&'static str>)
+    ensures out.is_ok() == (parent && prefix && directory),
+        out.is_err() ==> out->Err_0@ == "mktemp did not return the requested directory"@,
+{
+    if parent && prefix && directory { Ok(()) } else { Err("mktemp did not return the requested directory") }
+}
+
+pub fn cleanup_result<E,F,G>(result:Result<u8,E>, trap:bool, active:u32, mac:bool, report:F, cleanup:G)
+    -> (out:Result<u8,E>)
+    where F:FnOnce(E), G:FnOnce(u32)->Result<u8,E>,
+    requires forall|e:E| report.requires((e,)), forall|line:u32| cleanup.requires((line,)),
+    ensures if !trap { out == result } else {
+        let line=if mac {active} else {1u32};
+        &&& result.is_err() ==> report.ensures((result->Err_0,),())
+        &&& (out != Ok(0u8) && cleanup.ensures((line,),out))
+            || (cleanup.ensures((line,),Ok::<u8,E>(0u8)) &&
+                out == match result { Ok(code)=>Ok(code),Err(_)=>Ok(1u8) })
+    },
+{
+    if !trap { return result; }
+    let code = match result { Ok(c)=>c,Err(e)=>{report(e);1u8} };
+    let status=cleanup(if mac {active} else {1u32})?;
+    if status!=0 { Ok(status) } else { Ok(code) }
+}
+
+pub fn bind_manager<E,F,G,H>(download:Result<u8,E>, checksum:F, executable:G, install:H)
+    -> (out:Result<u8,E>)
+    where F:FnOnce()->Result<u8,E>,G:FnOnce()->Result<u8,E>,H:FnOnce()->Result<u8,E>,
+    requires checksum.requires(()),executable.requires(()),install.requires(()),
+    ensures if download != Ok(0u8) { out == download }
+        else {
+            (out != Ok(0u8) && checksum.ensures((),out)) ||
+            (checksum.ensures((),Ok::<u8,E>(0u8)) && (
+                (out != Ok(0u8) && executable.ensures((),out)) ||
+                (executable.ensures((),Ok::<u8,E>(0u8)) && install.ensures((),out))
+            ))
+        },
+{
+    let status=download?;
+    if status!=0 {return Ok(status);}
+    let status=checksum()?;
+    if status!=0 {return Ok(status);}
+    on_success(executable(),install)
+}
+
+
+
+#[derive(Copy,Clone)]
+pub enum Token { Prefix, Name, Variable }
+
+pub open spec fn allowed(byte:u8, mode:Token) -> bool {
+    let upper = 65 <= byte <= 90;
+    let word = upper || 97 <= byte <= 122 || 48 <= byte <= 57 || byte == 45;
+    match mode {
+        Token::Prefix => word || byte == 95 || byte == 46,
+        Token::Name => word,
+        Token::Variable => upper || byte == 95,
+    }
+}
+
+pub open spec fn token(bytes:Seq<u8>,mode:Token) -> bool {
+    (bytes.len() > 0 || mode is Variable) &&
+        forall|i:int| 0<=i<bytes.len() ==> allowed(bytes[i],mode)
+}
+
+pub fn valid_token(bytes:&[u8], mode:Token) -> (ok:bool)
+    ensures ok == token(bytes@,mode),
+{
+    if bytes.len()==0 { return matches!(mode,Token::Variable); }
+    let mut i=0;
+    while i<bytes.len()
+        invariant i<=bytes.len(), bytes.len()>0, forall|j:int| 0<=j<i ==> allowed(bytes@[j],mode),
+        decreases bytes.len()-i,
+    {
+        let b=bytes[i];
+        let upper=65<=b && b<=90;
+        let word=upper || (97<=b && b<=122) || (48<=b && b<=57) || b==45;
+        let ok=match mode { Token::Prefix => word || b==95 || b==46, Token::Name=>word,
+            Token::Variable=>upper || b==95 };
+        if !ok {
+            assert(!allowed(bytes@[i as int],mode));
+            return false;
+        }
+        i+=1;
+    }
+    true
+}
+
+pub fn valid_declaration(name:&[u8],variable:&[u8]) -> (ok:bool)
+    ensures ok == (token(name@,Token::Name) && name@[0]!=45 && token(variable@,Token::Variable)),
+{
+    valid_token(name,Token::Name) && name[0]!=45 && valid_token(variable,Token::Variable)
+}
+
+pub fn validate_plan(prefix:&[u8], recipe:Option<bool>, filter:Option<&[String]>)
+    -> (out:Result<(),&'static str>)
+    ensures if !token(prefix@,Token::Prefix) { out.is_err() && out->Err_0@ == "invalid CI stage prefix"@ }
+        else if recipe == Some(false) { out.is_err() && out->Err_0@ == "expected a checkout-relative CI recipe"@ }
+        else if filter.is_none() { out == Ok(()) }
+        else {
+            let names=filter.unwrap();
+            &&& out.is_ok() == (recipe.is_some() && names.len()>0 &&
+                forall|i:int| 0<=i<names.len() ==> token(vstd::utf8::encode_utf8(names@[i]@),Token::Name))
+            &&& out.is_err() ==> out->Err_0@ == "expected a recipe with named CI tool sections"@
+        },
+{
+    if !valid_token(prefix,Token::Prefix) { return Err("invalid CI stage prefix"); }
+    if let Some(false)=recipe { return Err("expected a checkout-relative CI recipe"); }
+    if let Some(names)=filter {
+        if recipe.is_none() || names.len()==0 { return Err("expected a recipe with named CI tool sections"); }
+        let mut i=0;
+        while i<names.len()
+            invariant i<=names.len(), names.len()>0, recipe==Some(true),
+                token(prefix@,Token::Prefix), filter==Some(names),
+                forall|j:int| 0<=j<i ==> token(vstd::utf8::encode_utf8(names@[j]@),Token::Name),
+            decreases names.len()-i,
+        {
+            if !valid_token(names[i].as_str().as_bytes(),Token::Name) {
+                assert(!token(vstd::utf8::encode_utf8(names@[i as int]@),Token::Name));
+                return Err("expected a recipe with named CI tool sections");
+            }
+            i+=1;
+        }
+    }
+    Ok(())
+}
+
+pub fn prepare_links<E,F:FnOnce()->Result<u8,E>>(line:Option<u32>,mac:bool,unit:bool,available:bool,
+    brew:F) -> (out:Result<u8,E>)
+    requires brew.requires(()),
+    ensures if line.is_some() && mac && unit && !available { brew.ensures((),out) } else { out == Ok(0u8) },
+{
+    if needs_coreutils(line.is_some(),mac,unit,available) { brew() } else { Ok(0) }
+}
+
+
 
 pub fn package_update<E,Q,F>(platform:&[u8],expected:&[u8], query:Q, refresh:F)
     -> (out:Result<u8,E>)
@@ -616,16 +875,19 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 58bdb85a53ba77d6399cab340667c866f2d8c31cb922fae2612ffdcea2c3261c Split native URL and SCP fields and strip Git transport decorations for origin_parts and github_repository.
 fn repository(url: &str) -> Result<&str, String> {
     let invalid = || "origin must identify a GitHub owner/repository".to_owned();
-    let (authority, path) = if let Some((_, rest)) = url.split_once("://") {
-        let (authority, path) = rest.split_once('/').ok_or_else(invalid)?;
-        let host = authority.rsplit('@').next().unwrap_or(authority);
-        (host.split(':').next().unwrap_or(host), path)
-    } else {
-        let (authority, path) = url.split_once(':').ok_or_else(invalid)?;
-        (authority.rsplit('@').next().unwrap_or(authority), path)
-    };
+    let scheme = url.split_once("://").map(|(_, rest)| {
+        rest.split_once('/').map(|(authority, path)| {
+            let host = authority.rsplit('@').next().unwrap_or(authority);
+            (host.split(':').next().unwrap_or(host), path)
+        })
+    });
+    let scp = url
+        .split_once(':')
+        .map(|(authority, path)| (authority.rsplit('@').next().unwrap_or(authority), path));
+    let (authority, path) = origin_parts(scheme, scp).ok_or_else(invalid)?;
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let (owner, name) = path.split_once('/').ok_or_else(invalid)?;
@@ -1087,6 +1349,7 @@ pub fn run(template_repository: Option<&str>) -> Result<String, String> {
 /// Produce the finite POSIX dispatch table for a fresh checkout. The selector only
 /// matches an observed key. Unknown keys fail before a download or link update.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3046b1ccbd86047cf682fc20c6ab0c207670f67d6c3c7ec88020d6fef1ab00c6 Format the POSIX dispatch table from ci_manager, ci_mise_asset, ci_mise_digest, ci_storage and ci_link choices.
 pub fn ci_install_table(check_storage_and_links: bool) -> String {
     use crate::verified_bindings::{
         ci_link, ci_manager, ci_mise_asset, ci_mise_digest, ci_storage,
@@ -1459,44 +1722,26 @@ struct ComponentLines {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4c9fb478a3d1e67e4f13989ae6620c316d8700fc1f331dae8b1cb459751f5bbe Decode the recipe, map native path components and file identities to validate_plan and same_directory, and supply Homebrew and link actions to prepare_links and on_success.
 pub fn ci_install_component(request: &Path, args: &[std::ffi::OsString]) -> Result<u8, String> {
     let bytes = fs::read(request).map_err(|error| error.to_string())?;
     let plan: ComponentInstall =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    if plan.stage_prefix.is_empty()
-        || !plan
-            .stage_prefix
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-    {
-        return Err("invalid CI stage prefix".into());
-    }
-    if let Some(recipe) = &plan.recipe {
-        if recipe.as_os_str().is_empty()
-            || !recipe
-                .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)))
-        {
-            return Err("expected a checkout-relative CI recipe".into());
-        }
-    }
-    if let Some(filter) = &plan.filter {
-        if plan.recipe.is_none()
-            || filter.tools.is_empty()
-            || filter.tools.iter().any(|name| {
-                name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-        {
-            return Err("expected a recipe with named CI tool sections".into());
-        }
-    }
+    validate_plan(
+        plan.stage_prefix.as_bytes(),
+        plan.recipe.as_ref().map(|recipe| {
+            !recipe.as_os_str().is_empty()
+                && recipe
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+        }),
+        plan.filter.as_ref().map(|filter| filter.tools.as_slice()),
+    )?;
     let tools: Vec<std::ffi::OsString> = plan.tools.iter().map(Into::into).collect();
     let requested = use_component_arguments(plan.accept_tool_arguments, args.len()).then_some(args);
     for declaration in &plan.tools {
         if let Some((name, _)) = declaration.split_once('=') {
-            if !plan.fixed_lines.contains_key(name) {
-                return Err(format!("missing CI diagnostic line for {name}"));
-            }
+            diagnostic_line(plan.fixed_lines.contains_key(name), name)?;
         }
     }
     let cwd = std::env::var_os("PWD")
@@ -1505,7 +1750,7 @@ pub fn ci_install_component(request: &Path, args: &[std::ffi::OsString]) -> Resu
                 use std::os::unix::fs::MetadataExt;
                 Path::new(".")
                     .metadata()
-                    .is_ok_and(|c| c.dev() == m.dev() && c.ino() == m.ino())
+                    .is_ok_and(|c| same_directory(c.dev(), c.ino(), m.dev(), m.ino()))
             })
         })
         .map(PathBuf::from)
@@ -1520,31 +1765,38 @@ pub fn ci_install_component(request: &Path, args: &[std::ffi::OsString]) -> Resu
             } else {
                 &cwd
             };
-            if let Some(line) = plan.coreutils_line {
+            let prepared = if let Some(line) = plan.coreutils_line {
                 let mac =
                     std::env::var_os("RUNNER_OS").as_deref() == Some(std::ffi::OsStr::new("macOS"));
                 let unit = std::env::var_os("GITHUB_JOB").as_deref()
                     == Some(std::ffi::OsStr::new("unit_ci"));
-                if mac && unit && needs_coreutils(true, mac, unit, path_has_program("gtimeout")) {
-                    *cleanup_line = line;
-                    let code = entry_run(
-                        staged_command("brew", hosted.then_some(directory))
-                            .args(["install", "coreutils"]),
-                        line,
-                    )?;
-                    if code != 0 {
-                        return Ok(code);
-                    }
-                }
-            }
-            link_tools_at(
-                manager,
-                &tools,
-                requested,
-                false,
-                cleanup_line,
-                Some((&plan, directory, hosted)),
-            )
+                prepare_links(
+                    Some(line),
+                    mac,
+                    unit,
+                    mac && unit && path_has_program("gtimeout"),
+                    || {
+                        *cleanup_line = line;
+                        entry_run(
+                            staged_command("brew", hosted.then_some(directory))
+                                .args(["install", "coreutils"]),
+                            line,
+                        )
+                    },
+                )
+            } else {
+                Ok(0)
+            };
+            on_success(prepared, || {
+                link_tools_at(
+                    manager,
+                    &tools,
+                    requested,
+                    false,
+                    cleanup_line,
+                    Some((&plan, directory, hosted)),
+                )
+            })
         },
     )
 }
@@ -1561,13 +1813,14 @@ pub(crate) fn with_ci_manager(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 82b550259777961e0659e49119c14598fbb78c4d03a4b61aa10ec811f6ad5c8e Bind process status, temporary directory, download, checksum, mode and removal operations to choose_manager, check_stage, stage_after_refresh, bind_manager and cleanup_result.
 fn run_ci_manager(
     stage_prefix: &str,
     data_directory: Option<&std::ffi::OsStr>,
     component: Option<&ComponentInstall>,
     install: impl FnOnce(&std::ffi::OsStr, Option<&Path>, bool, &mut u32) -> Result<u8, String>,
 ) -> Result<u8, String> {
-    use crate::verified_bindings::{ci_manager, ci_mise_asset, ci_mise_digest};
+    use crate::verified_bindings::{ci_mise_asset, ci_mise_digest};
     use std::ffi::OsStr;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -1580,11 +1833,10 @@ fn run_ci_manager(
     let manager_mode = ci_manager(available, hosted);
     let recipe = component.and_then(|plan| plan.recipe.as_deref());
     let staged_recipe = stage_component_recipe(recipe.is_some(), hosted);
-    if manager_mode == "unavailable" {
-        return Err("Install mise and run mise trust in the checkout".into());
-    }
-    if manager_mode == "existing" && !staged_recipe {
-        return install(OsStr::new("mise"), None, hosted, &mut cleanup_line);
+    match choose_manager(available, hosted, recipe.is_some()) {
+        Manager::Reject => return Err("Install mise and run mise trust in the checkout".into()),
+        Manager::Existing => return install(OsStr::new("mise"), None, hosted, &mut cleanup_line),
+        Manager::Stage => {}
     }
     let configured = |tool: &str| {
         let mut cmd = Command::new(tool);
@@ -1647,14 +1899,12 @@ fn run_ci_manager(
         let mut bytes = out.stdout;
         bytes.truncate(command_path_end(&bytes));
         let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
-        if path.parent() != Some(parent.as_path())
-            || !path
-                .file_name()
-                .is_some_and(|n| n.as_encoded_bytes().starts_with(stage_prefix.as_bytes()))
-            || !path.symlink_metadata().is_ok_and(|m| m.is_dir())
-        {
-            return Err("mktemp did not return the requested directory".into());
-        }
+        check_stage(
+            path.parent() == Some(parent.as_path()),
+            path.file_name()
+                .is_some_and(|n| n.as_encoded_bytes().starts_with(stage_prefix.as_bytes())),
+            path.symlink_metadata().is_ok_and(|m| m.is_dir()),
+        )?;
         path
     } else {
         native_stage = tempfile::Builder::new()
@@ -1668,26 +1918,30 @@ fn run_ci_manager(
     let install = || -> Result<u8, String> {
         if let (Some(plan), Some(recipe)) = (component, recipe) {
             cleanup_line = plan.lines.refresh;
-            let code = refresh_component_recipe(plan, recipe, &stage)?;
-            if code != 0 {
-                return Ok(code);
-            }
-            exported = Some(stage.clone());
-            if let Some(binutils) = &plan.system_binutils {
-                let code = prepare_component_binutils(binutils, &stage, &mut cleanup_line)?;
-                if code != 0 {
-                    return Ok(code);
+            match stage_after_refresh(
+                refresh_component_recipe(plan, recipe, &stage),
+                || {
+                    exported = Some(stage.clone());
+                    match &plan.system_binutils {
+                        Some(binutils) => {
+                            prepare_component_binutils(binutils, &stage, &mut cleanup_line)
+                        }
+                        None => Ok(0),
+                    }
+                },
+                manager_mode == "existing",
+            )? {
+                Err(code) => return Ok(code),
+                Ok(true) => {
+                    return install(OsStr::new("mise"), Some(&stage), hosted, &mut cleanup_line);
                 }
+                Ok(false) => cleanup_line = plan.lines.platform_error,
             }
-            if manager_mode == "existing" {
-                return install(OsStr::new("mise"), Some(&stage), hosted, &mut cleanup_line);
-            }
-            cleanup_line = plan.lines.platform_error;
         }
         let configured = |name: &str| {
             let mut command = configured(name);
-            if let Some(directory) = &exported {
-                command.env("MISE_TRUSTED_CONFIG_PATHS", directory);
+            if recipe.is_some() {
+                command.env("MISE_TRUSTED_CONFIG_PATHS", &stage);
             }
             command
         };
@@ -1720,73 +1974,75 @@ fn run_ci_manager(
         if component.is_some() {
             cleanup_line = download_line;
         }
-        let code = entry_run(download.arg(&manager), download_line)?;
-        if code != 0 {
-            return Ok(code);
-        }
-
-        use std::io::Seek;
-        let mut input = tempfile::tempfile().map_err(|e| e.to_string())?;
-        writeln!(input, "{digest}  mise").map_err(|e| e.to_string())?;
-        input.rewind().map_err(|e| e.to_string())?;
-        let checksum_line = component.map_or(32, |p| p.lines.checksum);
-        if component.is_some() {
-            cleanup_line = checksum_line;
-        }
-        let checksum = entry_output(
-            configured("shasum")
-                .args(["-a", "256", "-c", "-"])
-                .current_dir(&stage)
-                .stdin(input)
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit()),
-            checksum_line,
-        )?
-        .status;
-        let code =
-            crate::verified_bindings::native_policy::shell_exit(checksum.code(), checksum.signal());
-        if code != 0 {
-            return Ok(code);
-        }
-        if public_entry {
-            let chmod_line = component.map_or(33, |p| p.lines.chmod);
-            if component.is_some() {
-                cleanup_line = chmod_line;
-            }
-            let code = entry_run(configured("chmod").arg("700").arg(&manager), chmod_line)?;
-            if code != 0 {
-                return Ok(code);
-            }
-        } else {
-            fs::set_permissions(&manager, fs::Permissions::from_mode(0o700))
-                .map_err(|e| e.to_string())?;
-        }
-        if component.is_some() && recipe.is_none() && hosted {
-            exported = std::env::var_os("PWD").map(PathBuf::from);
-        }
-        install(manager.as_os_str(), Some(&stage), hosted, &mut cleanup_line)
+        let downloaded = entry_run(download.arg(&manager), download_line);
+        let line = std::cell::Cell::new(cleanup_line);
+        let result = bind_manager(
+            downloaded,
+            || {
+                use std::io::Seek;
+                let mut input = tempfile::tempfile().map_err(|e| e.to_string())?;
+                writeln!(input, "{digest}  mise").map_err(|e| e.to_string())?;
+                input.rewind().map_err(|e| e.to_string())?;
+                let checksum_line = component.map_or(32, |p| p.lines.checksum);
+                if component.is_some() {
+                    line.set(checksum_line);
+                }
+                let checksum = entry_output(
+                    configured("shasum")
+                        .args(["-a", "256", "-c", "-"])
+                        .current_dir(&stage)
+                        .stdin(input)
+                        .stdout(Stdio::inherit())
+                        .stderr(Stdio::inherit()),
+                    checksum_line,
+                )?
+                .status;
+                Ok(crate::verified_bindings::native_policy::shell_exit(
+                    checksum.code(),
+                    checksum.signal(),
+                ))
+            },
+            || {
+                if public_entry {
+                    let chmod_line = component.map_or(33, |p| p.lines.chmod);
+                    if component.is_some() {
+                        line.set(chmod_line);
+                    }
+                    entry_run(configured("chmod").arg("700").arg(&manager), chmod_line)
+                } else {
+                    fs::set_permissions(&manager, fs::Permissions::from_mode(0o700))
+                        .map_err(|e| e.to_string())?;
+                    Ok(0)
+                }
+            },
+            || {
+                if component.is_some() && recipe.is_none() && hosted {
+                    exported = std::env::var_os("PWD").map(PathBuf::from);
+                }
+                let mut active = line.get();
+                let result = install(manager.as_os_str(), Some(&stage), hosted, &mut active);
+                line.set(active);
+                result
+            },
+        );
+        cleanup_line = line.get();
+        result
     };
-    let mut result = install();
-    if public_entry || staged_recipe {
-        if let Err(message) = &result {
-            eprintln!("{message}");
-            result = Ok(1);
-        }
-        let trap_line = if cfg!(target_os = "macos") {
-            cleanup_line
-        } else {
-            1
-        };
-        let mut remove = Command::new("rm");
-        if let Some(directory) = &exported {
-            remove.env("MISE_TRUSTED_CONFIG_PATHS", directory);
-        }
-        let cleanup = entry_run(remove.args(["-rf", "--"]).arg(stage), trap_line)?;
-        if cleanup != 0 {
-            return Ok(cleanup);
-        }
-    }
-    result
+    let result = install();
+    cleanup_result(
+        result,
+        public_entry || staged_recipe,
+        cleanup_line,
+        cfg!(target_os = "macos"),
+        |message| eprintln!("{message}"),
+        |trap_line| {
+            let mut remove = Command::new("rm");
+            if let Some(directory) = &exported {
+                remove.env("MISE_TRUSTED_CONFIG_PATHS", directory);
+            }
+            entry_run(remove.args(["-rf", "--"]).arg(stage), trap_line)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1800,6 +2056,7 @@ pub fn ci_link_tools(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary bed00f2df820677580e63f814aba40917718d4d0f854dd8b0b7d40d6cf64f547 Supply native tool and environment lookups, process results and path file appends to link_sequence, valid_declaration, fixed_tool, resolve_tool and on_success.
 fn link_tools_at(
     manager: &std::ffi::OsStr,
     tools: &[std::ffi::OsString],
@@ -1842,8 +2099,11 @@ fn link_tools_at(
         return Ok(status);
     }
 
-    for item in requested.unwrap_or(tools) {
-        *cleanup_line = lines.map_or(46, |l| l.tool_loop);
+    let items = requested.unwrap_or(tools);
+    let line = std::cell::Cell::new(*cleanup_line);
+    let sequence = link_sequence(items.len(), |index| -> Result<Option<u8>, String> {
+        let item = &items[index];
+        line.set(lines.map_or(46, |l| l.tool_loop));
         let declaration = if requested.is_some() {
             // The shell matches fixed Action outputs against the caller's exact name.
             tools
@@ -1859,13 +2119,7 @@ fn link_tools_at(
         let (name, variable) = match declaration {
             Some(declaration) => {
                 let (name, variable) = declaration.split_once('=').unwrap_or((declaration, ""));
-                if name.is_empty()
-                    || name.starts_with('-')
-                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    || !variable
-                        .bytes()
-                        .all(|b| b.is_ascii_uppercase() || b == b'_')
-                {
+                if !valid_declaration(name.as_bytes(), variable.as_bytes()) {
                     return Err(format!("invalid CI tool declaration: {declaration}"));
                 }
                 (name, variable)
@@ -1889,16 +2143,16 @@ fn link_tools_at(
                 };
                 let detail = format!("missing fixed {subject} from the installation Action");
                 if let Some((p, _, _)) = component {
-                    *cleanup_line = p.fixed_lines[name];
-                    let status = missing_parameter(*cleanup_line, variable, Some(&detail));
+                    line.set(p.fixed_lines[name]);
+                    let status = missing_parameter(line.get(), variable, Some(&detail));
                     // The macOS shell uses its EXIT trap status for a failed
                     // parameter expansion after the component stage exists.
                     let has_trap = p.recipe.is_some() || manager != OsStr::new("mise");
-                    return Ok(fixed_output_status(
+                    return Ok(Some(fixed_output_status(
                         cfg!(target_os = "macos"),
                         has_trap,
                         status,
-                    ));
+                    )));
                 }
                 if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() {
                     let order = [
@@ -1914,33 +2168,36 @@ fn link_tools_at(
                         "chrono-judge-filemap",
                     ];
                     if let Some(index) = order.iter().position(|tool| *tool == name) {
-                        *cleanup_line = 50 + index as u32;
-                        return Ok(missing_parameter(*cleanup_line, variable, Some(&detail)));
+                        line.set(50 + index as u32);
+                        return Ok(Some(missing_parameter(line.get(), variable, Some(&detail))));
                     }
                 }
                 return Err(format!("{variable}: {detail}"));
             };
             let Some(mut prefix) = std::env::var_os("RUNNER_TEMP") else {
                 if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() {
-                    *cleanup_line = lines.map_or(63, |l| l.case_path.unwrap_or(l.fixed_path));
-                    return Ok(missing_parameter(*cleanup_line, "RUNNER_TEMP", None));
+                    line.set(lines.map_or(63, |l| l.case_path.unwrap_or(l.fixed_path)));
+                    return Ok(Some(missing_parameter(line.get(), "RUNNER_TEMP", None)));
                 }
                 return Err("RUNNER_TEMP: parameter not set".into());
             };
             prefix.push("/chrono-component.");
-            if !component_path(
+            match fixed_tool(
                 value.as_bytes(),
                 prefix.as_bytes(),
                 format!("/{name}").as_bytes(),
+                || rustix::fs::access(Path::new(&value), rustix::fs::Access::EXEC_OK).is_ok(),
             ) {
-                *cleanup_line = lines.map_or(65, |l| l.invalid_path);
-                return Err(format!("Invalid verified executable path for {name}"));
+                FixedTool::Invalid => {
+                    line.set(lines.map_or(65, |l| l.invalid_path));
+                    return Err(format!("Invalid verified executable path for {name}"));
+                }
+                FixedTool::NotExecutable => {
+                    line.set(lines.map_or(63, |l| l.fixed_path));
+                    return Ok(Some(1));
+                }
+                FixedTool::Use => value,
             }
-            if rustix::fs::access(Path::new(&value), rustix::fs::Access::EXEC_OK).is_err() {
-                *cleanup_line = lines.map_or(63, |l| l.fixed_path);
-                return Ok(1);
-            }
-            value
         } else {
             let manager_command = || -> Result<Command, String> {
                 let mut command = configured(manager);
@@ -1960,80 +2217,88 @@ fn link_tools_at(
                 command.arg("which").arg(tool).stdout(Stdio::piped());
                 Ok(command)
             };
-            let mut found = which()?
+            let found = which()?
                 .stderr(Stdio::null())
                 .output()
                 .map_err(|e| e.to_string())?;
-            if !found.status.success() {
-                let mut package = OsString::from("http:");
-                package.push(tool);
-                let status = entry_run(
-                    manager_command()?.arg("install").arg(package),
-                    lines.map_or(68, |l| l.install),
-                )?;
-                if status != 0 {
-                    return Ok(status);
-                }
-                found = entry_output(
-                    which()?.stderr(Stdio::inherit()),
-                    lines.map_or(69, |l| l.which),
-                )?;
-                if !found.status.success() {
-                    return Ok(exit(found.status));
-                }
-            }
-            found.stdout.truncate(command_path_end(&found.stdout));
-            OsString::from_vec(found.stdout)
+            let resolved = resolve_tool(
+                found.status.success(),
+                found.stdout,
+                || {
+                    let mut package = OsString::from("http:");
+                    package.push(tool);
+                    entry_run(
+                        manager_command()?.arg("install").arg(package),
+                        lines.map_or(68, |l| l.install),
+                    )
+                },
+                || {
+                    let found = entry_output(
+                        which()?.stderr(Stdio::inherit()),
+                        lines.map_or(69, |l| l.which),
+                    )?;
+                    Ok((found.status.success(), exit(found.status), found.stdout))
+                },
+            )?;
+            let mut bytes = match resolved {
+                Ok(path) => path,
+                Err(status) => return Ok(Some(status)),
+            };
+            bytes.truncate(command_path_end(&bytes));
+            OsString::from_vec(bytes)
         };
         let mut destination = OsString::from(".chrono-harness/bin/");
         destination.push(tool);
-        let status = entry_run(
+        let linked = entry_run(
             configured(OsStr::new("ln"))
                 .arg("-sfn")
                 .arg(&executable)
                 .arg(destination),
             lines.map_or(71, |l| l.link),
-        )?;
-        if status != 0 {
-            return Ok(status);
-        }
-        if let Some(path) = &path_file {
-            let output = match fs::OpenOptions::new().create(true).append(true).open(path) {
-                Ok(file) => file,
-                Err(error) if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() => {
-                    let path = Path::new(path).display();
-                    let text = error.to_string();
-                    let reason = text.split(" (os error ").next().unwrap_or(&text);
-                    let (status, message) = if cfg!(target_os = "macos") {
-                        (1, format!("{path}: {reason}"))
-                    } else {
-                        let reason = if error.kind() == io::ErrorKind::NotFound {
-                            "Directory nonexistent"
+        );
+        let status = on_success(linked, || {
+            if let Some(path) = &path_file {
+                let output = match fs::OpenOptions::new().create(true).append(true).open(path) {
+                    Ok(file) => file,
+                    Err(error) if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() => {
+                        let path = Path::new(path).display();
+                        let text = error.to_string();
+                        let reason = text.split(" (os error ").next().unwrap_or(&text);
+                        let (status, message) = if cfg!(target_os = "macos") {
+                            (1, format!("{path}: {reason}"))
                         } else {
-                            reason
+                            let reason = if error.kind() == io::ErrorKind::NotFound {
+                                "Directory nonexistent"
+                            } else {
+                                reason
+                            };
+                            (2, format!("cannot create {path}: {reason}"))
                         };
-                        (2, format!("cannot create {path}: {reason}"))
-                    };
-                    eprintln!("{}", entry_message(lines.map_or(73, |l| l.path), &message));
-                    return Ok(status);
-                }
-                Err(error) => return Err(error.to_string()),
-            };
-            let status = exit(
-                entry_output(
-                    configured(OsStr::new("dirname"))
-                        .arg(executable)
-                        .stdin(Stdio::inherit())
-                        .stdout(output)
-                        .stderr(Stdio::inherit()),
-                    lines.map_or(73, |l| l.path),
-                )?
-                .status,
-            );
-            if status != 0 {
+                        eprintln!("{}", entry_message(lines.map_or(73, |l| l.path), &message));
+                        return Ok(status);
+                    }
+                    Err(error) => return Err(error.to_string()),
+                };
+                let status = exit(
+                    entry_output(
+                        configured(OsStr::new("dirname"))
+                            .arg(executable)
+                            .stdin(Stdio::inherit())
+                            .stdout(output)
+                            .stderr(Stdio::inherit()),
+                        lines.map_or(73, |l| l.path),
+                    )?
+                    .status,
+                );
                 return Ok(status);
             }
-        }
+            Ok(0)
+        })?;
+        Ok((status != 0).then_some(status))
+    });
+    *cleanup_line = line.get();
+    if let Some(code) = sequence? {
+        return Ok(code);
     }
     // A missing fixed output can exit with status zero on macOS. Bind
     // the compiler only after the entire tool loop has completed.
