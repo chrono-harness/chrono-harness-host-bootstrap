@@ -2,6 +2,69 @@
 use vstd::prelude::*;
 
 verus! {
+#[verifier::prophetic]
+pub open spec fn outside<T,E,F:Fn(usize)->Result<(T,bool),E>>(observe:F,i:usize) -> bool {
+    exists|path:T| #[trigger] observe.ensures((i,),Ok::<(T,bool),E>((path,false)))
+}
+
+/// Check data, installs, store and downloads in that order, stopping at the first conflict or error.
+pub fn storage_conflict<T,E,F:Fn(usize)->Result<(T,bool),E>>(observe:F) -> (out:Result<Option<T>,E>)
+    requires forall|i:usize| i<4 ==> observe.requires((i,)),
+    ensures match out {
+        Ok(None)=>forall|j:usize| j<4 ==> outside(observe,j),
+        Ok(Some(path))=>exists|i:usize| i<4 && #[trigger] observe.ensures((i,),Ok::<(T,bool),E>((path,true)))
+            && forall|j:usize| j<i ==> outside(observe,j),
+        Err(e)=>exists|i:usize| i<4 && #[trigger] observe.ensures((i,),Err::<(T,bool),E>(e))
+            && forall|j:usize| j<i ==> outside(observe,j),
+    },
+{
+    let mut i = 0;
+    while i < 4
+        invariant i<=4, forall|j:usize| j<4 ==> observe.requires((j,)),
+            forall|j:usize| j<i ==> outside(observe,j),
+        decreases 4-i,
+    {
+        let (path,inside)=observe(i)?;
+        if super::equal_text(super::ci_storage(inside),"reject") { return Ok(Some(path)); }
+        assert(observe.ensures((i,),Ok::<(T,bool),E>((path,false))));
+        assert(outside(observe,i));
+        i+=1;
+    }
+    Ok(None)
+}
+
+pub enum RequestState<C,P> { Invalid, Storage(P,Ghost<C>), Flags(Ghost<C>), Ready(C,bool) }
+
+pub fn admit_request<C,P,E,F:FnOnce()->Result<(C,Option<P>),E>>(
+    declared:bool,prepare:F,count:usize,first:&[u8]
+) -> (out:Result<RequestState<C,P>,E>)
+    requires prepare.requires(()),
+    ensures match out {
+        Ok(RequestState::Invalid)=>!declared,
+        Err(e)=>declared && prepare.ensures((),Err::<(C,Option<P>),E>(e)),
+        Ok(RequestState::Storage(p,c))=>declared && prepare.ensures((),Ok::<(C,Option<P>),E>((c@,Some(p)))),
+        Ok(RequestState::Flags(c))=>declared && prepare.ensures((),Ok::<(C,Option<P>),E>((c@,None)))
+            && count>0 && (count!=1 || (first@!=b"--with-rust"@ && first@!=b"--with-rust=true"@ && first@!=b"--with-rust=false"@)),
+        Ok(RequestState::Ready(c,rust))=>declared && prepare.ensures((),Ok::<(C,Option<P>),E>((c,None))) && (
+            (count==0 && !rust) || (count==1 && (if rust {
+                first@==b"--with-rust"@ || first@==b"--with-rust=true"@
+            } else { first@==b"--with-rust=false"@ }))),
+    },
+{
+    if !declared { return Ok(RequestState::Invalid); }
+    let (context,inside)=prepare()?;
+    assert(prepare.ensures((),Ok::<(C,Option<P>),E>((context,inside))));
+    if let Some(path)=inside {
+        assert(prepare.ensures((),Ok::<(C,Option<P>),E>((context,Some(path)))));
+        return Ok(RequestState::Storage(path,Ghost(context)));
+    }
+    assert(prepare.ensures((),Ok::<(C,Option<P>),E>((context,None))));
+    match rust_flag(count,first) {
+        None=>Ok(RequestState::Flags(Ghost(context))),
+        Some(rust)=>Ok(RequestState::Ready(context,rust)),
+    }
+}
+
 pub enum Component<T> { Fixed(T), Download, Missing }
 pub fn component<T>(hosted: bool, fixed: Option<T>) -> (selected: Component<T>)
     ensures selected == match fixed {
@@ -202,7 +265,7 @@ mod native {
     };
     use crate::{
         template::{command_path_end, component_path, with_ci_manager},
-        verified_bindings::{ci_storage, native_policy::shell_exit},
+        verified_bindings::native_policy::shell_exit,
     };
     use serde::Deserialize;
     use std::{
@@ -295,6 +358,7 @@ mod native {
         Ok(current)
     }
 
+    // verus-boundary 345af3b7c750a33fb50e2d9e63c0a1a3f3392efb832bc6118c161dc4210cc4e2 Read OS storage overrides and resolve native paths for storage_conflict in data, installs, store and downloads order.
     fn checkout_storage(data: &Path, checkout: &Path) -> Result<Option<PathBuf>, String> {
         let installs = nonempty("MISE_INSTALLS_DIR")
             .map(PathBuf::from)
@@ -305,13 +369,12 @@ mod native {
         let downloads = nonempty("MISE_DOWNLOADS_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| data.join("downloads"));
-        for path in [data, &installs, &store, &downloads] {
-            let target = resolved(path, checkout).map_err(|e| e.to_string())?;
-            if ci_storage(target.starts_with(checkout)) == "reject" {
-                return Ok(Some(target));
-            }
-        }
-        Ok(None)
+        let paths = [data, &installs, &store, &downloads];
+        super::storage_conflict(|i| {
+            let target = resolved(paths[i], checkout).map_err(|e| e.to_string())?;
+            let inside = target.starts_with(checkout);
+            Ok((target, inside))
+        })
     }
 
     // The caller's public hosted recipe refreshes organization release redirects only.
@@ -515,32 +578,43 @@ mod native {
         Ok(())
     }
 
+    // verus-boundary 78ae78726c25c7aee08a888c98545b5ef1809424d0a31772da0fcaff71fb515c Decode the batch file and OS flags for declared and admit_request, render diagnostics and supply the admitted context to with_ci_manager.
     pub fn install(request_path: &Path, flags: &[OsString]) -> Result<u8, String> {
         let request: Request =
             serde_json::from_slice(&fs::read(request_path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-        if !super::declared(
+        use super::RequestState;
+        let valid = super::declared(
             request.storage_override.as_bytes(),
             request.stage_prefix.as_bytes(),
             &request.tools,
             &request.components,
-        ) {
-            return Err("invalid batch installer declaration".into());
-        }
-        let checkout = env::current_dir().map_err(|e| e.to_string())?;
-        let data = data_directory(&request.storage_override)?;
-        if let Some(inside) = checkout_storage(&data, &checkout)? {
-            eprintln!(
-                "Choose a mise storage directory outside the checkout: {}",
-                inside.display()
-            );
-            return Ok(2);
-        }
-        let rust = super::rust_flag(
+        );
+        let state = super::admit_request(
+            valid,
+            || -> Result<_, String> {
+                let checkout = env::current_dir().map_err(|e| e.to_string())?;
+                let data = data_directory(&request.storage_override)?;
+                let inside = checkout_storage(&data, &checkout)?;
+                Ok(((checkout, data), inside))
+            },
             flags.len(),
             flags.first().map_or(&[][..], |flag| flag.as_bytes()),
-        )
-        .ok_or("expected --with-rust or --with-rust=true|false")?;
+        )?;
+        let ((checkout, data), rust) = match state {
+            RequestState::Invalid => return Err("invalid batch installer declaration".into()),
+            RequestState::Storage(inside, _) => {
+                eprintln!(
+                    "Choose a mise storage directory outside the checkout: {}",
+                    inside.display()
+                );
+                return Ok(2);
+            }
+            RequestState::Flags(_) => {
+                return Err("expected --with-rust or --with-rust=true|false".into());
+            }
+            RequestState::Ready(context, rust) => (context, rust),
+        };
         with_ci_manager(
             &request.stage_prefix,
             Some(data.as_os_str()),

@@ -576,3 +576,45 @@ fn broken_installation_request_never_reaches_the_first_check() {
         15
     );
 }
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn storage_rejection_precedes_flags_and_stops_at_the_first_conflict() {
+    use policy::ci_batch::{RequestState::*, admit_request, storage_conflict};
+    assert_eq!(
+        storage_conflict(|i| match i {
+            0 => Ok(("data", false)),
+            1 => Ok(("install", true)),
+            _ => Err("late"),
+        }),
+        Ok(Some("install"))
+    );
+    assert_eq!(
+        storage_conflict(|i| match i {
+            0 | 1 => Ok((i, false)),
+            2 => Err("cycle"),
+            _ => panic!(),
+        }),
+        Err("cycle")
+    );
+    assert_eq!(
+        storage_conflict::<_, (), _>(|i| Ok((i, i == 3))),
+        Ok(Some(3))
+    );
+    assert_eq!(storage_conflict::<_, (), _>(|i| Ok((i, false))), Ok(None));
+    assert!(matches!(
+        admit_request::<(), (), (), _>(false, || panic!(), 1, b"?"),
+        Ok(Invalid)
+    ));
+    assert!(matches!(
+        admit_request::<_, _, (), _>(true, || Ok((1, Some("data"))), 1, b"?"),
+        Ok(Storage("data", _))
+    ));
+    assert!(matches!(
+        admit_request::<_, (), (), _>(true, || Ok((1, None)), 1, b"?"),
+        Ok(Flags(_))
+    ));
+    assert!(matches!(
+        admit_request::<_, (), (), _>(true, || Ok((1, None)), 1, b"--with-rust"),
+        Ok(Ready(1, true))
+    ));
+}
