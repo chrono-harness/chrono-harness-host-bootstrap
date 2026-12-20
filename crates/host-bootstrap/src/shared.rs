@@ -76,6 +76,126 @@ pub fn install_writes<T:ConstructionSteps<String>,R:FnOnce()->Result<(),String>>
     receipt()
 }
 
+/// Check installed tools in order, then the report, then each original stream and the local SDK.
+pub fn verify_installation<T: ConstructionSteps<BuildFailure>, S: ConstructionSteps<BuildFailure>, R, L>(
+    source_matches: bool, tool_count: usize, tools: &mut T, reports: R,
+    stream_count: usize, streams: &mut S, local: L,
+) -> (out: Result<(), BuildFailure>)
+    where R: FnOnce() -> Result<(Vec<u8>, Vec<u8>), BuildFailure>, L: FnOnce() -> Result<(), BuildFailure>,
+    requires reports.requires(()), local.requires(()),
+    ensures ({
+        let t0 = old(tools).trace();
+        let t1 = final(tools).trace();
+        let s0 = old(streams).trace();
+        let s1 = final(streams).trace();
+        let n = t1.len() - t0.len();
+        let m = s1.len() - s0.len();
+        if !source_matches {
+            t1 == t0 && s1 == s0 && out.is_err() && out->Err_0.exit_code == None && out->Err_0.message@ == "startup installation source differs"@
+        } else {
+            (out.is_err() && s1 == s0 && 0 < n <= tool_count && completed_prefix(t0,t1,n-1)
+                && t1.last() == ((n-1) as usize,out)) ||
+            (n == tool_count && completed_prefix(t0,t1,n) && (
+                (out.is_err() && s1 == s0 && reports.ensures((),Err::<(Vec<u8>,Vec<u8>),BuildFailure>(out->Err_0))) ||
+                (exists|pair:(Vec<u8>,Vec<u8>)|
+                    #[trigger] reports.ensures((),Ok::<(Vec<u8>,Vec<u8>),BuildFailure>(pair)) &&
+                    if pair.0@ != pair.1@ {
+                        s1 == s0 && out.is_err() && out->Err_0.exit_code == None && out->Err_0.message@ == "installed startup report differs"@
+                    } else {
+                        (out.is_err() && 0 < m <= stream_count && completed_prefix(s0,s1,m-1)
+                            && s1.last() == ((m-1) as usize,out)) ||
+                        (m == stream_count && completed_prefix(s0,s1,m) && local.ensures((),out))
+                    })
+            ))
+        }
+    }),
+{
+    if !source_matches { return Err(BuildFailure::from("startup installation source differs".to_string())); }
+    execute_ordered(tool_count, tools)?;
+    let pair = reports()?;
+    if !artifact_identity::equal_bytes(pair.0.as_slice(), pair.1.as_slice()) {
+        return Err(BuildFailure::from("installed startup report differs".to_string()));
+    }
+    execute_ordered(stream_count, streams)?;
+    local()
+}
+
+pub fn consumer_sdk<F>(
+    count: usize, cargo: &str, rustc: &str, versions: (Option<&str>, Option<&str>),
+    local: Option<Vec<Executable>>, decode: F,
+) -> (out: Result<Vec<Executable>, String>)
+    where F: FnOnce() -> Result<Vec<Executable>, String>,
+    requires decode.requires(()),
+    ensures if count != 2 || versions.0.is_none() || versions.1.is_none()
+        || versions.0->Some_0@ != cargo@ || versions.1->Some_0@ != rustc@ {
+        out.is_err() && out->Err_0@ == "startup consumer toolchain differs"@
+    } else if local.is_none() {
+        out.is_err() && out->Err_0@ == "startup consumer executable bindings are missing"@
+    } else {
+        (out.is_err() && decode.ensures((),Err::<Vec<Executable>,String>(out->Err_0))) ||
+        (exists|producer:Vec<Executable>| #[trigger] decode.ensures((),Ok::<Vec<Executable>,String>(producer)) &&
+            if local->Some_0.len() == producer.len() && (forall|i:int| 0 <= i < producer.len() ==>
+                same_payload(&local->Some_0@[i], #[trigger] &producer@[i])) {
+                out == Ok(local->Some_0)
+            } else {
+                out.is_err() && out->Err_0@ == "startup consumer executable binding differs"@
+            })
+    },
+{
+    let (Some(c), Some(r)) = versions else {
+        return Err("startup consumer toolchain differs".to_string());
+    };
+    if count != 2 || !artifact_identity::equal_text(c, cargo) || !artifact_identity::equal_text(r, rustc) {
+        return Err("startup consumer toolchain differs".to_string());
+    }
+    let Some(bindings) = local else {
+        return Err("startup consumer executable bindings are missing".to_string());
+    };
+    let producer = decode()?;
+    if !same_sdk(&bindings, &producer, true) {
+        return Err("startup consumer executable binding differs".to_string());
+    }
+    Ok(bindings)
+}
+
+pub fn installed_sdk(local: &Vec<Executable>, recorded: Option<&Vec<Executable>>)
+    -> (out: Result<(), String>)
+    ensures out.is_ok() == (recorded.is_some() && local.len() == recorded->Some_0.len() &&
+        forall|i:int| 0 <= i < local.len() ==>
+            same_payload(#[trigger] &local@[i], &recorded->Some_0@[i]) &&
+            local@[i].path@ == recorded->Some_0@[i].path@),
+        out.is_err() ==> out->Err_0@ == "installed local executable provenance differs"@,
+{
+    if let Some(expected) = recorded {
+        if same_sdk(local, expected, false) { return Ok(()); }
+    }
+    Err("installed local executable provenance differs".to_string())
+}
+
+pub fn installed_stream(digest: &str, expected: &str, size: u64, declared: u64)
+    -> (out: Result<(), String>)
+    ensures out.is_ok() == (digest@ == expected@ && size == declared),
+        out.is_err() ==> out->Err_0@ == "installed startup original process stream differs"@,
+{
+    if !stream_matches(digest, expected, size, declared) {
+        return Err("installed startup original process stream differs".to_string());
+    }
+    Ok(())
+}
+
+pub fn require_tool<F: FnOnce() -> String>(observed: Result<bool, String>, mismatch: F)
+    -> (out: Result<(), String>)
+    requires mismatch.requires(()),
+    ensures match observed {
+        Err(e) => out == Err(e),
+        Ok(true) => out == Ok(()),
+        Ok(false) => out.is_err() && mismatch.ensures((),out->Err_0),
+    },
+{
+    if !observed? { return Err(mismatch()); }
+    Ok(())
+}
+
 pub fn publish_export<E,C,R,M,O>(unchanged:bool,changed:C,retain:R,move_files:M,output:O)
     -> (out:Result<(),E>)
     where C:FnOnce()->E,R:FnOnce()->Result<(),E>,M:FnOnce()->Result<(),E>,O:FnOnce()->Result<(),E>,
@@ -807,7 +927,7 @@ impl Shared {
         })
     }
 
-    // verus-boundary 3760a0b3c42b479096d96031ec3e06d74a121bc4b0c8bc4a1550b881dc1a82ef Load the registry and local SDK, decoding producer executables for same_sdk with relocatable paths.
+    // verus-boundary c7d07289a3775cd48cbd2839bfe464b682058369361d3a95a2248f715faf3b4b Read SDK registry, version fields and executable JSON for consumer_sdk.
     fn local_sdk(
         &self,
         root: &Path,
@@ -825,29 +945,25 @@ impl Shared {
         )?;
         let selected =
             environment::select(root, &selected.raw, native, Some(&registry), environment)?;
-        let versions: BTreeMap<_, _> = [
-            ("cargo".into(), selected.versions.cargo),
-            ("rustc".into(), selected.versions.rustc),
-        ]
-        .into();
-        if versions != original.versions {
-            return Err("startup consumer toolchain differs".into());
-        }
-        let bindings = selected
-            .bindings
-            .ok_or("startup consumer executable bindings are missing")?;
-        let local = vec![bindings.cargo, bindings.rustc];
-        let producer: Vec<Executable> = serde_json::from_value(
-            original
-                .executables
-                .clone()
-                .ok_or("startup producer executable bindings are missing")?,
-        )
-        .map_err(|e| e.to_string())?;
-        if !same_sdk(&local, &producer, true) {
-            return Err("startup consumer executable binding differs".into());
-        }
-        Ok(local)
+        Ok(consumer_sdk(
+            original.versions.len(),
+            &selected.versions.cargo,
+            &selected.versions.rustc,
+            (
+                original.versions.get("cargo").map(String::as_str),
+                original.versions.get("rustc").map(String::as_str),
+            ),
+            selected.bindings.map(|b| vec![b.cargo, b.rustc]),
+            || {
+                serde_json::from_value(
+                    original
+                        .executables
+                        .clone()
+                        .ok_or("startup producer executable bindings are missing")?,
+                )
+                .map_err(|e| e.to_string())
+            },
+        )?)
     }
 
     // verus-boundary f45404858718e851c259854b1c1d5db595cdccedb76d7db573133b0ce4c48572 Prepare native paths, SDK and stream inputs, supply ordered replace operations and the encoded installation receipt to install_writes.
@@ -951,7 +1067,7 @@ impl Shared {
         Ok(())
     }
 
-    // verus-boundary ca124fb16b4dd3ccd8ddc4aed29dceffde7f1bb19c51ec52466ebaab64177049 Read installed files, modes and report JSON, passing observations to installed_profile, installed_tool and same_sdk with fixed paths.
+    // verus-boundary e3c23895540e0aa42d46f07eb1e36f66e26145e7cd47c5ddd0fe584493fe953f Supply filesystem reads, mode, digest, provenance JSON and SDK records to verify_installation and its indexed checks.
     pub fn verify(
         &self,
         root: &Path,
@@ -973,57 +1089,62 @@ impl Shared {
             &vec![name.into()],
         )?;
         let validated = self.validate(root, environment, native, &result.binding)?;
-        if !policy::observation_matches(&result.source, &validated.manifest.source) {
-            return Err("startup installation source differs".into());
-        }
-        for item in &validated.manifest.profiles[name].files {
-            let target = profile::path(root, &item.destination, b".chrono-harness/bin/")?;
-            let bytes = fs::read(&target).map_err(|e| e.to_string())?;
-            if !installed_tool(
-                &sha256(&bytes),
-                &item.sha256,
-                bytes.len() as u64,
-                item.size,
-                || {
-                    fs::metadata(&target)
-                        .map(|m| m.permissions().mode() & 0o777)
-                        .map_err(|e| e.to_string())
-                },
-                item.mode,
-            )? {
-                return Err(format!("installed startup tool differs: {}", item.destination).into());
-            }
-        }
-        if fs::read(
-            self.profiles[name]
-                .producer
-                .profile
-                .report_destination(root)?,
-        )
-        .map_err(|e| e.to_string())?
-            != imported(&validated.originals[name], &result.binding)?
-        {
-            return Err("installed startup report differs".into());
-        }
-        for descriptor in streams(&validated.reports[name]) {
-            let bytes = profile::read(root, &descriptor.path, b".chrono-harness/state/")?;
-            if !policy::stream_matches(
-                &sha256(&bytes),
-                &descriptor.sha256,
-                bytes.len() as u64,
-                descriptor.size,
-            ) {
-                return Err("installed startup original process stream differs".into());
-            }
-        }
-        let local = self.local_sdk(root, environment, native, name, &validated.reports[name])?;
-        if !result
-            .local_executables
-            .get(name)
-            .is_some_and(|installed| same_sdk(&local, installed, false))
-        {
-            return Err("installed local executable provenance differs".into());
-        }
+        let report = &validated.reports[name];
+        let files = &validated.manifest.profiles[name].files;
+        let mut descriptors = streams(report);
+        verify_installation(
+            policy::observation_matches(&result.source, &validated.manifest.source),
+            files.len(),
+            &mut NativeSteps(|index: usize| {
+                let item = &files[index];
+                let target = profile::path(root, &item.destination, b".chrono-harness/bin/")?;
+                let bytes = fs::read(&target).map_err(|e| e.to_string())?;
+                require_tool(
+                    installed_tool(
+                        &sha256(&bytes),
+                        &item.sha256,
+                        bytes.len() as u64,
+                        item.size,
+                        || {
+                            fs::metadata(&target)
+                                .map(|m| m.permissions().mode() & 0o777)
+                                .map_err(|e| e.to_string())
+                        },
+                        item.mode,
+                    ),
+                    || format!("installed startup tool differs: {}", item.destination),
+                )?;
+                Ok(())
+            }),
+            || {
+                let path = self.profiles[name]
+                    .producer
+                    .profile
+                    .report_destination(root)?;
+                let observed = fs::read(path).map_err(|e| e.to_string())?;
+                Ok((
+                    observed,
+                    imported(&validated.originals[name], &result.binding)?,
+                ))
+            },
+            streams(report).count(),
+            &mut NativeSteps(|_| {
+                let descriptor = descriptors.next().ok_or("missing startup stream")?;
+                let bytes = profile::read(root, &descriptor.path, b".chrono-harness/state/")?;
+                installed_stream(
+                    &sha256(&bytes),
+                    &descriptor.sha256,
+                    bytes.len() as u64,
+                    descriptor.size,
+                )?;
+                Ok(())
+            }),
+            || {
+                let local = self.local_sdk(root, environment, native, name, report)?;
+                installed_sdk(&local, result.local_executables.get(name))?;
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 }

@@ -283,6 +283,59 @@ pub fn cli_result(result: Result<(),BuildFailure>) -> (out: (u8,Option<String>))
     }
 }
 
+/// Only a missing logging configuration permits direct execution.
+pub fn dispatch_logging<E, D: FnOnce() -> u8, L: FnOnce() -> Result<u8, E>>(
+    config: Result<(), (bool, E)>, direct: D, logged: L,
+) -> (out: Result<u8, E>)
+    requires direct.requires(()), logged.requires(()),
+    ensures match config {
+        Err((true, _)) => out.is_ok() && direct.ensures((),out->Ok_0),
+        Err((false, error)) => out == Err(error),
+        Ok(()) => logged.ensures((),out),
+    },
+{
+    match config {
+        Err((true, _)) => Ok(direct()),
+        Err((false, error)) => Err(error),
+        Ok(()) => logged(),
+    }
+}
+
+/// A diagnostic must reach the writer before the exit record can be sent.
+pub fn write_events<W, D, P, X>(
+    writer: W, status: u8, message: Option<String>, diagnostic: D, print: P, exit: X,
+) -> (out: Result<u8, String>)
+    where D: FnOnce(W, &String) -> Result<W, String>, P: FnOnce(String),
+        X: FnOnce(W, u8) -> Result<(), String>,
+    requires
+        forall|w:W, m:&String| diagnostic.requires((w,m)),
+        forall|m:String| print.requires((m,)),
+        forall|w:W, code:u8| exit.requires((w,code)),
+    ensures
+        out.is_ok() ==> out->Ok_0 == status,
+        match message {
+            None => exit.ensures((writer,status), match out {
+                Ok(_) => Ok(()), Err(e) => Err(e),
+            }),
+            Some(m) => (out.is_err() && diagnostic.ensures((writer,&m),Err::<W,String>(out->Err_0)))
+                || (exists|w:W| #[trigger] diagnostic.ensures((writer,&m),Ok::<W,String>(w)) &&
+                    print.ensures((m,),()) && exit.ensures((w,status),match out {
+                        Ok(_) => Ok(()), Err(e) => Err(e),
+                    })),
+        },
+{
+    let ready = match message {
+        None => writer,
+        Some(m) => {
+            let next = diagnostic(writer, &m)?;
+            print(m);
+            next
+        }
+    };
+    exit(ready, status)?;
+    Ok(status)
+}
+
 pub fn diagnostic_exit<E, F: FnOnce(u8) -> E>(result: Result<u8,E>, observed: Option<i32>, mismatch: F)
     -> (out: Result<u8,E>)
     requires forall|code:u8| mismatch.requires((code,)),
