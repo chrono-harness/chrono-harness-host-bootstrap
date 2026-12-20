@@ -2905,3 +2905,145 @@ fn complete_trace_cannot_substitute_a_different_library_of_the_same_name() {
         Retained::Incomplete
     );
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn failed_verifier_never_publishes_and_preserves_diagnostic_errors() {
+    use chrono_host_bootstrap::owner_proof::{finish, invocation, prepare};
+    assert!(prepare::<(), _>(b"..", || panic!()).is_err());
+    assert!(prepare(b"run", || Ok(((), false))).is_err());
+    assert_eq!(
+        finish(
+            9,
+            2,
+            |p| {
+                assert_eq!(p, 9);
+                Ok(())
+            },
+            |_| panic!(),
+            "exit"
+        ),
+        Err("exit")
+    );
+    assert_eq!(
+        finish(9, -1, |_| Err("copy"), |_| panic!(), "exit"),
+        Err("copy")
+    );
+    assert_eq!(
+        finish(
+            9,
+            0,
+            |_| panic!(),
+            |p| {
+                assert_eq!(p, 9);
+                Err("persist")
+            },
+            "exit"
+        ),
+        Err("persist")
+    );
+    let argv = vec!["verus".into()];
+    for (reused, pid, exit, hash, stdout, stderr, expected) in [
+        (true, 1, 0, "v", true, true, false),
+        (false, 0, 0, "v", true, true, false),
+        (false, 1, 1, "v", true, true, false),
+        (false, 1, 0, "other", true, true, false),
+        (false, 1, 0, "v", false, true, false),
+        (false, 1, 0, "v", true, false, false),
+        (false, 1, 0, "v", true, true, true),
+    ] {
+        assert_eq!(
+            invocation(
+                "op",
+                "op",
+                reused,
+                "verus",
+                "verus",
+                &argv,
+                &argv,
+                "/",
+                Some("/"),
+                pid,
+                exit,
+                "v",
+                || {
+                    assert!(!reused && pid > 0 && exit == 0);
+                    Ok(hash.into())
+                },
+                stdout,
+                stderr
+            ),
+            Ok(expected)
+        );
+    }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn verifier_receipt_rejects_first_changed_file_and_checks_utf8_byte_length() {
+    use chrono_host_bootstrap::owner_proof::collect_original;
+    for (fail, size, want) in [
+        (0, 2, "identity"),
+        (1, 2, "read"),
+        (2, 2, "identity"),
+        (3, 2, "identity"),
+        (4, 2, "source"),
+        (5, 1, "stdout"),
+        (5, 2, ""),
+    ] {
+        let file = || ("digest".to_owned(), 1);
+        let result = collect_original(
+            fail != 0,
+            file(),
+            || {
+                assert!(fail >= 1);
+                if fail == 1 {
+                    Err("read".into())
+                } else {
+                    Ok(file())
+                }
+            },
+            file(),
+            || {
+                assert!(fail >= 2);
+                Ok(if fail == 2 {
+                    ("other".into(), 1)
+                } else {
+                    file()
+                })
+            },
+            file(),
+            || {
+                assert!(fail >= 3);
+                Ok(if fail == 3 {
+                    ("digest".into(), 2)
+                } else {
+                    file()
+                })
+            },
+            ("stdout".into(), size),
+            || {
+                assert!(fail >= 4);
+                if fail == 4 {
+                    Err("source".into())
+                } else {
+                    Ok("\u{e9}".into())
+                }
+            },
+            |bytes| {
+                assert_eq!(bytes, [0xc3, 0xa9]);
+                "stdout".into()
+            },
+            "identity".into(),
+            "stdout".into(),
+        );
+        assert_eq!(
+            result,
+            if want.is_empty() {
+                Ok("\u{e9}".into())
+            } else {
+                Err(want.into())
+            }
+        );
+    }
+}
