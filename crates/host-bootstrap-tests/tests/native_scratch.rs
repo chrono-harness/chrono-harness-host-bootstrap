@@ -469,3 +469,48 @@ fn scratch_disposal_requires_a_lease_and_keeps_the_marker_until_contents_are_gon
         Err(19)
     );
 }
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn maintenance_inheritance_does_not_mask_descriptor_and_lock_failures() {
+    use chrono_host_bootstrap::native_scratch::*;
+    assert_eq!(descriptor(None), None);
+    assert_eq!(descriptor(Some(2)), None);
+    assert_eq!(descriptor(Some(3)), Some(3));
+    assert_eq!(
+        choose_lock::<u8, u8, _, _>(
+            3,
+            |i| match i {
+                0 => Ok(None),
+                1 => Err(8),
+                _ => panic!(),
+            },
+            || panic!()
+        )
+        .0,
+        Err(8)
+    );
+    assert_eq!(
+        choose_lock::<_, u8, _, _>(
+            3,
+            |i| match i {
+                0 => Ok(None),
+                1 => Ok(Some(42)),
+                _ => panic!(),
+            },
+            || panic!()
+        )
+        .0,
+        Ok(42)
+    );
+    assert_eq!(
+        choose_lock::<_, u8, _, _>(2, |_| Ok(None), || Ok(14)).0,
+        Ok(14)
+    );
+    assert_eq!(inherited_lock::<_, u8, _>(1, false, |_| panic!()), Ok(None));
+    assert_eq!(inherited_lock(1, true, |_| Err(7)), Err(7));
+    assert_eq!(tracked_entry::<u8, _, _>(None, || 7), Err(7));
+    assert_eq!(next_removed(usize::MAX, true), None);
+    assert_eq!(next_removed(7, false), Some(7));
+    assert_eq!(sweep_count(3, 1, || "one preserved"), Err("one preserved"));
+    assert_eq!(sweep_result::<()>(true, true, || panic!()), Ok(false));
+}

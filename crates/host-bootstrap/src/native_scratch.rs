@@ -7,6 +7,88 @@ use crate::verified_bindings::native_policy;
 use vstd::prelude::*;
 
 verus! {
+pub fn descriptor(raw:Option<i32>) -> (fd:Option<i32>)
+    ensures fd==match raw {Some(n) if n>=3=>Some(n),_=>None},
+{
+    match raw {Some(n) if n>=3=>Some(n),_=>None}
+}
+
+#[verifier::prophetic]
+pub open spec fn unrelated<T,E,F:Fn(usize)->Result<Option<T>,E>>(inspect:F,i:usize) -> bool {
+    inspect.ensures((i,),Ok::<Option<T>,E>(None))
+}
+
+pub fn choose_lock<T,E,F,G>(count:usize,inspect:F,root:G) -> (out:(Result<T,E>,Ghost<usize>))
+    where F:Fn(usize)->Result<Option<T>,E>,G:FnOnce()->Result<T,E>,
+    requires forall|i:usize| i<count ==> inspect.requires((i,)), root.requires(()),
+    ensures out.1@<=count, forall|j:usize| j<out.1@ ==> unrelated(inspect,j),
+        if out.1@==count {root.ensures((),out.0)}
+        else { match out.0 {
+            Ok(file)=>inspect.ensures((out.1@,),Ok::<Option<T>,E>(Some(file))),
+            Err(e)=>inspect.ensures((out.1@,),Err::<Option<T>,E>(e)),
+        }},
+{
+    let mut i=0;
+    while i<count
+        invariant i<=count, forall|j:usize| j<count ==> inspect.requires((j,)),
+            forall|j:usize| j<i ==> unrelated(inspect,j),
+        decreases count-i,
+    {
+        match inspect(i) {
+            Err(e)=>return (Err(e),Ghost(i)),
+            Ok(Some(file))=>return (Ok(file),Ghost(i)),
+            Ok(None)=>(),
+        }
+        i+=1;
+    }
+    (root(),Ghost(i))
+}
+
+pub fn inherited_lock<T,E,L:FnOnce(&T)->Result<(),E>>(file:T,same:bool,lock:L) -> (out:Result<Option<T>,E>)
+    requires lock.requires((&file,)),
+    ensures if same {
+        match out {
+            Err(e)=>lock.ensures((&file,),Err::<(),E>(e)),
+            Ok(saved)=>saved==Some(file) && lock.ensures((&file,),Ok::<(),E>(())),
+        }
+    } else { out==Ok(None) },
+{
+    if !same { return Ok(None); }
+    lock(&file)?;
+    Ok(Some(file))
+}
+
+pub fn tracked_entry<T,E,F:FnOnce()->E>(name:Option<T>,invalid:F) -> (out:Result<T,E>)
+    requires invalid.requires(()),
+    ensures match name { Some(first)=>out==Ok(first),None=>out.is_err() && invalid.ensures((),out->Err_0) },
+{
+    match name {Some(first)=>Ok(first),None=>Err(invalid())}
+}
+
+pub fn sweep_result<E>(generated:bool,protected:bool,dispose:impl FnOnce()->Result<bool,E>)
+    -> (out:Result<bool,E>)
+    requires dispose.requires(()),
+    ensures if generated && !protected {dispose.ensures((),out)} else {out==Ok(false)},
+{
+    if native_policy::candidate(generated,protected) {dispose()} else {Ok(false)}
+}
+
+pub fn next_removed(removed:usize,success:bool) -> (out:Option<usize>)
+    ensures match out {
+        Some(n)=> n as int == removed as int + if success {1int} else {0int},
+        None=>success && removed==usize::MAX,
+    },
+{
+    if !success {Some(removed)} else {removed.checked_add(1)}
+}
+
+pub fn sweep_count<T,E,F:FnOnce()->E>(removed:T,failures:usize,report:F) -> (out:Result<T,E>)
+    requires report.requires(()),
+    ensures if failures==0 {out==Ok(removed)} else {out.is_err() && report.ensures((),out->Err_0)},
+{
+    if failures==0 {Ok(removed)} else {Err(report())}
+}
+
 #[derive(Debug,PartialEq,Eq)]
 pub enum Visit { Reject, Descend, Leaf }
 
@@ -339,20 +421,26 @@ const OWNER: &str = ".chrono-native-owner";
 /// Use the caller's open file description for a serialized nested maintenance step.
 /// The carrier contains raw descriptor numbers, never a trusted "locked" flag.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 43cc1fddf7118573623b6e1cbaa570f11c93d43755a66acc8bdd09bd33bc439d Decode OS descriptor strings, duplicate validated handles and supply inode and try_lock observations to choose_lock and inherited_lock.
 fn maintenance_lock() -> io::Result<File> {
     use std::os::fd::FromRawFd;
     let root = File::open("/")?;
     let expected = identity(&root.metadata()?);
-    if let Some(carrier) = std::env::var_os("CHRONO_PROCESS_FDS") {
-        for value in carrier
-            .to_str()
-            .ok_or_else(|| io::Error::other("invalid process descriptors"))?
-            .split(',')
-        {
-            let fd = value
-                .parse::<i32>()
-                .ok()
-                .filter(|n| *n >= 3)
+    let carrier = std::env::var_os("CHRONO_PROCESS_FDS");
+    let descriptors = carrier
+        .as_deref()
+        .map(|text| {
+            text.to_str()
+                .ok_or_else(|| io::Error::other("invalid process descriptors"))
+        })
+        .transpose()?
+        .into_iter()
+        .flat_map(|text| text.split(','))
+        .collect::<Vec<_>>();
+    choose_lock(
+        descriptors.len(),
+        |index| {
+            let fd = descriptor(descriptors[index].parse().ok())
                 .ok_or_else(|| io::Error::other("invalid process descriptor"))?;
             // SAFETY: fcntl validates the raw descriptor and returns a new owned descriptor.
             let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
@@ -361,14 +449,17 @@ fn maintenance_lock() -> io::Result<File> {
             }
             // SAFETY: only this File owns the successful duplicate.
             let inherited = unsafe { File::from_raw_fd(duplicate) };
-            if identity(&inherited.metadata()?) == expected {
-                inherited.try_lock().map_err(io::Error::from)?;
-                return Ok(inherited);
-            }
-        }
-    }
-    root.lock()?;
-    Ok(root)
+            let same = identity(&inherited.metadata()?) == expected;
+            inherited_lock(inherited, same, |file| {
+                file.try_lock().map_err(io::Error::from)
+            })
+        },
+        || {
+            root.lock()?;
+            Ok(root)
+        },
+    )
+    .0
 }
 
 /// Caller holds the producer's exclusive lease. Keep one iterator per level,
@@ -442,6 +533,7 @@ fn identity(metadata: &fs::Metadata) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 909b1ebba68555a53625778491efd30c4891c50f4b14468af7a06f2ec3b18c2d Run git ls-files and supply its status and NUL-separated path components to tracked_entry before inserting protected names.
 fn tracked(root: &Path, git: &OsStr, business: &str) -> io::Result<HashSet<OsString>> {
     let out = Command::new(git)
         .current_dir(root)
@@ -454,21 +546,23 @@ fn tracked(root: &Path, git: &OsStr, business: &str) -> io::Result<HashSet<OsStr
             business,
         ])
         .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
+    let stdout = tracked_entry(out.status.success().then_some(out.stdout), || {
+        io::Error::other(format!(
             "git ls-files {}: {}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
-        )));
-    }
+        ))
+    })?;
     let mut protected = HashSet::new();
-    for entry in out.stdout.split(|c| *c == 0).filter(|s| !s.is_empty()) {
+    for entry in stdout.split(|c| *c == 0).filter(|s| !s.is_empty()) {
         let path = Path::new(OsStr::from_bytes(entry));
         let name = path
             .strip_prefix(business)
             .ok()
-            .and_then(|p| p.components().next())
-            .ok_or_else(|| io::Error::other("unexpected tracked path in native check directory"))?;
+            .and_then(|p| p.components().next());
+        let name = tracked_entry(name, || {
+            io::Error::other("unexpected tracked path in native check directory")
+        })?;
         protected.insert(name.as_os_str().to_owned());
     }
     Ok(protected)
@@ -978,25 +1072,27 @@ pub fn maintain(root: &Path, seconds: u64, git: &OsStr) -> io::Result<usize> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e6b815fa88f6d21bd3c70e6677002909e837821cb50ce3777b07d18e6cad76c6 Feed filesystem entries and Git protection to sweep_result and aggregate removal counts and native errors through next_removed and sweep_count.
 fn sweep_marked(business: &Path, tracked: &HashSet<OsString>, seconds: u64) -> io::Result<usize> {
     let mut removed = 0;
     let mut failures = Vec::new();
     for entry in fs::read_dir(business)? {
         let path = entry?.path();
-        if !generated_name(&path) {
-            continue;
-        }
-        match dispose(&path, tracked, Some(Duration::from_secs(seconds))) {
-            Ok(true) => removed += 1,
-            Ok(false) => (),
+        let protected = path.file_name().is_some_and(|name| tracked.contains(name));
+        match sweep_result(generated_name(&path), protected, || {
+            dispose(&path, tracked, Some(Duration::from_secs(seconds)))
+        }) {
+            Ok(done) => {
+                removed = next_removed(removed, done)
+                    .ok_or_else(|| io::Error::other("native scratch removal count overflow"))?
+            }
             Err(e) => failures.push(format!("{}: {e}", path.display())),
         }
     }
-    if !failures.is_empty() {
-        return Err(io::Error::other(format!(
+    sweep_count(removed, failures.len(), || {
+        io::Error::other(format!(
             "removed {removed}, preserved: {}",
             failures.join("; ")
-        )));
-    }
-    Ok(removed)
+        ))
+    })
 }
