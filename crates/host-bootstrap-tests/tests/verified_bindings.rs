@@ -2659,3 +2659,552 @@ fn proof_modes_preserve_engine_failure_and_reject_failed_projection() {
     assert_eq!(proof_outcome(Collect, false, 42), (1, Diagnostic::Required));
     assert_eq!(proof_outcome(Collect, true, 0), (0, Diagnostic::Quiet));
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn originals_reject_growth_and_preserve_read_and_copy_failures() {
+    use chrono_host_bootstrap::proved_build::{preserve, read_original};
+    let limit = 8_388_608;
+    for (file, size) in [(false, 1), (true, limit + 1)] {
+        assert_eq!(
+            read_original(file, size, |_| panic!(), "limit"),
+            Err("limit")
+        );
+    }
+    assert_eq!(
+        read_original(
+            true,
+            limit,
+            |n| {
+                assert_eq!(n, limit + 1);
+                Ok(vec![0; n as usize])
+            },
+            "limit"
+        ),
+        Err("limit")
+    );
+    assert_eq!(
+        read_original(true, limit, |_| Err("read"), "limit"),
+        Err("read")
+    );
+    assert_eq!(
+        read_original(true, limit, |_| Ok(vec![0, 255]), "limit"),
+        Ok(vec![0, 255])
+    );
+    assert_eq!(preserve(Err("metadata"), || panic!()), Err("metadata"));
+    assert_eq!(
+        preserve(Ok(false), || -> Result<(), ()> { panic!() }),
+        Ok(())
+    );
+    assert_eq!(preserve(Ok(true), || Err("write")), Err("write"));
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn owner_requires_one_original_success_before_source_validation() {
+    use chrono_host_bootstrap::proved_build::proof_original;
+    let text = "original\n";
+    for (file, size) in [(false, 1), (true, 0)] {
+        assert_eq!(
+            proof_original(
+                text.into(),
+                file,
+                size,
+                |_| panic!(),
+                || panic!(),
+                "library",
+                "rows"
+            ),
+            Err("library")
+        );
+    }
+    for rows in [vec![], vec![None], vec![Some(false)], vec![Some(true); 2]] {
+        assert_eq!(
+            proof_original(
+                text.into(),
+                true,
+                1,
+                |_| Ok(rows),
+                || panic!(),
+                "library",
+                "rows"
+            ),
+            Err("rows")
+        );
+    }
+    assert_eq!(
+        proof_original(
+            text.into(),
+            true,
+            1,
+            |_| Err("decode"),
+            || panic!(),
+            "library",
+            "rows"
+        ),
+        Err("decode")
+    );
+    for source in [Ok(()), Err("source")] {
+        assert_eq!(
+            proof_original(
+                text.into(),
+                true,
+                1,
+                |raw| {
+                    assert_eq!(raw, text);
+                    Ok(vec![Some(true)])
+                },
+                || source,
+                "library",
+                "rows"
+            ),
+            source.map(|_| text.into())
+        );
+    }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn complete_trace_cannot_substitute_a_different_library_of_the_same_name() {
+    use chrono_host_bootstrap::proved_build::{Retained, retained_records};
+    use chrono_host_bootstrap::verified_cargo::{
+        Artifact, BuildTargets, Cargo, Record, Target, TargetIdentity,
+    };
+    let target = |name: &str| TargetIdentity {
+        manifest: "p".into(),
+        source: "s".into(),
+        name: name.into(),
+    };
+    let targets = BuildTargets {
+        library: target("n"),
+        binary: target("b"),
+        published: "out".into(),
+    };
+    let artifact = |name: &str, kind: &str| Artifact {
+        package_id: "id".into(),
+        manifest_path: "p".into(),
+        target: Target {
+            name: name.into(),
+            src_path: "s".into(),
+            kind: vec![kind.into()],
+            crate_types: vec![kind.into()],
+        },
+        filenames: vec!["out".into()],
+        executable: (kind == "bin").then(|| "out".into()),
+        fresh: true,
+    };
+    let mut library = artifact("n", "lib");
+    let mut records = vec![
+        Record::Cargo(Cargo::Artifact(library.clone())),
+        Record::Cargo(Cargo::Artifact(artifact("b", "bin"))),
+        Record::Cargo(Cargo::Finished { success: true }),
+    ];
+    assert_eq!(
+        retained_records(&records, &targets, &library),
+        Retained::Valid
+    );
+    use chrono_host_bootstrap::proved_build::{original_stream, prior};
+    use chrono_host_bootstrap::verified_cargo::Identity;
+    let files = vec![Identity {
+        path: "out".into(),
+        sha256: "a".repeat(64),
+        length: 1,
+    }];
+    for (failure, expected) in [
+        (0, "inputs"),
+        (1, "process identity"),
+        (2, "hash"),
+        (3, "process identity"),
+        (4, "original stream"),
+        (5, "stderr"),
+        (6, "decode"),
+        (7, ""),
+    ] {
+        let order = std::cell::Cell::new(0);
+        let visit = |step| {
+            assert_eq!(order.get() + 1, step);
+            order.set(step);
+        };
+        let result = prior(
+            "chrono-library-proof/v1",
+            "key",
+            "key",
+            0,
+            failure == 0,
+            b"d",
+            b"d",
+            &files,
+            &files,
+            || {
+                visit(1);
+                Ok(failure != 1)
+            },
+            "compiler",
+            || {
+                visit(2);
+                if failure == 2 {
+                    Err("hash".to_string())
+                } else {
+                    Ok("compiler".into())
+                }
+            },
+            "op",
+            "op",
+            failure == 3,
+            || {
+                visit(3);
+                original_stream(
+                    "stdout",
+                    1,
+                    "stdout",
+                    if failure == 4 { 2 } else { 1 },
+                    || {
+                        visit(4);
+                        Ok(())
+                    },
+                )
+            },
+            || {
+                visit(5);
+                if failure == 5 {
+                    Err("stderr".into())
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                visit(6);
+                if failure == 6 {
+                    Err("decode".into())
+                } else {
+                    Ok(vec![
+                        Record::Cargo(Cargo::Artifact(library.clone())),
+                        Record::Cargo(Cargo::Artifact(artifact("b", "bin"))),
+                        Record::Cargo(Cargo::Finished { success: true }),
+                    ])
+                }
+            },
+            &targets,
+            &library,
+        );
+        assert_eq!(order.get(), [0, 1, 2, 2, 3, 5, 6, 6][failure]);
+        if expected.is_empty() {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().contains(expected));
+        }
+    }
+    library.package_id = "other".into();
+    assert_eq!(
+        retained_records(&records, &targets, &library),
+        Retained::Mismatch
+    );
+    records.push(Record::Proof(false));
+    assert_eq!(
+        retained_records(&records, &targets, &library),
+        Retained::Incomplete
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn failed_verifier_never_publishes_and_preserves_diagnostic_errors() {
+    use chrono_host_bootstrap::owner_proof::{finish, invocation, prepare};
+    assert!(prepare::<(), _>(b"..", || panic!()).is_err());
+    assert!(prepare(b"run", || Ok(((), false))).is_err());
+    assert_eq!(
+        finish(
+            9,
+            2,
+            |p| {
+                assert_eq!(p, 9);
+                Ok(())
+            },
+            |_| panic!(),
+            "exit"
+        ),
+        Err("exit")
+    );
+    assert_eq!(
+        finish(9, -1, |_| Err("copy"), |_| panic!(), "exit"),
+        Err("copy")
+    );
+    assert_eq!(
+        finish(
+            9,
+            0,
+            |_| panic!(),
+            |p| {
+                assert_eq!(p, 9);
+                Err("persist")
+            },
+            "exit"
+        ),
+        Err("persist")
+    );
+    let argv = vec!["verus".into()];
+    for (reused, pid, exit, hash, stdout, stderr, expected) in [
+        (true, 1, 0, "v", true, true, false),
+        (false, 0, 0, "v", true, true, false),
+        (false, 1, 1, "v", true, true, false),
+        (false, 1, 0, "other", true, true, false),
+        (false, 1, 0, "v", false, true, false),
+        (false, 1, 0, "v", true, false, false),
+        (false, 1, 0, "v", true, true, true),
+    ] {
+        assert_eq!(
+            invocation(
+                "op",
+                "op",
+                reused,
+                "verus",
+                "verus",
+                &argv,
+                &argv,
+                "/",
+                Some("/"),
+                pid,
+                exit,
+                "v",
+                || {
+                    assert!(!reused && pid > 0 && exit == 0);
+                    Ok(hash.into())
+                },
+                stdout,
+                stderr
+            ),
+            Ok(expected)
+        );
+    }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn verifier_receipt_rejects_first_changed_file_and_checks_utf8_byte_length() {
+    use chrono_host_bootstrap::owner_proof::collect_original;
+    for (fail, size, want) in [
+        (0, 2, "identity"),
+        (1, 2, "read"),
+        (2, 2, "identity"),
+        (3, 2, "identity"),
+        (4, 2, "source"),
+        (5, 1, "stdout"),
+        (5, 2, ""),
+    ] {
+        let file = || ("digest".to_owned(), 1);
+        let result = collect_original(
+            fail != 0,
+            file(),
+            || {
+                assert!(fail >= 1);
+                if fail == 1 {
+                    Err("read".into())
+                } else {
+                    Ok(file())
+                }
+            },
+            file(),
+            || {
+                assert!(fail >= 2);
+                Ok(if fail == 2 {
+                    ("other".into(), 1)
+                } else {
+                    file()
+                })
+            },
+            file(),
+            || {
+                assert!(fail >= 3);
+                Ok(if fail == 3 {
+                    ("digest".into(), 2)
+                } else {
+                    file()
+                })
+            },
+            ("stdout".into(), size),
+            || {
+                assert!(fail >= 4);
+                if fail == 4 {
+                    Err("source".into())
+                } else {
+                    Ok("\u{e9}".into())
+                }
+            },
+            |bytes| {
+                assert_eq!(bytes, [0xc3, 0xa9]);
+                "stdout".into()
+            },
+            "identity".into(),
+            "stdout".into(),
+        );
+        assert_eq!(
+            result,
+            if want.is_empty() {
+                Ok("\u{e9}".into())
+            } else {
+                Err(want.into())
+            }
+        );
+    }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn cargo_layout_never_falls_back_or_accepts_an_unknown_target() {
+    use chrono_host_bootstrap::cargo_proofs::{
+        Layout, fingerprint_paths, package_selection, target_layout,
+    };
+    assert!(package_selection(&[], 0).is_err());
+    assert!(package_selection(&["x".into(), "x".into()], 1).is_err());
+    assert!(package_selection(&["a".into(), "../b".into()], 2).is_err());
+    assert!(package_selection(&["a-b".into(), "b_1".into()], 2).is_ok());
+    let pair = ["lib".into(), "meta".into()];
+    for (kind, layout) in [("lib", Layout::Library), ("example", Layout::Example)] {
+        let kinds = [kind.into()];
+        assert_eq!(
+            target_layout(&pair, &kinds, "n"),
+            Ok((layout, &pair[0], &pair[1]))
+        );
+        assert!(target_layout(&pair[..1], &kinds, "n").is_err());
+    }
+    assert!(target_layout(&pair, &["bin".into()], "n").is_err());
+    assert!(target_layout(&pair, &["lib".into(), "example".into()], "n").is_err());
+    assert!(
+        fingerprint_paths::<(), _, _>(true, false, false, || panic!(), || panic!(), "n").is_err()
+    );
+    assert!(fingerprint_paths::<(), _, _>(true, false, true, || None, || panic!(), "n").is_err());
+    assert_eq!(
+        fingerprint_paths(false, true, false, || panic!(), || Some(3), "n"),
+        Ok(3)
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn cargo_publication_requires_identical_digest_and_size() {
+    use chrono_host_bootstrap::cargo_proofs::{check_publication, nonempty, output_files};
+    let unpublished = output_files(0, 1, 2, 3, false);
+    assert_eq!(unpublished, [0, 1, 2]);
+    assert_eq!(check_publication(&unpublished, |_| panic!(), "lib"), Ok(()));
+    let published = output_files(0, 1, 2, 3, true);
+    assert_eq!(published, [0, 1, 2, 3]);
+    for (hash, size, ok) in [("a", 1, true), ("b", 1, false), ("a", 2, false)] {
+        assert_eq!(
+            check_publication(
+                &published,
+                |p| match p {
+                    3 => Ok((hash.into(), size)),
+                    0 => Ok(("a".into(), 1)),
+                    _ => panic!(),
+                },
+                "lib"
+            )
+            .is_ok(),
+            ok
+        );
+    }
+    assert_eq!(
+        check_publication(
+            &published,
+            |p| {
+                assert_eq!(*p, 3);
+                Err("read".into())
+            },
+            "lib"
+        ),
+        Err("read".into())
+    );
+    assert_eq!(
+        nonempty(("a".into(), 0), || "empty".into()),
+        Err("empty".into())
+    );
+    assert_eq!(nonempty(("a".into(), 1), || panic!()), Ok(("a".into(), 1)));
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn pinned_report_errors_never_fall_back_to_checkout() {
+    use chrono_host_bootstrap::report_query::{retained_producer, retained_report};
+    let revision = Some(("c", "t"));
+    for (commit, tree) in [
+        (None, Some("t")),
+        (Some("c"), None),
+        (Some("c"), Some("other")),
+    ] {
+        assert!(
+            retained_producer::<(), _, _>(commit, tree, revision, |_, _| panic!(), || panic!())
+                .is_err()
+        );
+    }
+    assert_eq!(
+        retained_producer::<(), _, _>(
+            Some("c"),
+            Some("t"),
+            revision,
+            |c, t| {
+                assert_eq!((c, t), ("c", "t"));
+                Err("git".into())
+            },
+            || panic!()
+        ),
+        Err("git".into())
+    );
+    assert_eq!(
+        retained_producer(None, None, None, |_, _| panic!(), || Ok(2)),
+        Ok(2)
+    );
+    assert!(retained_report::<(), _>(false, || panic!()).is_err());
+    assert_eq!(
+        retained_report::<(), _>(true, || Err("stream".into())),
+        Err("stream".into())
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn dependency_bytes_require_full_source_coverage_before_checksum_query() {
+    use chrono_host_bootstrap::proved_build::{
+        checked_dependency, mark_source, owner_sources, source_path,
+    };
+    assert_eq!(source_path(true, || 1, || panic!()), Ok(1));
+    assert_eq!(source_path(false, || panic!(), || Ok(2)), Ok(2));
+    assert_eq!(
+        source_path::<(), _, _>(
+            false,
+            || panic!(),
+            || Err("missing compiler working directory".into())
+        ),
+        Err("missing compiler working directory".into())
+    );
+    let mut seen = vec![false; 3];
+    mark_source(&mut seen, |i| i != 1);
+    assert_eq!(seen, [true, false, true]);
+    assert!(checked_dependency(vec![42], &seen, |_| panic!()).is_err());
+    assert!(checked_dependency(vec![42], &vec![], |_| panic!()).is_err());
+    mark_source(&mut seen, |i| i == 1);
+    assert_eq!(seen, [true; 3]);
+    assert_eq!(
+        checked_dependency(vec![42], &seen, |_| Err("query".into())),
+        Err("query".into())
+    );
+    assert!(checked_dependency(vec![42], &seen, |_| Ok(false)).is_err());
+    assert_eq!(
+        checked_dependency(vec![42], &seen, |bytes| Ok(bytes == &[42])),
+        Ok(vec![42])
+    );
+    for original in [Ok(vec![42]), Err("read".to_owned())] {
+        let want = if original.is_ok() { "unknown" } else { "read" };
+        assert_eq!(
+            owner_sources(
+                "other",
+                1,
+                || original,
+                |_| panic!(),
+                |_| panic!(),
+                "unknown".into(),
+                "changed".into()
+            ),
+            Err(want.into())
+        );
+    }
+}

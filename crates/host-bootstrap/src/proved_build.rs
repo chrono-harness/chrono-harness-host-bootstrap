@@ -87,30 +87,30 @@ struct Admission {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary bbd655818dbd8ebb64ee23473ffbd18511905888ca4a2ecd5f702b00c2a68946 Observe symlink metadata and supply a limited file reader to read_original.
 pub(crate) fn bounded(path: &Path) -> Result<Vec<u8>, String> {
     let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !cargo::bounded_original(metadata.file_type().is_file(), metadata.len()) {
-        return Err(format!(
+    read_original(
+        metadata.is_file(),
+        metadata.len(),
+        |limit| {
+            let mut bytes = Vec::new();
+            fs::File::open(path)
+                .map_err(|e| e.to_string())?
+                .take(limit)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            Ok(bytes)
+        },
+        format!(
             "E_VERUS_BUILD: original exceeds its registered bound: {}",
             path.display()
-        ));
-    }
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .map_err(|e| e.to_string())?
-        .take(8_388_609)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if !cargo::bounded_original(true, bytes.len() as u64) {
-        return Err(format!(
-            "E_VERUS_BUILD: original exceeds its registered bound: {}",
-            path.display()
-        ));
-    }
-    Ok(bytes)
+        ),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8e4f9a65fb09a3b8f2926f638ea6600cb29420593eb042c38fc17f9abfaba293 Read the file digest and length, converting the native path to UTF-8 for the receipt.
 fn identity(path: &Path) -> Result<Identity, String> {
     let (sha256, length) = file_identity(path)?;
     Ok(Identity {
@@ -121,15 +121,20 @@ fn identity(path: &Path) -> Result<Identity, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f501ca6bb134f03c5d4a9572bc1bb7292ac2cd5453645481b560df0ec96c700d Map NotFound separately from metadata errors and supply the bounded file copy to preserve.
 fn preserve_if_present(source: &Path, destination: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(source) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    let present = match fs::symlink_metadata(source) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.to_string()),
-        Ok(_) => fs::write(destination, bounded(source)?).map_err(|e| e.to_string()),
-    }
+        Ok(_) => Ok(true),
+    };
+    preserve(present, || {
+        fs::write(destination, bounded(source)?).map_err(|e| e.to_string())
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4301e5cec366f8853479fc95d9e1414af6230be5bca0a237d71bed11e3199d60 Serialize JSON to a temporary file and persist it in the requested parent directory.
 pub(crate) fn persist(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let parent = path.parent().ok_or("missing proof parent")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -140,6 +145,7 @@ pub(crate) fn persist(path: &Path, value: &impl Serialize) -> Result<(), String>
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary eca0a10925964124c125a64da8101ec4be9df505e14668f734ac0edf337084be Stream raw JSON and pair checked compiler replies with their Cargo deserializer in decoded_record.
 fn records(raw: &[u8], contract: &OutputContract) -> Result<Vec<Record>, String> {
     let rows: Vec<&serde_json::value::RawValue> = serde_json::Deserializer::from_slice(raw)
         .into_iter()
@@ -149,16 +155,17 @@ fn records(raw: &[u8], contract: &OutputContract) -> Result<Vec<Record>, String>
     let accepted = compiler::proof_rows(contract, &texts)?;
     rows.into_iter()
         .zip(accepted)
-        .map(|(row, result)| match result {
-            Some(valid) => Ok(Record::Proof(valid)),
-            None => serde_json::from_str::<Cargo>(row.get())
-                .map(Record::Cargo)
-                .map_err(|e| format!("E_VERUS_BUILD: complete Cargo stdout rejected: {e}")),
+        .map(|(row, result)| {
+            decoded_record(result, || {
+                serde_json::from_str::<Cargo>(row.get())
+                    .map_err(|e| format!("E_VERUS_BUILD: complete Cargo stdout rejected: {e}"))
+            })
         })
         .collect()
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 49266ec25686581bef00094ba07193867fa11c6f96d4c5aee9e3eb0f4e9bba7d Convert native manifest and source paths to text for artifact_selected.
 fn selected(artifact: &Artifact, manifest: &Path, source: &Path, name: &str, kind: &str) -> bool {
     cargo::artifact_selected(
         artifact,
@@ -170,6 +177,7 @@ fn selected(artifact: &Artifact, manifest: &Path, source: &Path, name: &str, kin
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fbd5a1550d4d3e6d0fa76aafbde8c508268bf3b77faab7df9179a8e49f0d47ba Resolve the native target directory and convert compiler_library_paths results to UTF-8 paths.
 fn library_paths(
     root: &Path,
     config: &Config,
@@ -199,22 +207,19 @@ fn library_paths(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) enum SourcePaths {
-    Literal,
-    Resolved,
-}
-
-#[cfg(not(verus_keep_ghost))]
 impl SourcePaths {
+    // verus-boundary d08523636979ecd04db8a64ecc1818cee92b9137be0c721bcb0d658058ccd813 Provide literal PathBuf and filesystem canonicalization callbacks to source_path.
     fn identity(&self, path: &Path) -> Result<PathBuf, String> {
-        match self {
-            Self::Literal => Ok(path.to_owned()),
-            Self::Resolved => fs::canonicalize(path).map_err(|e| e.to_string()),
-        }
+        source_path(
+            matches!(self, Self::Literal),
+            || path.to_owned(),
+            || fs::canonicalize(path).map_err(|e| e.to_string()),
+        )
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary db6f8831e51f4a8e31700e00e0dcca52f82822d52626967b3425887b463b0361 Decode compiler JSON, supply native path joins and comparisons to source_path and mark_source, and query checksums through checked_dependency.
 pub(crate) fn bind_dependency(
     manifest: &Path,
     dependency: &Path,
@@ -234,21 +239,21 @@ pub(crate) fn bind_dependency(
     let mut seen = vec![false; required.len()];
     for path in paths {
         let text = std::str::from_utf8(&path).map_err(|e| e.to_string())?;
-        let absolute = if Path::new(text).is_absolute() {
-            PathBuf::from(text)
-        } else {
-            manifest
-                .parent()
-                .ok_or("missing compiler working directory")?
-                .join(text)
-        };
+        let absolute = source_path(
+            Path::new(text).is_absolute(),
+            || PathBuf::from(text),
+            || {
+                Ok::<_, String>(
+                    manifest
+                        .parent()
+                        .ok_or("missing compiler working directory")?
+                        .join(text),
+                )
+            },
+        )?;
         let observed = identity(&absolute)?;
         let actual = names.identity(&absolute)?;
-        for (index, expected) in required.iter().enumerate() {
-            if &actual == expected {
-                seen[index] = true;
-            }
-        }
+        mark_source(&mut seen, |i| actual == required[i]);
         bindings.push(
             json!({"path":path,"sha256":observed.sha256.into_bytes(),"length":observed.length}),
         );
@@ -259,31 +264,30 @@ pub(crate) fn bind_dependency(
             .iter()
             .map(|p| p.as_os_str().as_encoded_bytes().to_vec()),
     );
-    if !cargo::all_present(&seen)
-        || !compiler::compiler::<bool>(
+    checked_dependency(raw, &seen, |raw| {
+        compiler::compiler::<bool>(
             json!({"operation":"dependency-matches","dependency":raw,"targets":targets,"sources":bindings}),
-        )?
-    {
-        return Err("E_VERUS_BUILD: compiler source or binary checksums differ".into());
-    }
-    Ok(raw)
+        )
+    })
 }
 
 /// Admit the original compiler dependency information supplied by an independent owner check.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0a4ca3d4f4d5f851c45b5424f6d50e9768d8e0fccde9e4e963fbeac9822204c8 Supply the bounded dep-info, header and source digest probes to owner_sources, check_alias and required_compiler_paths.
 pub fn check_owner_sources(
     kind: &str,
     output: &Path,
     sources: &[String],
     query: impl Fn(serde_json::Value) -> Result<serde_json::Value, String>,
 ) -> Result<(), String> {
-    let mode = owner_source_mode(kind, sources.len()).ok_or("no source files declared")?;
     let mut dependency = output.as_os_str().to_os_string();
     dependency.push(".d");
     let dependency = PathBuf::from(dependency);
-    let raw = bounded(&dependency)?;
-    let matched = match mode {
-        OwnerSourceMode::Native => {
+    owner_sources(
+        kind,
+        sources.len(),
+        || bounded(&dependency),
+        |raw| {
             use std::os::unix::ffi::OsStringExt;
             let result = query(json!({"operation":"dependency-header", "dependency":raw}))?;
             let header: Option<(Vec<u8>, Vec<Vec<u8>>)> =
@@ -293,21 +297,15 @@ pub fn check_owner_sources(
             declared.push(".d");
             let declared = Path::new(&declared);
             let lexical = declared.cmp(dependency.as_path());
-            if matches!(native_header(lexical, None), NativeHeader::InspectAlias) {
+            check_alias(lexical, || {
                 let original = fs::symlink_metadata(declared).map_err(|e| e.to_string())?;
                 let selected = fs::canonicalize(&dependency).map_err(|e| e.to_string())?;
                 let actual = fs::canonicalize(declared).map_err(|e| e.to_string())?;
-                let observation = (original.file_type().is_file(), actual.cmp(&selected));
-                if matches!(
-                    native_header(lexical, Some(observation)),
-                    NativeHeader::Reject
-                ) {
-                    return Err("native compiler header names another dependency file".into());
-                }
-            }
-            required_compiler_paths(&paths, sources)
-        }
-        OwnerSourceMode::Proof => {
+                Ok((original.file_type().is_file(), actual.cmp(&selected)))
+            })?;
+            Ok(required_compiler_paths(&paths, sources))
+        },
+        |raw| {
             let bindings = sources
                 .iter()
                 .map(|name| {
@@ -317,24 +315,16 @@ pub fn check_owner_sources(
                 .collect::<Result<Vec<_>, String>>()?;
             serde_json::from_value(query(json!({"operation":"dependency-matches","dependency":raw,
                 "targets":[dependency.as_os_str().as_encoded_bytes(),output.as_os_str().as_encoded_bytes()],
-                "sources":bindings}))?).map_err(|e| e.to_string())?
-        }
-        OwnerSourceMode::Unknown => {
-            return Err(format!("unknown compiler output kind {kind:?}"));
-        }
-    };
-    if matched {
-        Ok(())
-    } else {
-        Err(format!(
-            "{kind} compiler sources differ for {}",
-            output.display()
-        ))
-    }
+                "sources":bindings}))?).map_err(|e| e.to_string())
+        },
+        format!("unknown compiler output kind {kind:?}"),
+        format!("{kind} compiler sources differ for {}", output.display()),
+    )
 }
 
 /// Collect the original result of a required owner operation after execution.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 6e73552315ab162dfe5ecf77a28926e15a482171f000ba027f92ddb6b9c18f0b Read report bytes and library metadata and supply the compiler JSON and source probes to proof_original.
 pub fn check_owner_proof(
     contract: &OutputContract,
     report: &Path,
@@ -344,34 +334,36 @@ pub fn check_owner_proof(
 ) -> Result<String, String> {
     let original = String::from_utf8(bounded(report)?).map_err(|e| e.to_string())?;
     let artifact = fs::symlink_metadata(output).map_err(|e| e.to_string())?;
-    if !cargo::nonempty_artifact(artifact.file_type().is_file(), artifact.len()) {
-        return Err(format!("missing compiler library: {}", output.display()));
-    }
-    let verdict = query(json!({"operation":"proof-rows","contract":contract,"rows":[&original]}))?;
-    let rows: Vec<Option<bool>> = serde_json::from_value(verdict).map_err(|e| e.to_string())?;
-    if !cargo::one_successful_proof(&rows) {
-        return Err(format!("unexpected verifier report: {}", report.display()));
-    }
-    check_owner_sources("proof", output, sources, query)?;
-    Ok(original)
+    proof_original(
+        original,
+        artifact.file_type().is_file(),
+        artifact.len(),
+        |text| {
+            let verdict =
+                query(json!({"operation":"proof-rows","contract":contract,"rows":[text]}))?;
+            serde_json::from_value(verdict).map_err(|e| e.to_string())
+        },
+        || check_owner_sources("proof", output, sources, &query),
+        format!("missing compiler library: {}", output.display()),
+        format!("unexpected verifier report: {}", report.display()),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3dc7522cd30238b2e1c305d2401beabb546f2f17b531aef1020dccb54b321926 Hash observed bytes and provide the host state path resolver to original_stream.
 fn stream_matches(root: &Path, stream: &execution::Stream, bytes: &[u8]) -> Result<(), String> {
-    if !cargo::content_matches(
+    original_stream(
         &crate::files::sha256(bytes),
         bytes.len() as u64,
         &stream.sha256,
         stream.size,
-    ) {
-        return Err("E_VERUS_BUILD: original stream identity differs".into());
-    }
-    profile::path(root, &stream.path, b".chrono-harness/state/")?;
-    Ok(())
+        || profile::path(root, &stream.path, b".chrono-harness/state/").map(|_| ()),
+    )
 }
 
 /// 官方构建进程仍由既有 runner 执行；这里不实现编译器 wrapper。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e5a683d6943a27b0a180b9ced027469f4991b80cce9fab6b209e57aa7f6d8fae Pass the caller streams and environment to the initial recoverable native build attempt.
 pub fn build(
     root: &Path,
     declaration: &str,
@@ -821,6 +813,7 @@ fn run_attempt(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ccf08b69ca5b7a15b18f8b21bd4f713cb35c236b86d24926a396c516deae970a Adapt retained JSON, native executable and cwd paths, operation_record_matches, stream reads and Cargo decoding to prior.
 fn validate_prior(
     root: &Path,
     config: &Config,
@@ -832,62 +825,47 @@ fn validate_prior(
     executable: &Path,
     targets: &BuildTargets,
 ) -> Result<(), String> {
-    if !cargo::retained_header(
+    let process = &proof.operation;
+    prior(
         &proof.schema,
         &proof.inputs,
         key,
-        proof.operation.exit_code,
+        process.exit_code,
         proof.artifact.fresh,
         proof.dependency.as_bytes(),
         dependency,
-    ) || !cargo::same_identities(&proof.libraries, libraries)
-    {
-        return Err("E_VERUS_BUILD: retained proof inputs or library bytes differ".into());
-    }
-    let mut argv = vec![
-        executable
-            .to_str()
-            .ok_or("non UTF-8 compiler executable")?
-            .to_owned(),
-    ];
-    argv.extend(method.argv.iter().cloned());
-    if !crate::verified_bindings::operation_record_matches(
-        &proof.operation.tool,
-        &method.tool,
-        &proof.operation.argv,
-        &argv,
-        &proof.operation.cwd,
-        root.to_str().ok_or("non UTF-8 host root")?,
-        proof.operation.pid,
-        proof.operation.exit_code,
-    ) || !crate::verified_bindings::artifact_identity::equal_text(
-        &proof.operation.executable_sha256,
-        &file_identity(executable)?.0,
-    ) || !crate::verified_bindings::artifact_identity::equal_text(
-        &proof.operation.operation,
+        &proof.libraries,
+        libraries,
+        || {
+            let mut argv = vec![
+                executable
+                    .to_str()
+                    .ok_or("non UTF-8 compiler executable")?
+                    .to_owned(),
+            ];
+            argv.extend(method.argv.iter().cloned());
+            Ok(crate::verified_bindings::operation_record_matches(
+                &process.tool,
+                &method.tool,
+                &process.argv,
+                &argv,
+                &process.cwd,
+                root.to_str().ok_or("non UTF-8 host root")?,
+                process.pid,
+                process.exit_code,
+            ))
+        },
+        &process.executable_sha256,
+        || file_identity(executable).map(|i| i.0),
+        &process.operation,
         &config.operation,
-    ) || proof.operation.reused_from.is_some()
-    {
-        return Err("E_VERUS_BUILD: retained compiler process identity differs".into());
-    }
-    stream_matches(root, &proof.operation.stdout, proof.stdout.as_bytes())?;
-    stream_matches(root, &proof.operation.stderr, &proof.stderr)?;
-    let decoded = records(proof.stdout.as_bytes(), &config.output_contract)?;
-    if !cargo::complete_records(&decoded, targets) {
-        return Err("E_VERUS_BUILD: retained proof has no complete original result".into());
-    }
-    for record in &decoded {
-        if let Record::Cargo(Cargo::Artifact(artifact)) = record {
-            if cargo::target_selected(artifact, &targets.library, "lib")
-                && !cargo::same_artifact(artifact, &proof.artifact)
-            {
-                return Err(
-                    "E_VERUS_BUILD: retained library does not match original Cargo output".into(),
-                );
-            }
-        }
-    }
-    Ok(())
+        process.reused_from.is_some(),
+        || stream_matches(root, &process.stdout, proof.stdout.as_bytes()),
+        || stream_matches(root, &process.stderr, &proof.stderr),
+        || records(proof.stdout.as_bytes(), &config.output_contract),
+        targets,
+        &proof.artifact,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -946,7 +924,291 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::{self as cargo};
+
 verus! {
+pub fn decoded_record<E,F: FnOnce() -> Result<cargo::Cargo,E>>(result:Option<bool>, parse:F)
+    -> (out:Result<cargo::Record,E>)
+    requires parse.requires(()),
+    ensures match result {
+        Some(valid) => out == Ok(cargo::Record::Proof(valid)),
+        None => match out {
+            Ok(cargo::Record::Cargo(record)) => parse.ensures((),Ok::<cargo::Cargo,E>(record)),
+            Err(e) => parse.ensures((),Err::<cargo::Cargo,E>(e)),
+            _ => false,
+        },
+    },
+{
+    match result {
+        Some(valid) => Ok(cargo::Record::Proof(valid)),
+        None => Ok(cargo::Record::Cargo(parse()?)),
+    }
+}
+
+pub fn original_stream<R: FnOnce() -> Result<(), String>>(
+    digest:&str, length:u64, recorded:&str, size:u64, resolve:R,
+) -> (out:Result<(),String>)
+    requires resolve.requires(()),
+    ensures if digest@ == recorded@ && length == size { resolve.ensures((),out) }
+        else { out.is_err() && out->Err_0@ == "E_VERUS_BUILD: original stream identity differs"@ },
+{
+    if !cargo::content_matches(digest,length,recorded,size) {
+        return Err("E_VERUS_BUILD: original stream identity differs".to_string());
+    }
+    resolve()
+}
+
+pub fn read_original<F,E>(regular: bool, length: u64, read: F, oversized: E)
+    -> (out: Result<Vec<u8>,E>)
+    where F: FnOnce(u64) -> Result<Vec<u8>,E>,
+    requires read.requires((8_388_609u64,)),
+    ensures if !regular || length > 8_388_608 { out == Err(oversized) }
+        else {
+            (read.ensures((8_388_609u64,),out) && (out.is_err() || out->Ok_0.len() <= 8_388_608))
+            || (out == Err(oversized) && exists|bytes:Vec<u8>|
+                #[trigger] read.ensures((8_388_609u64,),Ok::<Vec<u8>,E>(bytes)) && bytes.len() > 8_388_608)
+        },
+{
+    if !cargo::bounded_original(regular,length) { return Err(oversized); }
+    let bytes = read(8_388_609)?;
+    if !cargo::bounded_original(true,bytes.len() as u64) { return Err(oversized); }
+    Ok(bytes)
+}
+
+pub fn preserve<E,F: FnOnce() -> Result<(),E>>(present: Result<bool,E>, copy: F) -> (out: Result<(),E>)
+    requires copy.requires(()),
+    ensures match present {
+        Err(e) => out == Err(e), Ok(false) => out == Ok(()), Ok(true) => copy.ensures((),out),
+    },
+{
+    if present? { copy() } else { Ok(()) }
+}
+
+/// Never admit a proof for an empty file or proceed to source matching after a rejected verdict.
+pub fn proof_original<Q,S,E>(original:String, regular:bool, length:u64, rows:Q, sources:S,
+    missing:E, rejected:E) -> (out: Result<String,E>)
+    where Q: FnOnce(&String) -> Result<Vec<Option<bool>>,E>, S: FnOnce() -> Result<(),E>,
+    requires forall|s:&String| rows.requires((s,)), sources.requires(()),
+    ensures if !regular || length == 0 { out == Err(missing) }
+        else {
+            (out.is_err() && rows.ensures((&original,),Err::<Vec<Option<bool>>,E>(out->Err_0)))
+            || exists|v:Vec<Option<bool>>| #[trigger] rows.ensures((&original,),Ok::<Vec<Option<bool>>,E>(v))
+                && if v.len() != 1 || v@[0] != Some(true) { out == Err(rejected) }
+                   else { match out {
+                       Err(e) => sources.ensures((),Err::<(),E>(e)),
+                       Ok(text) => text == original && sources.ensures((),Ok::<(),E>(())),
+                   } }
+        },
+{
+    if !cargo::nonempty_artifact(regular,length) { return Err(missing); }
+    let results = rows(&original)?;
+    if !cargo::one_successful_proof(&results) { return Err(rejected); }
+    sources()?;
+    Ok(original)
+}
+
+pub open spec fn agrees(record:&cargo::Record, targets:&cargo::BuildTargets, original:&cargo::Artifact) -> bool {
+    match record {
+        cargo::Record::Cargo(cargo::Cargo::Artifact(artifact)) =>
+            cargo::target_matches(artifact,&targets.library,"lib"@) ==> cargo::matching_artifact(artifact,original),
+        _ => true,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Retained { Incomplete, Mismatch, Valid }
+
+pub fn retained_records(records:&Vec<cargo::Record>, targets:&cargo::BuildTargets, original:&cargo::Artifact)
+    -> (out: Retained)
+    ensures
+        (out is Incomplete) == (cargo::trace(records@,targets) != Some(4u8)),
+        (out is Valid) == (cargo::trace(records@,targets) == Some(4u8)
+            && forall|i:int| 0 <= i < records.len() ==> agrees(&records@[i],targets,original)),
+        out is Mismatch ==> exists|i:int| 0 <= i < records.len() && !agrees(&records@[i],targets,original),
+{
+    if !cargo::complete_records(records,targets) { return Retained::Incomplete; }
+    let mut i = 0;
+    while i < records.len()
+        invariant i <= records.len(), cargo::trace(records@,targets) == Some(4u8),
+            forall|j:int| 0 <= j < i ==> agrees(&records@[j],targets,original),
+        decreases records.len()-i,
+    {
+        if let cargo::Record::Cargo(cargo::Cargo::Artifact(artifact)) = &records[i] {
+            if cargo::target_selected(artifact,&targets.library,"lib") && !cargo::same_artifact(artifact,original) {
+                assert(!agrees(&records@[i as int],targets,original));
+                return Retained::Mismatch;
+            }
+        }
+        assert(agrees(&records@[i as int],targets,original));
+        i += 1;
+    }
+    Retained::Valid
+}
+
+/// Preserve the first rejected observation. No record decoder can repair a failed stream.
+pub fn prior<P,D,O,E,R>(
+    schema:&str, inputs:&str, key:&str, exit:i32, fresh:bool, saved:&[u8], dependency:&[u8],
+    library:&Vec<cargo::Identity>, current:&Vec<cargo::Identity>, process:P,
+    compiler:&str, digest:D, operation:&str, expected:&str, reused:bool,
+    stdout:O, stderr:E, decode:R, targets:&cargo::BuildTargets, artifact:&cargo::Artifact,
+) -> (out:Result<(),String>)
+    where P:FnOnce()->Result<bool,String>, D:FnOnce()->Result<String,String>,
+        O:FnOnce()->Result<(),String>, E:FnOnce()->Result<(),String>,
+        R:FnOnce()->Result<Vec<cargo::Record>,String>,
+    requires process.requires(()), digest.requires(()), stdout.requires(()), stderr.requires(()), decode.requires(()),
+    ensures
+        if schema@ != "chrono-library-proof/v1"@ || inputs@ != key@ || exit != 0 || fresh
+            || saved@ != dependency@ || !cargo::matching_identities(library@,current@) {
+            out.is_err() && out->Err_0@ == "E_VERUS_BUILD: retained proof inputs or library bytes differ"@
+        } else {
+            (out.is_err() && process.ensures((),Err::<bool,String>(out->Err_0)))
+            || (process.ensures((),Ok::<bool,String>(false)) && process_error(out))
+            || (process.ensures((),Ok::<bool,String>(true)) && (
+                (out.is_err() && digest.ensures((),Err::<String,String>(out->Err_0)))
+                || exists|hash:String| #[trigger] digest.ensures((),Ok::<String,String>(hash)) &&
+                    if compiler@ != hash@ || operation@ != expected@ || reused { process_error(out) }
+                    else {
+                        (out.is_err() && stdout.ensures((),out))
+                        || (stdout.ensures((),Ok::<(),String>(())) && (
+                            (out.is_err() && stderr.ensures((),out))
+                            || (stderr.ensures((),Ok::<(),String>(())) && (
+                                (out.is_err() && decode.ensures((),Err::<Vec<cargo::Record>,String>(out->Err_0)))
+                                || exists|rows:Vec<cargo::Record>|
+                                    #[trigger] decode.ensures((),Ok::<Vec<cargo::Record>,String>(rows)) &&
+                                    if cargo::trace(rows@,targets) != Some(4u8) {
+                                        out.is_err() && out->Err_0@ == "E_VERUS_BUILD: retained proof has no complete original result"@
+                                    } else if forall|i:int| 0 <= i < rows.len() ==> agrees(&rows@[i],targets,artifact) {
+                                        out == Ok(())
+                                    } else {
+                                        out.is_err() && out->Err_0@ == "E_VERUS_BUILD: retained library does not match original Cargo output"@
+                                    }
+                            ))
+                        ))
+                    }
+            ))
+        },
+{
+    if !cargo::retained_header(schema,inputs,key,exit,fresh,saved,dependency)
+        || !cargo::same_identities(library,current) {
+        return Err("E_VERUS_BUILD: retained proof inputs or library bytes differ".to_string());
+    }
+    if !process()? || !equal_text(compiler,digest()?.as_str()) || !equal_text(operation,expected) || reused {
+        return Err("E_VERUS_BUILD: retained compiler process identity differs".to_string());
+    }
+    stdout()?;
+    stderr()?;
+    let rows = decode()?;
+    match retained_records(&rows,targets,artifact) {
+        Retained::Incomplete => Err("E_VERUS_BUILD: retained proof has no complete original result".to_string()),
+        Retained::Mismatch => Err("E_VERUS_BUILD: retained library does not match original Cargo output".to_string()),
+        Retained::Valid => Ok(()),
+    }
+}
+
+pub open spec fn process_error(out:Result<(),String>) -> bool {
+    out.is_err() && out->Err_0@ == "E_VERUS_BUILD: retained compiler process identity differs"@
+}
+
+pub enum SourcePaths { Literal, Resolved }
+
+pub fn source_path<T,F:FnOnce()->T,R:FnOnce()->Result<T,String>>(literal:bool, direct:F, resolve:R)
+    -> (out:Result<T,String>)
+    requires direct.requires(()), resolve.requires(()),
+    ensures if literal { out.is_ok() && direct.ensures((),out->Ok_0) } else { resolve.ensures((),out) },
+{
+    if literal { Ok(direct()) } else { resolve() }
+}
+
+pub fn check_alias<F:FnOnce()->Result<(bool,std::cmp::Ordering),String>>(lexical:std::cmp::Ordering, inspect:F)
+    -> (out:Result<(),String>)
+    requires inspect.requires(()),
+    ensures if lexical == std::cmp::Ordering::Equal { out == Ok(()) } else {
+        (out.is_err() && inspect.ensures((),Err::<(bool,std::cmp::Ordering),String>(out->Err_0))) ||
+        exists|pair:(bool,std::cmp::Ordering)| #[trigger] inspect.ensures((),Ok::<(bool,std::cmp::Ordering),String>(pair)) &&
+            if pair == (true,std::cmp::Ordering::Equal) { out == Ok(()) }
+            else { out.is_err() && out->Err_0@ == "native compiler header names another dependency file"@ }
+    },
+{
+    if let NativeHeader::InspectAlias = native_header(lexical,None) {
+        if let NativeHeader::Reject = native_header(lexical,Some(inspect()?)) {
+            return Err("native compiler header names another dependency file".to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn owner_sources<R,N,P>(kind:&str, count:usize, read:R, native:N, proof_files:P, unknown:String, mismatch:String)
+    -> (out:Result<(),String>)
+    where R:FnOnce()->Result<Vec<u8>,String>, N:FnOnce(Vec<u8>)->Result<bool,String>, P:FnOnce(Vec<u8>)->Result<bool,String>,
+    requires read.requires(()), forall|v:Vec<u8>| native.requires((v,)),
+        forall|v:Vec<u8>| proof_files.requires((v,)),
+    ensures if count == 0 { out.is_err() && out->Err_0@ == "no source files declared"@ } else {
+        (out.is_err() && read.ensures((),Err::<Vec<u8>,String>(out->Err_0))) ||
+        exists|v:Vec<u8>| #[trigger] read.ensures((),Ok::<Vec<u8>,String>(v)) &&
+            if kind@ == "native"@ {
+                (out == Ok(()) && native.ensures((v,),Ok::<bool,String>(true))) ||
+                (out == Err(mismatch) && native.ensures((v,),Ok::<bool,String>(false))) ||
+                (out.is_err() && native.ensures((v,),Err::<bool,String>(out->Err_0)))
+            } else if kind@ == "proof"@ {
+                (out == Ok(()) && proof_files.ensures((v,),Ok::<bool,String>(true))) ||
+                (out == Err(mismatch) && proof_files.ensures((v,),Ok::<bool,String>(false))) ||
+                (out.is_err() && proof_files.ensures((v,),Err::<bool,String>(out->Err_0)))
+            } else { out == Err(unknown) }
+    },
+{
+    proof { reveal_strlit("native"); reveal_strlit("proof"); assert("native"@.len() != "proof"@.len()); }
+    let mode = match owner_source_mode(kind,count) {
+        Some(m) => m,
+        None => return Err("no source files declared".to_string()),
+    };
+    let bytes = read()?;
+    let valid = match mode {
+        OwnerSourceMode::Native => native(bytes)?,
+        OwnerSourceMode::Proof => proof_files(bytes)?,
+        OwnerSourceMode::Unknown => return Err(unknown),
+    };
+    if valid { Ok(()) } else { Err(mismatch) }
+}
+
+pub fn mark_source<F:Fn(usize)->bool>(seen:&mut Vec<bool>, same:F)
+    requires forall|i:usize| i < old(seen).len() ==> same.requires((i,)),
+    ensures final(seen).len() == old(seen).len(),
+        forall|i:int| 0 <= i < old(seen).len() ==> if old(seen)@[i] { final(seen)@[i] }
+            else { same.ensures((i as usize,),final(seen)@[i]) },
+{
+    let mut i = 0;
+    while i < seen.len()
+        invariant i <= seen.len() == old(seen).len(),
+            forall|j:usize| j < old(seen).len() ==> same.requires((j,)),
+            forall|j:int| i <= j < seen.len() ==> seen@[j] == old(seen)@[j],
+            forall|j:int| 0 <= j < i ==> if old(seen)@[j] { seen@[j] }
+                else { same.ensures((j as usize,),seen@[j]) },
+        decreases seen.len() - i,
+    {
+        if !seen[i] { seen[i] = same(i); }
+        i += 1;
+    }
+}
+
+pub fn checked_dependency<F:FnOnce(&Vec<u8>)->Result<bool,String>>(raw:Vec<u8>, seen:&Vec<bool>, checksum:F)
+    -> (out:Result<Vec<u8>,String>)
+    requires forall|v:&Vec<u8>| checksum.requires((v,)),
+    ensures if seen.len()==0 || exists|i:int| 0 <= i < seen.len() && !seen@[i] {
+        out.is_err() && out->Err_0@ == "E_VERUS_BUILD: compiler source or binary checksums differ"@
+    } else {
+        (out == Ok(raw) && checksum.ensures((&raw,),Ok::<bool,String>(true))) ||
+        (out.is_err() && (checksum.ensures((&raw,),Err::<bool,String>(out->Err_0))
+            || (checksum.ensures((&raw,),Ok::<bool,String>(false)) &&
+                out->Err_0@ == "E_VERUS_BUILD: compiler source or binary checksums differ"@)))
+    },
+{
+    if !cargo::all_present(seen) || !checksum(&raw)? {
+        return Err("E_VERUS_BUILD: compiler source or binary checksums differ".to_string());
+    }
+    Ok(raw)
+}
+
 pub enum OwnerSourceMode { Native, Proof, Unknown }
 
 /// Empty source declarations fail before opening the requested dep-info.
