@@ -4,6 +4,65 @@ use vstd::prelude::*;
 
 verus! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationStep {
+    Fixture, Product, Tests, Closure, Build, FindGit, Mkdir, Git, Cli, Test, Library, Sources,
+}
+
+/// execute stops on the first nonzero observation, before building or publishing test tools.
+pub fn registration_steps() -> (steps:[RegistrationStep;12])
+    ensures steps[0] is Fixture, steps[1] is Product, steps[2] is Tests,
+        steps[3] is Closure, steps[4] is Build, steps[5] is FindGit,
+        steps[6] is Mkdir, steps[7] is Git, steps[8] is Cli, steps[9] is Test,
+        steps[10] is Library, steps[11] is Sources,
+{
+    use self::RegistrationStep::*;
+    [Fixture, Product, Tests, Closure, Build, FindGit, Mkdir, Git, Cli, Test, Library, Sources]
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum ClosureError<E> { Exit(u8), Write(E), Missing, Invalid(String) }
+
+pub fn closure_reply<E,F:FnOnce()->Option<String>>(
+    metadata:u8, graph:u8, write:Result<(),E>, bytes:usize, assess:F,
+) -> (out:Result<(),ClosureError<E>>)
+    requires assess.requires(()),
+    ensures match out {
+        Ok(()) => metadata==0 && graph==0 && write.is_ok() && bytes>0 &&
+            assess.ensures((),None::<String>),
+        Err(ClosureError::Invalid(message)) => bytes>0 && assess.ensures((),Some(message)),
+        Err(ClosureError::Exit(code)) => code!=0 && code == (if graph!=0 {graph} else {metadata}),
+        Err(ClosureError::Write(e)) => metadata==0 && graph==0 && write==Err(e),
+        Err(ClosureError::Missing) => metadata==0 && graph==0 && write.is_ok() && bytes==0,
+    },
+{
+    if bytes>0 {
+        if let Some(e)=assess() { return Err(ClosureError::Invalid(e)); }
+    }
+    let status=pipeline_exit(metadata,graph);
+    if status!=0 { return Err(ClosureError::Exit(status)); }
+    if let Err(e)=write { return Err(ClosureError::Write(e)); }
+    if bytes==0 { return Err(ClosureError::Missing); }
+    Ok(())
+}
+
+pub fn metadata_input<T,F:FnOnce()->Result<T,String>>(status:u8,bytes:usize,decode:F)
+    -> (out:Result<T,ClosureError<()>>)
+    requires decode.requires(()),
+    ensures match out {
+        Ok(request)=>bytes>0 && decode.ensures((),Ok::<T,String>(request)),
+        Err(ClosureError::Exit(code))=>bytes==0 && status!=0 && code==status,
+        Err(ClosureError::Invalid(message))=>bytes>0 && decode.ensures((),Err::<T,String>(message)),
+        Err(ClosureError::Missing)=>bytes==0 && status==0,
+        Err(ClosureError::Write(_))=>false,
+    },
+{
+    if bytes==0 {
+        return Err(if status==0 {ClosureError::Missing} else {ClosureError::Exit(status)});
+    }
+    match decode() { Ok(request)=>Ok(request),Err(e)=>Err(ClosureError::Invalid(e)) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { Local, Scratch, Native, Usage }
 
 pub fn mode(count: usize, first: &[u8]) -> (out: Mode)
@@ -1650,19 +1709,75 @@ pub mod command {
     }
 
     mod managed {
+        use super::super::{
+            ClosureError, RegistrationStep, closure_reply, metadata_input, registration_steps,
+        };
         use super::*;
         use crate::verified_bindings::managed_check::recipe::Registration;
+
+        struct RegistrationRun<'a, 'b> {
+            native: &'a mut Native<'b>,
+            plan: &'a Registration,
+        }
+
+        impl Operations<RegistrationStep> for RegistrationRun<'_, '_> {
+            // verus-boundary 50d8d402701c2413391d949aa6fed4a09e07102357e6bed614b8d66e9674d837 Run a single registration_steps effect and supply its native status to execute, including tool lookup, mkdir and symlink commands.
+            fn apply(&mut self, step: RegistrationStep) -> u8 {
+                use RegistrationStep::*;
+                let native = &mut *self.native;
+                let plan = self.plan;
+                match step {
+                    Fixture => native.format(&plan.fixture, plan.fixture_fmt),
+                    Product => native.apply(Step::FormatProduct),
+                    Tests => native.apply(Step::FormatTests),
+                    Closure => native.closure(plan),
+                    Build => native.build(),
+                    FindGit => {
+                        native.exports_active = true;
+                        let Some(git) = crate::verified_bindings::development::executable(
+                            OsStr::new("chrono-test-git"),
+                        ) else {
+                            eprintln!("chrono-test-git is required by registration tests");
+                            return 1;
+                        };
+                        *native.test_git = Some(git);
+                        0
+                    }
+                    Mkdir => Site(native.entry, plan.mkdir)
+                        .run(native.child("mkdir").arg(native.scratch.join("test-bin"))),
+                    Git => Site(native.entry, plan.link_git).run(
+                        native
+                            .child("ln")
+                            .arg("-s")
+                            .arg(native.test_git.as_ref().expect("FindGit succeeded"))
+                            .arg(native.scratch.join("test-bin/git")),
+                    ),
+                    Cli => Site(native.entry, plan.link_cli).run(
+                        native
+                            .child("ln")
+                            .arg("-s")
+                            .arg(Path::new(&native.target).join("debug").join(&plan.test_cli))
+                            .arg(native.scratch.join("test-bin/chrono-harness")),
+                    ),
+                    Test => native.apply(Step::Test),
+                    Library => native.apply(Step::SelectLibrary),
+                    Sources => native.apply(Step::CheckSources),
+                }
+            }
+        }
+
         impl Native<'_> {
+            // verus-boundary 7df3c6d94e9554a214e6ead020a059bbf8aa1f16824ad9bbc46fec5da9b5cf1f Bind the native recipe and current invocation to execute with registration_steps.
             pub(super) fn registration(&mut self, plan: &Registration) -> u8 {
+                execute(
+                    &registration_steps(),
+                    &mut RegistrationRun { native: self, plan },
+                )
+            }
+
+            // verus-boundary 3632665026cc50b2667ec2202532653667e1dea05737d62a12f2535dda6ef41f Capture Cargo metadata and the joined closure-v1 child and pipe results for metadata_input and closure_reply, rendering command diagnostics.
+            fn closure(&self, plan: &Registration) -> u8 {
                 use io::Write;
-                let code = self.format(&plan.fixture, plan.fixture_fmt);
-                if code != 0 {
-                    return code;
-                }
-                let code = execute(&[Step::FormatProduct, Step::FormatTests], self);
-                if code != 0 {
-                    return code;
-                }
                 let output = match self
                     .child("cargo")
                     .args([
@@ -1685,15 +1800,23 @@ pub mod command {
                             .launch_error(OsStr::new("cargo"), e);
                     }
                 };
-                let request = if output.stdout.is_empty() {
-                    Vec::new()
-                } else {
-                    match plan.request(&output.stdout) {
-                        Ok(request) => request,
-                        Err(e) => {
-                            eprintln!("{e}");
-                            return 5;
-                        }
+
+                let metadata = status_code(output.status);
+                let request = match metadata_input(metadata, output.stdout.len(), || {
+                    plan.request(&output.stdout)
+                }) {
+                    Ok(request) => request,
+                    Err(ClosureError::Exit(code)) => return code,
+                    Err(ClosureError::Missing) => {
+                        eprintln!("missing Cargo metadata output");
+                        return 5;
+                    }
+                    Err(ClosureError::Invalid(e)) => {
+                        eprintln!("{e}");
+                        return 5;
+                    }
+                    Err(ClosureError::Write(())) => {
+                        unreachable!("no pipe write during metadata decoding")
                     }
                 };
                 let site = Site(self.entry, plan.closure);
@@ -1712,52 +1835,27 @@ pub mod command {
                     Ok(out) => out,
                     Err(e) => return site.report(1, e),
                 };
-                if !result.stdout.is_empty() {
-                    if let Err(e) = plan.assess(&result.stdout) {
+
+                match closure_reply(
+                    metadata,
+                    status_code(result.status),
+                    write,
+                    result.stdout.len(),
+                    || plan.assess(&result.stdout).err(),
+                ) {
+                    Ok(()) => 0,
+                    Err(ClosureError::Exit(code)) => code,
+                    Err(ClosureError::Write(e)) => site.report(1, e),
+                    Err(ClosureError::Missing) => {
+                        eprintln!("missing closure output");
+                        5
+                    }
+                    Err(ClosureError::Invalid(e)) => {
                         let line = result.stdout.split_inclusive(|byte| *byte == b'\n').count();
                         eprintln!("jq: error (at <stdin>:{line}): {e}");
-                        return 5;
+                        5
                     }
                 }
-                let status = super::super::pipeline_exit(
-                    status_code(output.status),
-                    status_code(result.status),
-                );
-                if status != 0 {
-                    return status;
-                }
-                if let Err(error) = write {
-                    return site.report(1, error);
-                }
-                let status = self.build();
-                if status != 0 {
-                    return status;
-                }
-                self.exports_active = true;
-                let Some(git) = crate::verified_bindings::development::executable(OsStr::new(
-                    "chrono-test-git",
-                )) else {
-                    eprintln!("chrono-test-git is required by registration tests");
-                    return 1;
-                };
-                *self.test_git = Some(git.clone());
-                let bin = self.scratch.join("test-bin");
-                let status = Site(self.entry, plan.mkdir).run(self.child("mkdir").arg(&bin));
-                if status != 0 {
-                    return status;
-                }
-                let cli = Path::new(&self.target).join("debug").join(&plan.test_cli);
-                for (src, name, line) in [
-                    (git, "git", plan.link_git),
-                    (cli, "chrono-harness", plan.link_cli),
-                ] {
-                    let status = Site(self.entry, line)
-                        .run(self.child("ln").arg("-s").arg(src).arg(bin.join(name)));
-                    if status != 0 {
-                        return status;
-                    }
-                }
-                execute(&[Step::Test, Step::SelectLibrary, Step::CheckSources], self)
             }
         }
         use crate::verified_bindings::managed_check::{
