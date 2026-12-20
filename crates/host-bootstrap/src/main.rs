@@ -6,6 +6,80 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn begin_mode<E,C,P,M>(only:bool,declared:bool,capabilities:C,participate:P,missing:M)
+    -> (out:Result<bool,E>)
+    where C:FnOnce()->Result<(),E>,P:FnOnce()->Result<bool,E>,M:FnOnce()->E,
+    requires capabilities.requires(()),participate.requires(()),missing.requires(()),
+    ensures if !only {participate.ensures((),out)} else {
+        (out.is_err() && capabilities.ensures((),Err::<(),E>(out->Err_0))) ||
+        (capabilities.ensures((),Ok::<(),E>(())) && (if declared {out==Ok(false)}
+            else {out.is_err() && missing.ensures((),out->Err_0)}))
+    },
+{
+    if !only {return participate();}
+    capabilities()?;
+    if !declared {return Err(missing());}
+    Ok(false)
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub enum BuildStep { Prerequisites, Select, Operations, Install(usize), Stage }
+
+pub fn build_steps(count:usize,stage:bool) -> (plan:Vec<BuildStep>)
+    ensures plan.len()==3+count+(if stage {1int} else {0int}),
+        plan@[0] is Prerequisites,plan@[1] is Select,plan@[2] is Operations,
+        forall|i:int| 3<=i<3+count ==> #[trigger] plan@[i]==BuildStep::Install((i-3) as usize),
+        stage ==> plan@.last() is Stage,
+{
+    let mut plan=vec![BuildStep::Prerequisites,BuildStep::Select,BuildStep::Operations];
+    let mut i=0;
+    while i<count
+        invariant i<=count,plan.len()==3+i,
+            plan@[0] is Prerequisites,plan@[1] is Select,plan@[2] is Operations,
+            forall|j:int| 3<=j<3+i ==> #[trigger] plan@[j]==BuildStep::Install((j-3) as usize),
+        decreases count-i,
+    {
+        plan.push(BuildStep::Install(i));
+        i+=1;
+    }
+    if stage {plan.push(BuildStep::Stage);}
+    plan
+}
+
+pub fn with_log<T,F:FnOnce()->T>(ready:bool,run:F) -> (out:Result<T,&'static str>)
+    requires run.requires(()),
+    ensures if ready {out.is_ok() && run.ensures((),out->Ok_0)}
+        else {out==Err("chrono-diagnostics did not open the CLI log")},
+{
+    if !ready {return Err("chrono-diagnostics did not open the CLI log");}
+    Ok(run())
+}
+
+pub fn log_host<'a>(count:usize,first:&'a str,third:&'a str) -> (out:Option<(usize,&'a str)>)
+    ensures out==if count==3 && third@=="produce"@ {Some((0usize,third))}
+        else if count==4 && (third@=="install"@ || third@=="verify"@) {Some((0usize,third))}
+        else if count==3 && (first@=="construct-owner-stage"@ || first@=="compile"@) {Some((1usize,first))}
+        else if count==2 {Some((0usize,"bootstrap"))} else {None},
+        out.is_some() ==> out->Some_0.0<count,
+{
+    if count==3 && third=="produce" {return Some((0,third));}
+    if count==4 && (third=="install" || third=="verify") {return Some((0,third));}
+    if count==3 && (first=="construct-owner-stage" || first=="compile") {return Some((1,first));}
+    if count==2 {Some((0,"bootstrap"))} else {None}
+}
+
+pub fn shared_command<T,E,I:FnOnce()->Result<T,E>,V:FnOnce()->Result<T,E>,U:FnOnce()->E>(
+    command:&str,install:I,verify:V,unknown:U)->(out:Result<T,E>)
+    requires install.requires(()),verify.requires(()),unknown.requires(()),
+    ensures if command@=="install"@ {install.ensures((),out)}
+        else if command@=="verify"@ {verify.ensures((),out)}
+        else {out.is_err() && unknown.ensures((),out->Err_0)},
+{
+    if command=="install" {install()}
+    else if command=="verify" {verify()}
+    else {Err(unknown())}
+}
+
 #[derive(PartialEq, Eq)]
 pub enum CargoCommand { Report, Original, Replay, Other }
 
@@ -41,17 +115,19 @@ use serde_json::json;
 use std::{io::Write, path::Path, process::ExitCode};
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9f56fc70b27212b19c2362340ea110d3a1877845e226b22fb576a038c3340fa5 Read host and SDK inputs and pass stage and participation to begin_mode before running build_steps against the native Construction and publishing the report.
 fn bootstrap(host: &str, config: &str, stage_only: bool) -> Result<(), BuildFailure> {
     let root = std::fs::canonicalize(Path::new(host)).map_err(|error| error.to_string())?;
     let environment = std::env::vars_os().collect();
     let native = bindings::native_platform()?;
     let loaded = profile::Loaded::read(&root, config, &native, &environment)?;
-    if stage_only {
-        owner::require_capabilities(&root, &environment)?;
-        if loaded.profile.owner_stage.is_none() {
-            return Err("owner stage declaration is missing".into());
-        }
-    } else if lifecycle::participate(&root, config, &loaded.profile, &native, &environment)? {
+    if begin_mode(
+        stage_only,
+        loaded.profile.owner_stage.is_some(),
+        || owner::require_capabilities(&root, &environment).map_err(BuildFailure::from),
+        || lifecycle::participate(&root, config, &loaded.profile, &native, &environment),
+        || BuildFailure::from("owner stage declaration is missing"),
+    )? {
         return Ok(());
     }
     let previous = loaded
@@ -72,20 +148,25 @@ fn bootstrap(host: &str, config: &str, stage_only: bool) -> Result<(), BuildFail
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
     let outcome = (|| {
-        construction.prerequisites(&mut stdout, &mut stderr)?;
-        construction.select()?;
-        construction.operations_reusing_owner(&native, &mut stdout, &mut stderr)?;
-        let installations: Vec<_> = construction
-            .profile
-            .install
-            .iter()
-            .map(|item| (item.source.clone(), item.destination.clone()))
-            .collect();
-        for (source, destination) in installations {
-            construction.install_tool(&root.join(source), &destination)?;
-        }
-        if let Some(previous) = previous {
-            construction.stage_owner(&previous)?;
+        for step in build_steps(construction.profile.install.len(), stage) {
+            match step {
+                BuildStep::Prerequisites => construction.prerequisites(&mut stdout, &mut stderr)?,
+                BuildStep::Select => construction.select()?,
+                BuildStep::Operations => {
+                    construction.operations_reusing_owner(&native, &mut stdout, &mut stderr)?
+                }
+                BuildStep::Install(i) => {
+                    let item = &construction.profile.install[i];
+                    let source = root.join(&item.source);
+                    let destination = item.destination.clone();
+                    construction.install_tool(&source, &destination)?;
+                }
+                BuildStep::Stage => construction.stage_owner(
+                    previous
+                        .as_ref()
+                        .ok_or("owner stage declaration is missing")?,
+                )?,
+            }
         }
         Ok(())
     })();
@@ -112,6 +193,7 @@ fn bootstrap(host: &str, config: &str, stage_only: bool) -> Result<(), BuildFail
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0d06379efea01984dee27c39a6c7e88d70ab6691e6219a7082602cef8703153b Decode native argv and streams, delegating command selection to owner_source_arguments, native_library_arguments, cargo_command and shared_command.
 fn run() -> Result<(), BuildFailure> {
     let arguments: Vec<String> = std::env::args_os()
         .skip(1)
@@ -337,11 +419,12 @@ fn run() -> Result<(), BuildFailure> {
         [host, config, command, selected] if command == "install" || command == "verify" => {
             let root = std::fs::canonicalize(Path::new(host)).map_err(|error| error.to_string())?;
             let shared = shared::Shared::read(&root, config, &native)?;
-            if command == "install" {
-                shared.install(&root, &environment, &native, selected)
-            } else {
-                shared.verify(&root, &environment, &native, selected)
-            }
+            shared_command(
+                command,
+                || shared.install(&root, &environment, &native, selected),
+                || shared.verify(&root, &environment, &native, selected),
+                || BuildFailure::from("unknown native bootstrap command or arguments"),
+            )
         }
         [command, host, config] if command == "construct-owner-stage" => {
             bootstrap(host, config, true)
@@ -361,6 +444,7 @@ fn finish(result: Result<(), BuildFailure>) -> u8 {
     status
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 66b9eb4e9f5e7b8c50975a5c64fda6b987f973e846820e86fc1ac5d19f1b9b55 Start the native diagnostics process, supply the decoded ready line to with_log and compare child exit with diagnostic_exit.
 fn logged(root: &Path, operation: &str) -> Result<u8, String> {
     use std::{
         io::{BufRead, BufReader, Write},
@@ -385,10 +469,10 @@ fn logged(root: &Path, operation: &str) -> Result<u8, String> {
     let result = (|| -> Result<u8, String> {
         let mut line = String::new();
         reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if serde_json::from_str::<serde_json::Value>(&line).ok() != Some(json!({"ready":true})) {
-            return Err("chrono-diagnostics did not open the CLI log".into());
-        }
-        let result = run();
+        let result = with_log(
+            serde_json::from_str::<serde_json::Value>(&line).ok() == Some(json!({"ready":true})),
+            run,
+        )?;
         if let Err(error) = &result {
             serde_json::to_writer(
                 &mut writer,
@@ -413,6 +497,7 @@ fn logged(root: &Path, operation: &str) -> Result<u8, String> {
     })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 072e873c4eead11b9d442066bdbb00be1f7e1b027cf66c3adddb8c2c139de6de Route OS command arguments to their native handlers and use log_host for the host and operation passed to logged.
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.as_slice() {
@@ -607,29 +692,15 @@ fn main() -> ExitCode {
             }
         };
     }
-    let (host, operation) = match arguments.as_slice() {
-        [host, _, operation] if operation.to_str() == Some("produce") => (Some(host), "produce"),
-        [host, _, operation, _] if matches!(operation.to_str(), Some("install" | "verify")) => {
-            (Some(host), operation.to_str().unwrap())
-        }
-        [operation, host, _]
-            if matches!(
-                operation.to_str(),
-                Some("construct-owner-stage" | "compile")
-            ) =>
-        {
-            (Some(host), operation.to_str().unwrap())
-        }
-        [host, _] => (Some(host), "bootstrap"),
-        _ => (None, ""),
-    };
+    let text = |i: usize| arguments.get(i).and_then(|arg| arg.to_str()).unwrap_or("");
+    let host = log_host(arguments.len(), text(0), text(2));
     let default_root = arguments
         .windows(2)
         .find(|pair| pair[0] == "--host-root")
         .map(|pair| Path::new(&pair[1]))
         .unwrap_or(Path::new("."));
     let (root, operation) = match host {
-        Some(host) => (Path::new(host), operation),
+        Some((index, operation)) => (Path::new(&arguments[index]), operation),
         None => (
             default_root,
             arguments.first().and_then(|arg| arg.to_str()).unwrap_or(""),
