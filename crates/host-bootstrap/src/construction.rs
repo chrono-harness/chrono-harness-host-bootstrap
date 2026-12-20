@@ -13,6 +13,138 @@ use super::{
 use crate::verified_bindings::{all_successful, artifact_identity::equal_text, text_list_equal};
 
 verus! {
+pub fn reuse_target<E,F:FnOnce()->Result<(String,String),E>>(exists:bool,observe:F) -> (out:Result<bool,E>)
+    requires observe.requires(()),
+    ensures if !exists {out==Ok(false)} else {match out {
+        Err(e)=>observe.ensures((),Err::<(String,String),E>(e)),
+        Ok(keep)=>exists|ids:(String,String)| #[trigger] observe.ensures((),Ok::<(String,String),E>(ids))
+            && keep==(ids.0@==ids.1@),
+    }},
+{
+    if !exists {return Ok(false);}
+    let ids=observe()?;
+    assert(observe.ensures((),Ok::<(String,String),E>(ids)));
+    Ok(equal_text(ids.0.as_str(),ids.1.as_str()))
+}
+
+/// Conditional filesystem effects never consume a failed admission.
+pub fn apply_if<E,F:FnOnce()->Result<(),E>>(needed:Result<bool,E>,effect:F) -> (out:Result<(),E>)
+    requires effect.requires(()),
+    ensures match needed {Err(e)=>out==Err(e),Ok(false)=>out==Ok(()),Ok(true)=>effect.ensures((),out)},
+{
+    if needed? {effect()} else {Ok(())}
+}
+
+pub fn report_parent<T,E,F:FnOnce()->Result<T,E>,G:FnOnce()->Result<T,E>>(
+    declared:bool,configured:F,state:G) -> (out:Result<T,E>)
+    requires configured.requires(()),state.requires(()),
+    ensures if declared {configured.ensures((),out)} else {state.ensures((),out)},
+{
+    if declared {configured()} else {state()}
+}
+
+pub fn store_stage<T,U,E,F:FnOnce(T)->Result<U,E>>(slot:&mut Option<U>,stage:Result<T,E>,encode:F)
+    -> (out:Result<(),E>)
+    requires forall|value:T| encode.requires((value,)),
+    ensures out.is_err() ==> *final(slot)==*old(slot),
+        match stage {
+            Err(e)=>out==Err(e),
+            Ok(value)=>match out {
+                Err(e)=>encode.ensures((value,),Err::<U,E>(e)),
+                Ok(())=>final(slot).is_some() && encode.ensures((value,),Ok::<U,E>(final(slot)->Some_0)),
+            },
+        },
+{
+    let encoded=encode(stage?)?;
+    *slot=Some(encoded);
+    Ok(())
+}
+
+
+pub fn keep_installed<E,F,C,S>(file:bool,owner:bool,missing:F,check:C,same:S) -> (out:Result<bool,E>)
+    where F:FnOnce()->E,C:FnOnce()->Result<(),E>,S:FnOnce()->Result<bool,E>,
+    requires missing.requires(()),check.requires(()),same.requires(()),
+    ensures if !file {out.is_err() && missing.ensures((),out->Err_0)}
+        else if !owner {out==Ok(false)}
+        else { (out.is_err() && check.ensures((),Err::<(),E>(out->Err_0)))
+            || (check.ensures((),Ok::<(),E>(())) && same.ensures((),out)) },
+{
+    if !file {return Err(missing());}
+    if !owner {return Ok(false);}
+    check()?;
+    same()
+}
+
+pub fn completion_diagnostic<F:FnOnce()->Option<String>>(
+    failed:bool,completion:Result<(),String>,diagnose:F) -> (out:Result<(),String>)
+    requires diagnose.requires(()),
+    ensures if !failed && completion.is_ok() {out==Ok(())}
+        else if completion.is_ok() {match out {
+            Ok(())=>diagnose.ensures((),None::<String>),
+            Err(e)=>diagnose.ensures((),Some(e)),
+        }}
+        else {out.is_err() && (
+            (diagnose.ensures((),None::<String>) && out==completion)
+            || exists|secondary:String| #[trigger] diagnose.ensures((),Some(secondary)) &&
+                out->Err_0@==completion->Err_0@+"; diagnostic retention: "@+secondary@
+        )},
+{
+    if !failed && completion.is_ok() { return Ok(()); }
+    let Some(secondary)=diagnose() else {return completion;};
+    assert(diagnose.ensures((),Some(secondary)));
+    if let Err(mut primary)=completion {
+        primary.push_str("; diagnostic retention: ");
+        primary.push_str(secondary.as_str());
+        return Err(primary);
+    }
+    Err(secondary)
+}
+
+pub fn publish_selected<T:Copy,E,W:FnOnce(T)->Result<(),E>,S:FnOnce(T)->Result<(),E>>(
+    slot:Option<T>,adopted:bool,write:W,settle:S) -> (out:Result<(),E>)
+    requires forall|t:T| write.requires((t,)),forall|t:T| settle.requires((t,)),
+    ensures match slot {
+        None=>out==Ok(()),
+        Some(t)=>(out.is_err() && write.ensures((t,),out)) ||
+            (write.ensures((t,),Ok::<(),E>(())) && (if adopted { settle.ensures((t,),out) } else {out==Ok(())})),
+    },
+{
+    if let Some(t)=slot {
+        write(t)?;
+        if adopted {return settle(t);}
+    }
+    Ok(())
+}
+
+pub fn protect_report<T:Copy,E,R,D>(adopted:bool,slot:Option<T>,reference:R,dependencies:D)
+    -> (out:Result<(),E>)
+    where R:FnOnce(T)->Result<(),E>, D:FnOnce()->Result<(),E>,
+    requires forall|t:T| reference.requires((t,)),dependencies.requires(()),
+    ensures if !adopted {out==Ok(())} else {match slot {
+        Some(t)=>reference.ensures((t,),out), None=>dependencies.ensures((),out),
+    }},
+{
+    if !adopted {return Ok(());}
+    match slot {Some(t)=>reference(t),None=>dependencies()}
+}
+
+pub fn publication_failure(failure:Option<&BuildFailure>,explanation:String) -> (out:BuildFailure)
+    ensures match failure {
+        Some(original)=>out.exit_code==original.exit_code && out.message@==original.message@+"; "@+explanation@,
+        None=>out.exit_code.is_none() && out.message==explanation,
+    },
+{
+    match failure {
+        Some(original)=>{
+            let mut message=original.message.clone();
+            message.push_str("; ");
+            message.push_str(explanation.as_str());
+            BuildFailure{exit_code:original.exit_code,message}
+        },
+        None=>BuildFailure{exit_code:None,message:explanation},
+    }
+}
+
 pub trait ConstructionSteps<E> {
     spec fn trace(&self) -> Seq<(usize,Result<(),E>)>;
     fn run(&mut self,index:usize) -> (result:Result<(),E>)
@@ -437,6 +569,7 @@ fn execute(
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Construction<'a> {
+    // verus-boundary f0f0b3134450cdb04ed6f38f11bd9c333644ab7ab97ebec1e2e6297aaf853909 Observe the host source, create the report directory chosen by report_parent and supply its native retention diagnostic to apply_if.
     pub fn begin(
         root: &'a Path,
         loaded: Loaded,
@@ -444,15 +577,18 @@ impl<'a> Construction<'a> {
     ) -> Result<Self, BuildFailure> {
         let host_root = root.to_str().ok_or("non UTF-8 host root")?.to_owned();
         let before = source::observe(root, inherited);
-        let parent = match &loaded.profile.report_path {
-            Some(_) => loaded
-                .profile
-                .report_destination(root)?
-                .parent()
-                .ok_or("missing bootstrap report parent")?
-                .to_owned(),
-            None => crate::files::checked_path(root, ".chrono-harness/state")?,
-        };
+        let parent = report_parent(
+            loaded.profile.report_path.is_some(),
+            || {
+                Ok(loaded
+                    .profile
+                    .report_destination(root)?
+                    .parent()
+                    .ok_or("missing bootstrap report parent")?
+                    .to_owned())
+            },
+            || crate::files::checked_path(root, ".chrono-harness/state"),
+        )?;
         fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
         let inputs = retention::scope(root)?;
         let (directory, publication) = inputs.create(
@@ -462,15 +598,15 @@ impl<'a> Construction<'a> {
             "check-original",
             json!({"publication":"started","completion":"not-established"}),
         )?;
-        if publication.is_some() {
+        apply_if(Ok(publication.is_some()), || {
             inputs.diagnostic(
                 directory
                     .strip_prefix(root)
                     .map_err(|e| e.to_string())?
                     .to_str()
                     .ok_or("non UTF-8 bootstrap directory")?,
-            )?;
-        }
+            )
+        })?;
         let report = Report {
             schema: "chrono-bootstrap-result/v1".into(),
             config: loaded.config,
@@ -537,6 +673,7 @@ impl<'a> Construction<'a> {
         )
     }
 
+    // verus-boundary b2e16469c939bf5e3cbccf73fe0cdc5ce3fe8497961d4ed92e5964ee48d98b05 Feed prerequisite records to take_prepared and mkdir to execute_ordered, then activate the SDK and transcribe its native environment and bindings.
     pub fn select(&mut self) -> Result<(), BuildFailure> {
         let names = self
             .report
@@ -556,9 +693,13 @@ impl<'a> Construction<'a> {
             &codes,
             &mut self.prepared,
         )?;
-        for directory in &prepared.host_directories {
-            fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-        }
+        execute_ordered(
+            prepared.host_directories.len(),
+            &mut NativeSteps(|index: usize| {
+                fs::create_dir_all(&prepared.host_directories[index])
+                    .map_err(|error| error.to_string())
+            }),
+        )?;
         let selected = prepared.activate(self.root, Some(&self.declarations))?;
         self.report
             .versions
@@ -694,6 +835,7 @@ impl<'a> Construction<'a> {
     }
 
     /// 调用方先执行现役所有者的安装判定，再传入实际采用的 source。
+    // verus-boundary 483963a95f52f17ef97c04a027aba062151d7b949acf64845ec3340ad5b82554 Pass owner admission, file identities and temporary file persistence to install_source, keep_installed, reuse_target and apply_if.
     pub fn install_tool(&mut self, source: &Path, destination: &str) -> Result<(), BuildFailure> {
         let target = path(self.root, destination, b".chrono-harness/bin/")?;
         let (source, owner) = install_source(
@@ -702,33 +844,36 @@ impl<'a> Construction<'a> {
             source,
             self.owner_source.as_deref(),
         );
-        if !source.is_file() {
-            return Err(format!("missing built tool: {}", source.display()).into());
-        }
-        if owner {
-            crate::owner::check_shared_install(
-                self.root,
-                &self.inherited,
-                &self.profile,
-                source,
-                &target,
-            )?;
-            if target.exists() && file_identity(source)?.0 == file_identity(&target)?.0 {
-                self.report.installed.push(Installed {
-                    path: destination.into(),
-                    sha256: file_identity(&target)?.0,
-                });
-                return Ok(());
-            }
-        }
-        let parent = target.parent().ok_or("missing install parent")?;
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        let temporary =
-            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-        fs::copy(source, temporary.path()).map_err(|error| error.to_string())?;
-        temporary
-            .persist(&target)
-            .map_err(|error| error.to_string())?;
+        let keep = keep_installed(
+            source.is_file(),
+            owner,
+            || format!("missing built tool: {}", source.display()),
+            || {
+                crate::owner::check_shared_install(
+                    self.root,
+                    &self.inherited,
+                    &self.profile,
+                    source,
+                    &target,
+                )
+            },
+            || {
+                reuse_target(target.exists(), || {
+                    Ok((file_identity(source)?.0, file_identity(&target)?.0))
+                })
+            },
+        );
+        apply_if(keep.map(|reused| !reused), || {
+            let parent = target.parent().ok_or("missing install parent")?;
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            let temporary =
+                tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+            fs::copy(source, temporary.path()).map_err(|error| error.to_string())?;
+            temporary
+                .persist(&target)
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })?;
         self.report.installed.push(Installed {
             path: destination.into(),
             sha256: file_identity(&target)?.0,
@@ -737,6 +882,7 @@ impl<'a> Construction<'a> {
     }
 
     /// 成功还须具备全部原操作、安装和 owner stage，调用方的 Ok 不能代替完成事实。
+    // verus-boundary 86f0cc0435ae9e1cbdbd1293b94bb7a61abc11dadb01c9048f07014494b91fc7 Relativize the native path and pass the owner stage and its JSON encoder to store_stage.
     pub fn stage_owner(&mut self, previous: &crate::owner::Binding) -> Result<(), BuildFailure> {
         let report_directory = self
             .directory
@@ -750,12 +896,14 @@ impl<'a> Construction<'a> {
             &self.profile,
             previous,
             report_directory,
-        )?;
-        self.report.owner_stage =
-            Some(serde_json::to_value(stage).map_err(|error| error.to_string())?);
+        );
+        store_stage(&mut self.report.owner_stage, stage, |value| {
+            serde_json::to_value(value).map_err(|error| error.to_string())
+        })?;
         Ok(())
     }
 
+    // verus-boundary cdcbb12d973f0065ea34bbf95ae88f4caecc14ac4cb568d69e9dc38f39f1133c Serialize the observed report and stream paths and supply retention and synced file IO to protect_report, completion_diagnostic and publish_selected, preserving publication_failure.
     pub fn finish(mut self, outcome: Result<(), BuildFailure>) -> Result<Published, BuildFailure> {
         let mut expected = self.profile.prerequisites.clone();
         expected.extend(self.profile.operations.iter().cloned());
@@ -843,60 +991,47 @@ impl<'a> Construction<'a> {
                 .collect();
             // Protect both generations and all explicitly reused originals before
             // releasing the producer or replacing the selected report bytes.
-            if adopted {
-                if let Some(slot) = slot {
-                    self.inputs.reference(slot, directory, &dependencies)?;
-                } else {
-                    self.inputs.dependencies(directory, &dependencies)?;
-                }
-            }
+            protect_report(
+                adopted,
+                slot,
+                |slot| self.inputs.reference(slot, directory, &dependencies),
+                || self.inputs.dependencies(directory, &dependencies),
+            )?;
             if let Some(publication) = self.publication.take() {
                 let completion = publication
                     .complete(json!({"status":self.report.status,"error":self.report.error}));
-                let diagnostic = if outcome.is_err() || completion.is_err() {
-                    self.inputs.diagnostic(directory)
-                } else {
+                completion_diagnostic(outcome.is_err(), completion, || {
+                    self.inputs.diagnostic(directory).err()
+                })?;
+            }
+            publish_selected(
+                slot,
+                adopted,
+                |_| {
+                    let mut selected = OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .write(true)
+                        .open(self.profile.report_destination(self.root)?)
+                        .map_err(|error| error.to_string())?;
+                    selected
+                        .write_all(&raw)
+                        .and_then(|_| selected.write_all(b"\n"))
+                        .and_then(|_| selected.sync_all())
+                        .map_err(|error| error.to_string())?;
                     Ok(())
-                };
-                match (completion, diagnostic) {
-                    (Err(primary), Err(secondary)) => {
-                        return Err(format!("{primary}; diagnostic retention: {secondary}"));
-                    }
-                    (Err(error), _) | (_, Err(error)) => return Err(error),
-                    _ => (),
-                }
-            }
-            if let Some(slot) = slot {
-                let mut selected = OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(self.profile.report_destination(self.root)?)
-                    .map_err(|error| error.to_string())?;
-                selected
-                    .write_all(&raw)
-                    .and_then(|_| selected.write_all(b"\n"))
-                    .and_then(|_| selected.sync_all())
-                    .map_err(|error| error.to_string())?;
-                if adopted {
-                    self.inputs.settle(slot, directory)?;
-                }
-            }
-            Ok(())
+                },
+                |slot| self.inputs.settle(slot, directory),
+            )
         })();
         if let Err(error) = publish {
-            return Err(BuildFailure {
-                message: format!(
-                    "{}cannot publish bootstrap report {}: {error}",
-                    outcome
-                        .as_ref()
-                        .err()
-                        .map(|error| format!("{}; ", error.message))
-                        .unwrap_or_default(),
+            return Err(publication_failure(
+                outcome.as_ref().err(),
+                format!(
+                    "cannot publish bootstrap report {}: {error}",
                     original.display()
                 ),
-                exit_code: outcome.as_ref().err().and_then(|error| error.exit_code),
-            });
+            ));
         }
         Ok(Published {
             original,

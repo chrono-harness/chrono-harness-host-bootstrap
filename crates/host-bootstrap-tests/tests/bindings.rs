@@ -652,3 +652,94 @@ fn construction_stops_on_the_recorded_failure_before_later_operations() {
         Err(1)
     );
 }
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn publication_does_not_lose_an_earlier_build_or_completion_failure() {
+    use chrono_host_bootstrap::construction::*;
+    assert_eq!(
+        keep_installed(false, true, || 1, || panic!(), || panic!()),
+        Err(1)
+    );
+    assert_eq!(
+        keep_installed(true, true, || 1, || Err(2), || panic!()),
+        Err(2)
+    );
+    assert_eq!(
+        keep_installed(true, false, || 1, || panic!(), || panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        keep_installed(true, true, || 1, || Ok(()), || Ok(true)),
+        Ok(true)
+    );
+    assert_eq!(
+        protect_report(false, Some(4), |_| panic!(), || Err(3)),
+        Ok(())
+    );
+    assert_eq!(
+        protect_report(true, None::<u8>, |_| panic!(), || Err(3)),
+        Err(3)
+    );
+    assert_eq!(
+        protect_report(true, Some(4), |slot| Err(slot), || panic!()),
+        Err(4)
+    );
+    assert_eq!(
+        publish_selected(Some(2), true, |_| Err(8), |_| panic!()),
+        Err(8)
+    );
+    assert_eq!(
+        publish_selected(Some(2), true, |_| Ok(()), |slot| Err(slot)),
+        Err(2)
+    );
+    assert_eq!(completion_diagnostic(false, Ok(()), || panic!()), Ok(()));
+    assert_eq!(
+        completion_diagnostic(true, Ok(()), || Some("diag".into())),
+        Err("diag".into())
+    );
+    assert_eq!(
+        completion_diagnostic(false, Err("publish".into()), || Some("diag".into())),
+        Err("publish; diagnostic retention: diag".into())
+    );
+    let original = BuildFailure {
+        message: "build".into(),
+        exit_code: Some(48),
+    };
+    let failed = publication_failure(Some(&original), "report".into());
+    assert_eq!(failed.exit_code, Some(48));
+    assert_eq!(failed.message, "build; report");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn construction_effects_preserve_admission_and_stage_failures() {
+    use chrono_host_bootstrap::construction::*;
+    assert_eq!(report_parent(true, || Err::<u8, _>(1), || panic!()), Err(1));
+    assert_eq!(report_parent(false, || panic!(), || Ok::<_, u8>(4)), Ok(4));
+    assert_eq!(apply_if(Err(1), || panic!()), Err(1));
+    assert_eq!(apply_if(Ok(false), || panic!()), Ok::<_, u8>(()));
+    assert_eq!(apply_if(Ok(true), || Err(2)), Err(2));
+    assert_eq!(reuse_target(false, || panic!()), Ok::<_, u8>(false));
+    assert_eq!(reuse_target(true, || Err(8)), Err(8));
+    assert_eq!(
+        reuse_target(true, || Ok(("same".into(), "same".into()))),
+        Ok::<_, u8>(true)
+    );
+    assert_eq!(
+        reuse_target(true, || Ok(("old".into(), "new".into()))),
+        Ok::<_, u8>(false)
+    );
+    let mut slot = Some(7);
+    assert_eq!(
+        store_stage(&mut slot, Err::<u8, _>(3), |_| panic!()),
+        Err(3)
+    );
+    assert_eq!(slot, Some(7));
+    assert_eq!(store_stage(&mut slot, Ok(4), |x| Err(x)), Err(4));
+    assert_eq!(slot, Some(7));
+    assert_eq!(
+        store_stage(&mut slot, Ok(5), |x| Ok::<_, u8>(x + 1)),
+        Ok(())
+    );
+    assert_eq!(slot, Some(6));
+}
