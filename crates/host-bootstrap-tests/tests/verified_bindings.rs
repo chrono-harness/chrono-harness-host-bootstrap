@@ -3047,3 +3047,76 @@ fn verifier_receipt_rejects_first_changed_file_and_checks_utf8_byte_length() {
         );
     }
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn cargo_layout_never_falls_back_or_accepts_an_unknown_target() {
+    use chrono_host_bootstrap::cargo_proofs::{
+        Layout, fingerprint_paths, package_selection, target_layout,
+    };
+    assert!(package_selection(&[], 0).is_err());
+    assert!(package_selection(&["x".into(), "x".into()], 1).is_err());
+    assert!(package_selection(&["a".into(), "../b".into()], 2).is_err());
+    assert!(package_selection(&["a-b".into(), "b_1".into()], 2).is_ok());
+    let pair = ["lib".into(), "meta".into()];
+    for (kind, layout) in [("lib", Layout::Library), ("example", Layout::Example)] {
+        let kinds = [kind.into()];
+        assert_eq!(
+            target_layout(&pair, &kinds, "n"),
+            Ok((layout, &pair[0], &pair[1]))
+        );
+        assert!(target_layout(&pair[..1], &kinds, "n").is_err());
+    }
+    assert!(target_layout(&pair, &["bin".into()], "n").is_err());
+    assert!(target_layout(&pair, &["lib".into(), "example".into()], "n").is_err());
+    assert!(
+        fingerprint_paths::<(), _, _>(true, false, false, || panic!(), || panic!(), "n").is_err()
+    );
+    assert!(fingerprint_paths::<(), _, _>(true, false, true, || None, || panic!(), "n").is_err());
+    assert_eq!(
+        fingerprint_paths(false, true, false, || panic!(), || Some(3), "n"),
+        Ok(3)
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn cargo_publication_requires_identical_digest_and_size() {
+    use chrono_host_bootstrap::cargo_proofs::{check_publication, nonempty, output_files};
+    let unpublished = output_files(0, 1, 2, 3, false);
+    assert_eq!(unpublished, [0, 1, 2]);
+    assert_eq!(check_publication(&unpublished, |_| panic!(), "lib"), Ok(()));
+    let published = output_files(0, 1, 2, 3, true);
+    assert_eq!(published, [0, 1, 2, 3]);
+    for (hash, size, ok) in [("a", 1, true), ("b", 1, false), ("a", 2, false)] {
+        assert_eq!(
+            check_publication(
+                &published,
+                |p| match p {
+                    3 => Ok((hash.into(), size)),
+                    0 => Ok(("a".into(), 1)),
+                    _ => panic!(),
+                },
+                "lib"
+            )
+            .is_ok(),
+            ok
+        );
+    }
+    assert_eq!(
+        check_publication(
+            &published,
+            |p| {
+                assert_eq!(*p, 3);
+                Err("read".into())
+            },
+            "lib"
+        ),
+        Err("read".into())
+    );
+    assert_eq!(
+        nonempty(("a".into(), 0), || "empty".into()),
+        Err("empty".into())
+    );
+    assert_eq!(nonempty(("a".into(), 1), || panic!()), Ok(("a".into(), 1)));
+}

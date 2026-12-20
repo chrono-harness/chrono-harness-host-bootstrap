@@ -1,8 +1,10 @@
 //! Bind independently collected Cargo-Verus library results to one serial build.
 #[cfg(verus_keep_ghost)]
-use super::{ascii_component, valid_ascii_component};
+use super::{
+    artifact_identity::equal_text, ascii_component, valid_ascii_component, verified_cargo as cargo,
+};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_bindings::valid_ascii_component;
+use crate::verified_bindings::{artifact_identity::equal_text, valid_ascii_component};
 use vstd::prelude::*;
 
 verus! {
@@ -12,6 +14,135 @@ pub fn operation_directory(inside_host: bool, operation: &[u8]) -> (accepted: bo
 {
     inside_host && valid_ascii_component(operation)
 }
+fn admit_directory(inside_host: bool, operation:&[u8]) -> (out:Result<(),String>)
+    ensures out.is_ok() == (inside_host && ascii_component(operation@)),
+        out.is_err() ==> out->Err_0@ == "invalid Cargo proof operation directory"@,
+{
+    if !operation_directory(inside_host,operation) {
+        return Err("invalid Cargo proof operation directory".to_string());
+    }
+    Ok(())
+}
+
+pub open spec fn package_name(name:Seq<u8>) -> bool {
+    name.len() > 0 && forall|j:int| 0 <= j < name.len() ==> cargo::crate_name_byte(name[j]) || name[j] == 45
+}
+
+/// The host counts distinct names with its ordered set.
+pub fn package_selection(names:&[String], distinct:usize) -> (out:Result<(),String>)
+    ensures out.is_ok() == (names.len() > 0 && names.len() == distinct &&
+        forall|i:int| 0 <= i < names.len() ==> package_name(vstd::utf8::encode_utf8(names@[i]@))),
+        out.is_err() ==> out->Err_0@ == "expected unique Cargo package names"@,
+{
+    if names.len() == 0 || distinct != names.len() { return Err("expected unique Cargo package names".to_string()); }
+    let mut i = 0;
+    while i < names.len()
+        invariant 0 <= i <= names.len() == distinct, distinct > 0,
+            forall|j:int| 0 <= j < i ==> package_name(vstd::utf8::encode_utf8(names@[j]@)),
+        decreases names.len()-i,
+    {
+        if !cargo::cargo_name(names[i].as_str().as_bytes(),true) {
+            assert(!package_name(vstd::utf8::encode_utf8(names@[i as int]@)));
+            return Err("expected unique Cargo package names".to_string());
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq, Debug)]
+pub enum Layout { Library, Example }
+
+pub fn target_layout<'a>(names:&'a [String], kinds:&[String], target:&str)
+    -> (out:Result<(Layout,&'a String,&'a String),String>)
+    ensures
+        out.is_ok() == (names.len() == 2 && kinds.len() == 1 && (kinds@[0]@ == "lib"@ || kinds@[0]@ == "example"@)),
+        out.is_ok() ==> out->Ok_0.1 == &names@[0] && out->Ok_0.2 == &names@[1]
+            && ((out->Ok_0.0 is Library) == (kinds@[0]@ == "lib"@)),
+        out.is_err() ==> out->Err_0@ == if names.len() != 2 { "unexpected Cargo library outputs"@ }
+            else { "unsupported Cargo target "@ + target@ },
+{
+    if names.len() != 2 { return Err("unexpected Cargo library outputs".to_string()); }
+    let layout = if kinds.len() == 1 && equal_text(kinds[0].as_str(),"lib") { Layout::Library }
+        else if kinds.len() == 1 && equal_text(kinds[0].as_str(),"example") { Layout::Example }
+        else {
+            let mut error = "unsupported Cargo target ".to_string();
+            error.push_str(target);
+            return Err(error);
+        };
+    Ok((layout,&names[0],&names[1]))
+}
+
+pub fn fingerprint_paths<T,L,U>(legacy:bool, direct:bool, published:bool, classic:L, unit:U, target:&str)
+    -> (out:Result<T,String>)
+    where L:FnOnce()->Option<T>, U:FnOnce()->Option<T>,
+    requires classic.requires(()), unit.requires(()),
+    ensures if !direct && !published {
+        out.is_err() && out->Err_0@ == "unexpected published library for "@ + target@
+    } else {
+        (out.is_ok() && if legacy { classic.ensures((),Some(out->Ok_0)) } else { unit.ensures((),Some(out->Ok_0)) }) ||
+        (out.is_err() && out->Err_0@ == "invalid Cargo fingerprint paths for "@ + target@ &&
+            if legacy { classic.ensures((),None::<T>) } else { unit.ensures((),None::<T>) })
+    },
+{
+    if !direct && !published {
+        let mut error = "unexpected published library for ".to_string();
+        error.push_str(target);
+        return Err(error);
+    }
+    let selected = if legacy { classic() } else { unit() };
+    match selected {
+        Some(layout) => Ok(layout),
+        None => {
+            let mut error = "invalid Cargo fingerprint paths for ".to_string();
+            error.push_str(target);
+            Err(error)
+        }
+    }
+}
+
+pub fn output_files<T>(library:T, metadata:T, vir:T, published:T, include:bool) -> (files:Vec<T>)
+    ensures files@ == if include { seq![library,metadata,vir,published] } else { seq![library,metadata,vir] },
+{
+    let mut files = vec![library,metadata,vir];
+    if include { files.push(published); }
+    files
+}
+
+pub fn check_publication<T,F>(files:&[T], read:F, target:&str) -> (out:Result<(),String>)
+    where F:Fn(&T)->Result<(String,u64),String>,
+    requires forall|file:&T| read.requires((file,)),
+    ensures if files.len() != 4 { out == Ok(()) }
+        else {
+            (out.is_err() && read.ensures((&files@[3],),Err::<(String,u64),String>(out->Err_0))) ||
+            exists|p:(String,u64)| #[trigger] read.ensures((&files@[3],),Ok::<(String,u64),String>(p)) && (
+                (out.is_err() && read.ensures((&files@[0],),Err::<(String,u64),String>(out->Err_0))) ||
+                exists|l:(String,u64)| #[trigger] read.ensures((&files@[0],),Ok::<(String,u64),String>(l))
+                    && if p.0@ == l.0@ && p.1 == l.1 { out == Ok(()) }
+                       else { out.is_err() && out->Err_0@ == "published library differs for "@ + target@ }
+            )
+        },
+{
+    if files.len() == 4 {
+        let p = read(&files[3])?;
+        let l = read(&files[0])?;
+        if !cargo::content_matches(p.0.as_str(),p.1,l.0.as_str(),l.1) {
+            let mut error = "published library differs for ".to_string();
+            error.push_str(target);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+pub fn nonempty<F:FnOnce()->String>(identity:(String,u64), error:F) -> (out:Result<(String,u64),String>)
+    requires error.requires(()),
+    ensures if identity.1 == 0 { out.is_err() && error.ensures((),out->Err_0) }
+        else { out == Ok(identity) },
+{
+    if identity.1 == 0 { Err(error()) } else { Ok(identity) }
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -86,6 +217,7 @@ struct Original<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7ad5bbfe52fd8b464e659ea4d7d3336e3c5655ec9c07f5dd37551502811c4059 Render std::io::Error for the host process.
 fn io_error(error: io::Error) -> String {
     error.to_string()
 }
@@ -216,6 +348,7 @@ pub struct Build {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Build {
+    // verus-boundary 6277f42ec590d2ce1b0acc4f6ea9c6365b5fea743e1f1398c79e7c9c18febce4 Canonicalize the host and operation directory for admit_directory and resolve manifest and executable paths.
     pub fn new(
         root: &Path,
         directory: &str,
@@ -225,9 +358,7 @@ impl Build {
     ) -> Result<Self, String> {
         let root = root.canonicalize().map_err(io_error)?;
         let directory = root.join(directory).canonicalize().map_err(io_error)?;
-        if !operation_directory(directory.starts_with(&root), operation.as_bytes()) {
-            return Err("invalid Cargo proof operation directory".into());
-        }
+        admit_directory(directory.starts_with(&root), operation.as_bytes())?;
         checked_path(&root, manifest)?;
         let tool = resolve_program(&root, tool, None)?
             .canonicalize()
@@ -241,15 +372,9 @@ impl Build {
         })
     }
 
+    // verus-boundary f124d700dfead7775ae839f4f4484060ea80c2205374ba2bb46ac9cd66f1a62b Supply BTreeSet cardinality to package_selection and encode the strict serial Cargo invocation with native paths.
     fn method(&self, packages: &[String]) -> Result<Method, String> {
-        if packages.is_empty()
-            || packages.iter().collect::<BTreeSet<_>>().len() != packages.len()
-            || packages
-                .iter()
-                .any(|p| !cargo::cargo_name(p.as_bytes(), true))
-        {
-            return Err("expected unique Cargo package names".into());
-        }
+        package_selection(packages, packages.iter().collect::<BTreeSet<_>>().len())?;
         let mut argv = vec![
             "build".into(),
             "--locked".into(),
@@ -292,68 +417,66 @@ impl Build {
         })
     }
 
+    // verus-boundary 3ed0515bded40759840c04d37050c23804deea3a33e812ba180765c1a4fd1aad Supply native parent and path comparisons to target_layout and fingerprint_paths and materialize output_files paths.
     fn output_paths(&self, original: &Original<'_>) -> Result<(PathBuf, Vec<PathBuf>), String> {
         let artifact = &original.artifact;
         let debug = self.directory.join("target/debug");
-        let [reported, metadata] = artifact.filenames.as_slice() else {
-            return Err("unexpected Cargo library outputs".into());
-        };
         let target = &artifact.target.name;
-        let (legacy_dir, published_dir) = match artifact.target.kind.as_slice() {
-            [kind] if kind == "lib" => (debug.join("deps"), debug.clone()),
-            [kind] if kind == "example" => (debug.join("examples"), debug.join("examples")),
-            _ => return Err(format!("unsupported Cargo target {target}")),
+        let (layout, reported, meta) =
+            target_layout(&artifact.filenames, &artifact.target.kind, target)?;
+        let (legacy_dir, published_dir) = match layout {
+            Layout::Library => (debug.join("deps"), debug.clone()),
+            Layout::Example => (debug.join("examples"), debug.join("examples")),
         };
-        let metadata = PathBuf::from(metadata);
+        let metadata = PathBuf::from(meta);
         let library = metadata.with_extension("rlib");
         let published = published_dir.join(format!("lib{target}.rlib"));
         let reported = Path::new(reported);
-        if reported != library && reported != published {
-            return Err(format!("unexpected published library for {target}"));
-        }
         let names = vec![
             library.to_str().ok_or("invalid library path")?.to_owned(),
-            artifact.filenames[1].clone(),
+            meta.clone(),
         ];
-        let layout = if metadata.parent() == Some(&legacy_dir) {
-            cargo::compiler_library_paths(
-                legacy_dir.as_os_str().as_encoded_bytes(),
-                target.as_bytes(),
-                &names,
-                artifact.executable.is_some(),
-            )
-        } else {
-            cargo::unit_library_paths(
-                debug.join("build").as_os_str().as_encoded_bytes(),
-                original.package.as_bytes(),
-                target.as_bytes(),
-                &names,
-                artifact.executable.is_some(),
-            )
-        }
-        .ok_or_else(|| format!("invalid Cargo fingerprint paths for {target}"))?;
+        let publish = reported == published;
+        let layout = fingerprint_paths(
+            metadata.parent() == Some(&legacy_dir),
+            reported == library,
+            publish,
+            || {
+                cargo::compiler_library_paths(
+                    legacy_dir.as_os_str().as_encoded_bytes(),
+                    target.as_bytes(),
+                    &names,
+                    artifact.executable.is_some(),
+                )
+            },
+            || {
+                cargo::unit_library_paths(
+                    debug.join("build").as_os_str().as_encoded_bytes(),
+                    original.package.as_bytes(),
+                    target.as_bytes(),
+                    &names,
+                    artifact.executable.is_some(),
+                )
+            },
+            target,
+        )?;
         let dependency =
             PathBuf::from(String::from_utf8(layout.dependency).map_err(|e| e.to_string())?);
-        let mut files = vec![library, metadata.clone(), metadata.with_extension("vir")];
-        if reported == published {
-            files.push(published);
-        }
-        Ok((dependency, files))
+        let vir = metadata.with_extension("vir");
+        Ok((
+            dependency,
+            output_files(library, metadata, vir, published, publish),
+        ))
     }
 
+    // verus-boundary 041ccb0afd2b2c67c4158ae1277f6cd8d75943fa2fb9d3439d2adf87e4b13f67 Provide the live file_identity reader to check_publication after resolving the target layout.
     fn outputs(&self, original: &Original<'_>) -> Result<(PathBuf, Vec<PathBuf>), String> {
         let (dependency, files) = self.output_paths(original)?;
-        if let [library, _, _, published] = files.as_slice() {
-            if file_identity(published)? != file_identity(library)? {
-                return Err(format!(
-                    "published library differs for {}",
-                    original.artifact.target.name
-                ));
-            }
-        }
+        check_publication(&files, |p| file_identity(p), &original.artifact.target.name)?;
         Ok((dependency, files))
     }
 
+    // verus-boundary efbb4b800e637e08efef9a362fe05b597701f9d9d4afb60477c90b88972aac84 Construct native paths for the manifest, lock, compiler distribution and selected library inputs for hashing.
     fn inputs(
         &self,
         libraries: &BTreeMap<String, Library>,
@@ -374,6 +497,7 @@ impl Build {
         Self::identities(paths)
     }
 
+    // verus-boundary 681bb6b3e3ab289fb849f768043bab115a2efd5eeb97d468ab9872aec0c55add Collect native dep-info and output paths for each original and pass them to identities.
     fn files(
         &self,
         originals: &BTreeMap<String, Original<'_>>,
@@ -387,14 +511,15 @@ impl Build {
         Self::identities(paths)
     }
 
+    // verus-boundary 78593b086d28d9661b5f99ca36eecac098c8a25d4fe34e7f431818e8fe6d229b Hash native paths and populate the ordered path map with nonempty identities.
     fn identities(paths: Vec<PathBuf>) -> Result<BTreeMap<PathBuf, Identity>, String> {
         paths
             .into_iter()
             .map(|p| {
                 let identity = file_identity(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-                if identity.1 == 0 {
-                    return Err(format!("empty compiler artifact {}", p.display()));
-                }
+                let identity = nonempty(identity, || {
+                    format!("empty compiler artifact {}", p.display())
+                })?;
                 Ok((p, identity))
             })
             .collect()
@@ -498,6 +623,7 @@ impl Build {
         )
     }
 
+    // verus-boundary 8bf4cfed98174aadc3d0e77d8347e1ec2febeb7e750fd646a96fd34accdefe7e Request report text from the host Cargo collector.
     pub fn collect(
         &self,
         package: &str,
@@ -508,6 +634,7 @@ impl Build {
         self.collect_output(package, contract, manifest, sources, false)
     }
 
+    // verus-boundary b07a313cfc1e06ef22fc82c178abdfc5e5802b880b7f85a276f73b61241a2b2b Request the serialized original from the host Cargo collector.
     pub fn collect_original(
         &self,
         package: &str,
