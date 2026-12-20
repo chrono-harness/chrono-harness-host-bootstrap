@@ -2,6 +2,119 @@
 use vstd::prelude::*;
 
 verus! {
+pub fn success(status: u8) -> (out: Result<(), u8>)
+    ensures out == if status == 0 { Ok(()) } else { Err(status) },
+{
+    if status == 0 { Ok(()) } else { Err(status) }
+}
+
+pub fn required_value<T>(value: T, status: u8) -> (out: Result<T, u8>)
+    ensures out == if status == 0 { Ok(value) } else { Err(status) },
+{
+    success(status)?;
+    Ok(value)
+}
+
+pub fn shell_failure(macos: bool) -> (code: u8)
+    ensures code == if macos { 1u8 } else { 2u8 },
+{ if macos { 1 } else { 2 } }
+
+pub fn launch_failure(missing: bool, denied: bool) -> (code: u8)
+    ensures code == if missing { 127u8 } else if denied { 126u8 } else { 1u8 },
+{ if missing { 127 } else if denied { 126 } else { 1 } }
+
+pub fn site_line(delegated: bool, normal: usize, delegated_line: usize) -> (line: usize)
+    ensures line == if delegated { delegated_line } else { normal },
+{ if delegated { delegated_line } else { normal } }
+
+pub enum Install { Reject, Staged, Download }
+
+pub fn install_source(name: &[u8]) -> (action: Install)
+    ensures ({
+        let child = child_name(name@);
+        &&& (action is Reject) == !child
+        &&& (action is Staged) == (child && name@ == b"mise"@)
+        &&& (action is Download) == (child && name@ != b"mise"@)
+    }),
+{
+    if !valid_name(name) { Install::Reject }
+    else if super::artifact_identity::equal_bytes(name, b"mise") { Install::Staged }
+    else { Install::Download }
+}
+
+/// A tool with an invalid name prevents installation, even after valid names.
+pub fn plan_tools<'a>(names: &[&'a [u8]]) -> (plan: Result<Vec<Install>, usize>)
+    ensures match plan {
+        Ok(items) => items.len() == names.len()
+            && forall|i: int| 0 <= i < items.len() ==> (
+                !(#[trigger] items@[i] is Reject)
+                && (items@[i] is Staged) == (names@[i]@ == b"mise"@)
+                && child_name(names@[i]@)),
+        Err(at) => at < names.len() && !child_name(names@[at as int]@)
+            && forall|i: int| 0 <= i < at ==> child_name(#[trigger] names@[i]@),
+    },
+{
+    let mut plan = Vec::new();
+    let mut i = 0;
+    while i < names.len()
+        invariant i <= names.len(), plan.len() == i,
+            forall|j: int| 0 <= j < i ==> child_name(#[trigger] names@[j]@),
+            forall|j: int| 0 <= j < i ==> (
+                !(#[trigger] plan@[j] is Reject)
+                && (plan@[j] is Staged) == (names@[j]@ == b"mise"@)
+                && child_name(names@[j]@)),
+        decreases names.len() - i,
+    {
+        let action = install_source(names[i]);
+        if let Install::Reject = action { return Err(i); }
+        plan.push(action);
+        i += 1;
+    }
+    Ok(plan)
+}
+
+pub open spec fn child_name(name: Seq<u8>) -> bool {
+    name.len() > 0 && !(name.len() == 1 && name[0] == 46)
+        && !(name.len() == 2 && name[0] == 46 && name[1] == 46)
+        && forall|i:int| 0 <= i < name.len() ==> name[i] != 47
+}
+
+/// Symlinks can be relinked, but never replace a user's regular file.
+pub fn can_bind<F: FnOnce() -> bool>(occupied: bool, is_link: F) -> (allowed: bool)
+    requires occupied ==> is_link.requires(()),
+    ensures !occupied ==> allowed, occupied ==> is_link.ensures((), allowed),
+{
+    !occupied || is_link()
+}
+
+pub enum LinkResult<T, E> { Lookup(E), Occupied(Ghost<T>), Attempt(Ghost<T>, Result<(),E>) }
+
+pub fn bind_link<T, E, F: FnOnce() -> Result<T,E>, G: FnOnce() -> bool, H: FnOnce(T) -> Result<(),E>>(
+    locate: F, available: G, link: H,
+) -> (out: LinkResult<T,E>)
+    requires locate.requires(()), available.requires(()), forall|p: T| link.requires((p,)),
+    ensures match out {
+        LinkResult::Lookup(error) => locate.ensures((), Err::<T,E>(error)),
+        LinkResult::Occupied(p) => available.ensures((), false)
+            && locate.ensures((), Ok::<T,E>(p@)),
+        LinkResult::Attempt(p, result) => available.ensures((), true)
+            && locate.ensures((), Ok::<T,E>(p@)) && link.ensures((p@,), result),
+    },
+{
+    let installed = match locate() {
+        Ok(path) => path,
+        Err(error) => return LinkResult::Lookup(error),
+    };
+    if !available() { return LinkResult::Occupied(Ghost(installed)); }
+    LinkResult::Attempt(Ghost(installed), link(installed))
+}
+
+pub fn link_status(target: &[u8], expected: &[u8]) -> (status: u8)
+    ensures status == if target@ == expected@ { 0u8 } else { 1u8 },
+{
+    if super::artifact_identity::equal_bytes(target, expected) { 0 } else { 1 }
+}
+
 pub trait Operations<S: Copy> {
     spec fn observations(&self) -> Seq<(S, u8)>;
     fn apply(&mut self, step: S) -> (status: u8)
@@ -102,7 +215,7 @@ pub fn needs_package(expected: &[u8], installed: &[u8]) -> (needed: bool)
 mod native {
     //! Process and filesystem observations for the verified hosted step sequence.
     use super::{
-        Operations, Setup, delegated_steps, execute, needs_package, setup_steps, valid_name,
+        Install, Operations, Setup, delegated_steps, execute, needs_package, setup_steps, success,
     };
     use crate::{
         template::command_path_end,
@@ -124,11 +237,13 @@ mod native {
 
     type Result<T> = std::result::Result<T, u8>;
 
+    // verus-boundary fc7ea380c245ec13f2ca3f83d688c7daed2c6b97e4ff271c5a8133c45300c157 Print the native shell diagnostic and return the supplied status.
     fn message(code: u8, reason: impl std::fmt::Display) -> u8 {
         eprintln!("{reason}");
         code
     }
 
+    // verus-boundary 1cd9865f379e8971c11e5b50d310a4b1554a08d625bf00e715a9d250ca6f04d2 Read the setup request from disk and decode the native serde type.
     fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
         let bytes =
             fs::read(path).map_err(|e| message(1, format_args!("{}: {e}", path.display())))?;
@@ -145,6 +260,7 @@ mod native {
 
     // Public sh callers consume the platform shell's diagnostics as well as its status.
     impl Site {
+        // verus-boundary 2a89fa6eb2012b9e053ecc809ed0d8e5a1dd113c982b333ab0a317683b3d4ddb Render the shell entry name, source position and OS diagnostic on stderr.
         fn error(self, code: u8, text: impl std::fmt::Display) -> u8 {
             let (default, line) = match self {
                 At(line) => (".chrono-harness/ci/bootstrap.sh", line),
@@ -161,27 +277,40 @@ mod native {
                 format_args!("{}: {label}{line}: {text}", entry.to_string_lossy()),
             )
         }
+        // verus-boundary 7a70b6e53a8bf92d4f802945f0719f09028b6ff53693b7c9410105134dc1d092 Format an unset shell variable using the verified shell_failure status.
         fn variable(self, name: &str) -> u8 {
-            if cfg!(target_os = "macos") {
-                self.error(1, format_args!("{name}: unbound variable"))
+            let macos = cfg!(target_os = "macos");
+            let reason = if macos {
+                "unbound variable"
             } else {
-                self.error(2, format_args!("{name}: parameter not set"))
-            }
+                "parameter not set"
+            };
+            self.error(
+                super::shell_failure(macos),
+                format_args!("{name}: {reason}"),
+            )
         }
+        // verus-boundary cb4ce2fbbcd641dfa565d9273f3d574bdd3a77e6768c61c3efb313e239e6097d Format a file redirection error using the verified shell_failure status.
         fn redirect(self, path: &Path, error: io::Error) -> u8 {
+            let code = super::shell_failure(cfg!(target_os = "macos"));
             let text = error.to_string();
             let reason = text.split(" (os error ").next().unwrap_or(&text);
             if cfg!(target_os = "macos") {
-                self.error(1, format_args!("{}: {reason}", path.display()))
+                self.error(code, format_args!("{}: {reason}", path.display()))
             } else {
                 self.error(
-                    2,
+                    code,
                     format_args!("cannot create {}: {reason}", path.display()),
                 )
             }
         }
+        // verus-boundary 3c5dac816ae26b19ac9a054f602c1919d9c7481ec07f8bbc760551a7110d5f62 Translate OS error kinds for launch_failure and print the shell diagnostic.
         fn spawn_error(self, cmd: &Command, error: io::Error) -> u8 {
             let program = cmd.get_program().to_string_lossy();
+            let code = super::launch_failure(
+                error.kind() == io::ErrorKind::NotFound,
+                error.kind() == io::ErrorKind::PermissionDenied,
+            );
             match error.kind() {
                 io::ErrorKind::NotFound => {
                     let reason = if cfg!(target_os = "macos") {
@@ -189,27 +318,22 @@ mod native {
                     } else {
                         "not found"
                     };
-                    self.error(127, format_args!("{program}: {reason}"))
+                    self.error(code, format_args!("{program}: {reason}"))
                 }
                 io::ErrorKind::PermissionDenied => {
-                    self.error(126, format_args!("{program}: Permission denied"))
+                    self.error(code, format_args!("{program}: Permission denied"))
                 }
-                _ => self.error(1, format_args!("{program}: {error}")),
+                _ => self.error(code, format_args!("{program}: {error}")),
             }
         }
     }
 
+    // verus-boundary 6e5b969e2f23907716ca37154a84d6ed10c1b173fb52e9d8d7f251de07a075a1 Extract code and Unix signal from ExitStatus for shell_exit.
     fn code(status: ExitStatus) -> u8 {
         shell_exit(status.code(), status.signal())
     }
 
-    fn success(status: u8) -> Result<()> {
-        match status {
-            0 => Ok(()),
-            other => Err(other),
-        }
-    }
-
+    // verus-boundary 82abfb3804ccce07497468233f2e1234ca699dd4431fa216f6fd9ede8b08ed10 Run the native command and convert its status using shell_exit and success.
     fn run(site: Site, cmd: &mut Command) -> Result<()> {
         let status = cmd.status().map_err(|e| site.spawn_error(cmd, e))?;
         success(code(status))
@@ -232,18 +356,20 @@ mod native {
         }
     }
 
+    // verus-boundary 213035737adacc430e537318c195f785defa5e130d7dedd6567fa2645c09dd5d Pass native command substitution bytes and status to required_value.
     fn required(site: Site, cmd: &mut Command) -> Result<OsString> {
         let (value, status) = capture(site, cmd);
-        success(status)?;
-        Ok(value)
+        super::required_value(value, status)
     }
 
+    // verus-boundary b15546683cac53409e980b3ade8f6ccfaa7a3c7eb5458e9d9d1169f4cf38f6b1 Build a std::process::Command with the supplied argument vector.
     fn command(name: &str, args: &[&str]) -> Command {
         let mut cmd = Command::new(name);
         cmd.args(args);
         cmd
     }
 
+    // verus-boundary 74da69eca9ad213e25d830aa42419cc12a774ca1c6cd3a5843f7be69fe63c48e Open GITHUB_PATH for appending and report shell variable or filesystem failures.
     fn append_paths(site: Site) -> Result<File> {
         let path = env::var_os("GITHUB_PATH").ok_or_else(|| site.variable("GITHUB_PATH"))?;
         OpenOptions::new()
@@ -276,25 +402,28 @@ mod native {
     const BIN: &str = ".chrono-harness/bin";
 
     impl Hosted {
+        // verus-boundary ede4bd1b302cc5a61f6a169ba0d33a4bf98dbb1ec22836482cc5aeba7661cc76 Read the optional installer from the native host and wrap the verified site_line.
         fn site(&self, registered: usize, delegated: usize) -> Site {
-            At(if self.installer.is_some() {
-                delegated
-            } else {
-                registered
-            })
+            At(super::site_line(
+                self.installer.is_some(),
+                registered,
+                delegated,
+            ))
         }
 
+        // verus-boundary f1fcfb9b37de780544383e2e91c495e1154f5db006bd5c9f71470d34edaf0e5d Read RUNNER_TEMP and render the shell_failure diagnostic for a missing or empty value.
         fn runner_temp(&self) -> Result<OsString> {
             env::var_os("RUNNER_TEMP")
                 .filter(|dir| !dir.is_empty())
                 .ok_or_else(|| {
                     self.site(7, 5).error(
-                        if cfg!(target_os = "macos") { 1 } else { 2 },
+                        super::shell_failure(cfg!(target_os = "macos")),
                         "RUNNER_TEMP: missing Actions temporary directory",
                     )
                 })
         }
 
+        // verus-boundary abf5e650bd031f55058d9d6366104ac9244991ed4aca76c764580678093f9436 Configure the mise process with the selected native PATH.
         fn manager(&self, args: &[&str]) -> Command {
             let mut cmd = command("mise", args);
             cmd.env("PATH", &self.search_path);
@@ -400,20 +529,28 @@ mod native {
             Ok(())
         }
 
+        // verus-boundary 548aeeb98ec2ef0fd8227211475cd4a91861894b61c553d41c3b00d57a219367 Encode OS program names and issue the mise command for the verified plan_tools result.
         fn install(&self) -> Result<()> {
             let mut cmd = self.manager(&["install", "rust"]);
-            for program in &self.programs {
-                let name = program
-                    .as_bytes()
-                    .strip_prefix(b".chrono-harness/bin/")
-                    .unwrap_or(program.as_bytes());
-                if !valid_name(name) {
-                    return Err(message(
-                        1,
-                        format_args!("Invalid registered tool: {}", program.to_string_lossy()),
-                    ));
-                }
-                if name != b"mise" {
+            let names: Vec<_> = self
+                .programs
+                .iter()
+                .map(|program| {
+                    let bytes = program.as_bytes();
+                    bytes.strip_prefix(b".chrono-harness/bin/").unwrap_or(bytes)
+                })
+                .collect();
+            let plan = super::plan_tools(&names).map_err(|index| {
+                message(
+                    1,
+                    format_args!(
+                        "Invalid registered tool: {}",
+                        self.programs[index].to_string_lossy()
+                    ),
+                )
+            })?;
+            for (name, action) in names.into_iter().zip(plan) {
+                if matches!(action, Install::Download) {
                     let mut tool = OsString::from("http:");
                     tool.push(OsStr::from_bytes(name));
                     cmd.arg(tool);
@@ -422,28 +559,39 @@ mod native {
             run(At(55), &mut cmd)
         }
 
+        // verus-boundary 2627961ee02ae350fe4d4a7efdb234d7040de79819a76c250e784e331f5fea33 Supply filesystem and manager observations to bind_link and invoke ln with the selected target.
         fn bind(&self) -> Result<()> {
             for program in &self.programs {
                 let path = Path::new(program);
                 let name = path.file_name().expect("validated registered basename");
-                let installed = if name == "mise" {
-                    self.stage.join("mise").into_os_string()
-                } else {
-                    required(At(58), self.manager(&["which"]).arg(name))?
-                };
-                if path.exists() && !path.is_symlink() {
-                    return Err(message(
-                        1,
-                        format_args!("File occupies registered tool: {}", path.display()),
-                    ));
+                match super::bind_link(
+                    || {
+                        if matches!(super::install_source(name.as_bytes()), Install::Staged) {
+                            Ok(self.stage.join("mise").into_os_string())
+                        } else {
+                            required(At(58), self.manager(&["which"]).arg(name))
+                        }
+                    },
+                    || super::can_bind(path.exists(), || path.is_symlink()),
+                    |installed| {
+                        run(
+                            At(62),
+                            command("ln", &["-sfn"])
+                                .arg(installed)
+                                .arg(path)
+                                .env("PATH", &self.search_path),
+                        )
+                    },
+                ) {
+                    super::LinkResult::Occupied(_) => {
+                        return Err(message(
+                            1,
+                            format_args!("File occupies registered tool: {}", path.display()),
+                        ));
+                    }
+                    super::LinkResult::Lookup(code) => return Err(code),
+                    super::LinkResult::Attempt(_, result) => result?,
                 }
-                run(
-                    At(62),
-                    command("ln", &["-sfn"])
-                        .arg(installed)
-                        .arg(path)
-                        .env("PATH", &self.search_path),
-                )?;
             }
             Ok(())
         }
@@ -578,6 +726,7 @@ mod native {
         }
     }
 
+    // verus-boundary ba78fdd6efc21d1cc8ea45f12686a2bd287aa3c7a8002a9a799a1706c101869a Initialize the native package path for execute with setup_steps.
     pub fn bootstrap(package_request: &Path) -> u8 {
         let mut setup = Hosted {
             package_request: package_request.to_owned(),
@@ -586,6 +735,7 @@ mod native {
         execute(&setup_steps(), &mut setup)
     }
 
+    // verus-boundary 6ccc3ed04ec3124dabc036dc1a910e7b870a4666baa7d2f69ba83a562ff557ea Initialize the native installer path for execute with delegated_steps.
     pub fn delegate(script: &Path) -> u8 {
         let mut setup = Hosted {
             installer: Some(script.to_owned()),
@@ -614,7 +764,7 @@ mod native {
         fn apply(&mut self, index: usize) -> u8 {
             if index == 0 {
                 let (target, _) = capture(CheckAt(3), Command::new("readlink").arg(&self.link));
-                return u8::from(target != self.target.as_os_str());
+                return super::link_status(target.as_bytes(), self.target.as_os_str().as_bytes());
             }
             let check = &self.commands[index - 1];
             let mut cmd = Command::new(&check.program);

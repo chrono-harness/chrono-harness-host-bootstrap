@@ -1856,3 +1856,41 @@ fn owner_inputs_keep_original_precedence_and_only_guard_state_or_named_reads() {
     assert!(guarded_input(true, false));
     assert!(guarded_input(true, true));
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn hosted_link_requires_a_resolved_tool_and_replaceable_destination() {
+    use policy::hosted_setup::{
+        Install, LinkResult, bind_link, can_bind, install_source, launch_failure, link_status,
+    };
+    assert!(matches!(install_source(b"mise"), Install::Staged));
+    assert!(matches!(install_source(b"mise2"), Install::Download));
+    for name in [b"" as &[u8], b"..", b"../tool", b"dir/tool"] {
+        assert!(matches!(install_source(name), Install::Reject));
+    }
+    assert!(can_bind(false, || panic!("absent")));
+    assert!(can_bind(true, || true));
+    assert!(!can_bind(true, || false));
+    let missing = bind_link(|| Err(127), || panic!("unresolved"), |_: u8| panic!());
+    assert!(matches!(missing, LinkResult::Lookup(127)));
+    let occupied = bind_link(|| Ok::<_, u8>(4), || false, |_| panic!("occupied"));
+    assert!(matches!(occupied, LinkResult::Occupied(_)));
+    let failed = bind_link(|| Ok(7), || true, |path| Err(path));
+    assert!(matches!(failed, LinkResult::Attempt(_, Err(7))));
+    assert_eq!(link_status(b"bin", b"bin"), 0);
+    assert_eq!(link_status(b"bin", b"bins"), 1);
+    assert_eq!(launch_failure(true, false), 127);
+    assert_eq!(launch_failure(false, true), 126);
+    assert_eq!(launch_failure(false, false), 1);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn installer_rejects_the_first_bad_tool_before_launch() {
+    use policy::hosted_setup::{Install, plan_tools};
+    assert!(matches!(plan_tools(&[b"mise", b"a", b".", b".."]), Err(2)));
+    assert!(matches!(
+        plan_tools(&[b"mise", b"tool"]).unwrap().as_slice(),
+        [Install::Staged, Install::Download]
+    ));
+}
