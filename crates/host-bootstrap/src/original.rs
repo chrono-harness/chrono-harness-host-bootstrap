@@ -1,19 +1,106 @@
 //! 原始构建报告的候选校验器；只读取 producer 声明和原字节，不启动其工具或选择可写环境。
 #[cfg(verus_keep_ghost)]
 use super::{
-    artifact_identity::equal_text, bad_path_byte, host_path, same_name_list, stream_matches,
-    text_list_equal,
+    Executable, SourceIdentity,
+    artifact_identity::{digest_format, equal_text},
+    bad_path_byte, host_path, same_name_list, stream_matches, text_list_equal, unique_method,
+    valid_sha256,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::artifact_identity::equal_text;
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_bindings::{host_path, stream_matches, text_list_equal};
+use crate::verified_bindings::{
+    SourceIdentity, host_path, stream_matches, text_list_equal, unique_method, valid_sha256,
+};
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 verus! {
+pub fn admit_original(header:bool,source_present:bool,clean:bool,immutable:bool,registrations:bool)
+    -> (out:Result<(),&'static str>)
+    ensures out==if !header {Err("original producer header differs")}
+        else if !source_present {Err("original producer source is missing")}
+        else if !clean || !immutable {Err("original producer clean source differs")}
+        else if !registrations {Err("original producer registrations differ")}
+        else {Ok(())},
+{
+    if !header {return Err("original producer header differs");}
+    if !source_present {return Err("original producer source is missing");}
+    if !clean || !immutable {return Err("original producer clean source differs");}
+    if !registrations {return Err("original producer registrations differ");}
+    Ok(())
+}
+
+
+pub fn fixed_source(same_host:bool,identity:Option<&SourceIdentity>) -> (out:Result<(&str,&str),&'static str>)
+    ensures if !same_host {out==Err("fixed original producer belongs to another host")} else {
+        match identity {
+            None=>out==Err("fixed original producer source is missing"),
+            Some(source)=>match (&source.commit,&source.tree) {
+                (None,_)=>out==Err("fixed original producer commit is missing"),
+                (_,None)=>out==Err("fixed original producer tree is missing"),
+                (Some(commit),Some(tree))=>out.is_ok() && out->Ok_0.0@==commit@ && out->Ok_0.1@==tree@,
+            },
+        }
+    },
+{
+    if !same_host {return Err("fixed original producer belongs to another host");}
+    let Some(source)=identity else {return Err("fixed original producer source is missing");};
+    let Some(commit)=&source.commit else {return Err("fixed original producer commit is missing");};
+    let Some(tree)=&source.tree else {return Err("fixed original producer tree is missing");};
+    Ok((commit.as_str(),tree.as_str()))
+}
+
+pub fn producer_method<T>(name:&str,rows:Option<Vec<T>>) -> (out:Result<T,String>)
+    ensures match rows {
+        None=>out.is_err() && out->Err_0@=="unknown original producer operation: "@+name@,
+        Some(v)=>if v.len()==1 {out==Ok(v@[0])}
+            else {out.is_err() && out->Err_0@=="ambiguous original producer operation: "@+name@},
+    },
+{
+    let mut message=match rows {
+        None=>"unknown original producer operation: ".to_string(),
+        Some(mut methods)=>{
+            if unique_method(methods.len()) {return Ok(methods.pop().unwrap());}
+            "ambiguous original producer operation: ".to_string()
+        }
+    };
+    message.push_str(name);
+    Err(message)
+}
+
+pub fn producer_bindings(count:usize, paths_absolute:(bool,bool), cargo:&[u8],rustc:&[u8])
+    -> (out:Result<(),&'static str>)
+    ensures out==if count!=2 {Err("original producer executable bindings differ")}
+        else if !paths_absolute.0 || !digest_format(cargo@) {Err("original producer cargo binding differs")}
+        else if !paths_absolute.1 || !digest_format(rustc@) {Err("original producer rustc binding differs")}
+        else {Ok(())},
+{
+    if count!=2 {return Err("original producer executable bindings differ");}
+    if !paths_absolute.0 || !valid_sha256(cargo) {return Err("original producer cargo binding differs");}
+    if !paths_absolute.1 || !valid_sha256(rustc) {return Err("original producer rustc binding differs");}
+    Ok(())
+}
+
+pub fn producer_executable<F:FnOnce()->Result<String,String>>(binding:Option<&Executable>,recorded:&str,configured:F)
+    -> (out:Result<String,String>)
+    requires configured.requires(()),
+    ensures match binding {
+        Some(exe)=>if exe.sha256@==recorded@ {out.is_ok() && out->Ok_0@==exe.path@}
+            else {out.is_err() && out->Err_0@=="original producer operation executable differs"@},
+        None=>configured.ensures((),out),
+    },
+{
+    match binding {
+        None=>configured(),
+        Some(exe)=>if equal_text(recorded,exe.sha256.as_str()) { Ok(exe.path.clone()) }
+            else {Err("original producer operation executable differs".to_string())},
+    }
+}
+
+
 pub open spec fn declared_input(bytes: Seq<u8>, prefix: Seq<u8>) -> bool {
     bytes.len() > 0 && prefix.len() <= bytes.len()
         && (forall|i: int| 0 <= i < prefix.len() ==> bytes[i] == prefix[i])
@@ -123,6 +210,7 @@ use std::{
 
 /// 所有者升级读取本宿主已安装工具的固定 producer；不执行其源码或 SDK。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 28b58759513deb81b3735ca6720ca0955952cdb26a06606c796b92993ef08bf5 Decode the host report and pass its native path comparison to fixed_source before reading committed bytes.
 pub fn validate_fixed_execution(
     root: &Path,
     environment: &crate::bindings::Environment,
@@ -130,25 +218,9 @@ pub fn validate_fixed_execution(
     raw: &[u8],
 ) -> Result<Report, String> {
     let report: Report = crate::codec::decode(raw)?;
-    if Path::new(&report.host_root) != root {
-        return Err("fixed original producer belongs to another host".into());
-    }
-    let identity = report
-        .source
-        .as_ref()
-        .ok_or("fixed original producer source is missing")?;
-    let fixed = crate::source::Committed::new(
-        root,
-        environment,
-        identity
-            .commit
-            .as_deref()
-            .ok_or("fixed original producer commit is missing")?,
-        identity
-            .tree
-            .as_deref()
-            .ok_or("fixed original producer tree is missing")?,
-    )?;
+    let (commit, tree) =
+        fixed_source(Path::new(&report.host_root) == root, report.source.as_ref())?;
+    let fixed = crate::source::Committed::new(root, environment, commit, tree)?;
     let producer = Producer::read(&report.config, native, &|path| fixed.read(path))?;
     producer.validate(raw, &fixed.observation(), &|path| {
         crate::profile::read(root, path, b".chrono-harness/state/")
@@ -165,6 +237,7 @@ pub struct Producer {
 
 #[cfg(not(verus_keep_ghost))]
 impl Producer {
+    // verus-boundary 7109c5a58c0495e92742564c004bc3fb465c7bd9b4e79880bcbe3e4c354b413a Read profile, method rows and registration byte digests via the fixed input callback, using producer_method and registered_bytes for selection.
     pub fn read(
         config: &str,
         native: &NativePlatform,
@@ -182,29 +255,26 @@ impl Producer {
         let mut registered = methods(&projects)?;
         let mut selected = BTreeMap::new();
         for name in profile.prerequisites.iter().chain(&profile.operations) {
-            let mut rows = registered
-                .remove(name)
-                .ok_or_else(|| format!("unknown original producer operation: {name}"))?;
-            if !policy::unique_method(rows.len()) {
-                return Err(format!("ambiguous original producer operation: {name}"));
-            }
             selected.insert(
                 name.clone(),
-                rows.pop().ok_or("missing original producer method")?,
+                producer_method(name, registered.remove(name))?,
             );
         }
         let paths = profile.registration_paths(config);
         let mut registrations = BTreeMap::new();
         for path in paths {
             declared(path, b".chrono-harness/")?;
-            let hash = if path == config {
-                sha256(&raw)
-            } else if path == profile.projects {
-                sha256(&projects)
-            } else if path == profile.tool_bindings_registry {
-                sha256(&registry)
-            } else {
-                sha256(&input(path)?)
+            use crate::profile::{RegisteredBytes, registered_bytes};
+            let hash = match registered_bytes(
+                path,
+                config,
+                &profile.projects,
+                &profile.tool_bindings_registry,
+            ) {
+                RegisteredBytes::Config => sha256(&raw),
+                RegisteredBytes::Projects => sha256(&projects),
+                RegisteredBytes::Registry => sha256(&registry),
+                RegisteredBytes::Read => sha256(&input(path)?),
             };
             if registrations.insert(path.to_owned(), hash).is_some() {
                 return Err(format!("duplicate original producer input: {path}"));
@@ -219,6 +289,7 @@ impl Producer {
     }
 
     /// 核原始源码、执行、SDK 选择与两流。安装集、owner stage 和发布事务由各自调用方另核。
+    // verus-boundary f32836f55fa77ca994b8aec8990366833f52e7159f769588c387cb4708b80dc4 Decode JSON and expose map, path and stream observations to admit_original, producer_bindings, sdk_record, producer_executable, operation_record_matches and original_stream.
     pub fn validate(
         &self,
         raw: &[u8],
@@ -229,7 +300,7 @@ impl Producer {
         let imported = value.get("provenance").is_some();
         let report: Report = serde_json::from_value(value).map_err(|error| error.to_string())?;
         let root = Path::new(&report.host_root);
-        if !policy::original_header(
+        let header = policy::original_header(
             &report.schema,
             matches!(report.status, BuildStatus::Passed),
             &report.config,
@@ -237,24 +308,20 @@ impl Producer {
             root.is_absolute(),
             imported,
             report.error.is_some(),
-        ) {
-            return Err("original producer header differs".into());
-        }
-        let source = report
-            .source
-            .as_ref()
-            .ok_or("original producer source is missing")?;
-        if !policy::original_source(source, observed)
-            || !policy::immutable_producer(
+        );
+        admit_original(
+            header,
+            report.source.is_some(),
+            report
+                .source
+                .as_ref()
+                .is_some_and(|source| policy::original_source(source, observed)),
+            policy::immutable_producer(
                 observed.commit.as_deref().unwrap_or("").as_bytes(),
                 observed.tree.as_deref().unwrap_or("").as_bytes(),
-            )
-        {
-            return Err("original producer clean source differs".into());
-        }
-        if report.registrations != self.registrations {
-            return Err("original producer registrations differ".into());
-        }
+            ),
+            report.registrations == self.registrations,
+        )?;
         let executables: Vec<Executable> = serde_json::from_value(
             report
                 .executables
@@ -262,17 +329,17 @@ impl Producer {
                 .ok_or("original producer executable bindings are missing")?,
         )
         .map_err(|error| error.to_string())?;
-        if executables.len() != 2 {
-            return Err("original producer executable bindings differ".into());
-        }
+        let binding = |index: usize| {
+            executables.get(index).map_or((false, &[][..]), |exe| {
+                (Path::new(&exe.path).is_absolute(), exe.sha256.as_bytes())
+            })
+        };
+        let (cargo, cargo_hash) = binding(0);
+        let (rustc, rustc_hash) = binding(1);
+        producer_bindings(executables.len(), (cargo, rustc), cargo_hash, rustc_hash)?;
         let mut selected = BTreeMap::new();
         let mut versions = BTreeMap::new();
         for (name, actual) in ["cargo", "rustc"].into_iter().zip(&executables) {
-            if !Path::new(&actual.path).is_absolute()
-                || !policy::valid_sha256(actual.sha256.as_bytes())
-            {
-                return Err(format!("original producer {name} binding differs"));
-            }
             selected.insert(name, actual);
             versions.insert(name.to_owned(), actual.version.clone());
         }
@@ -314,8 +381,8 @@ impl Producer {
         ] {
             environment(key, value)?;
         }
-        if let Some(incremental) = self.profile.rust_incremental {
-            environment("CARGO_INCREMENTAL", if incremental { "1" } else { "0" })?;
+        if let Some(value) = crate::environment::incremental_value(self.profile.rust_incremental) {
+            environment("CARGO_INCREMENTAL", value)?;
         }
         if report.host_environment != self.profile.host_environment {
             return Err("original producer host environment declaration differs".into());
@@ -350,25 +417,25 @@ impl Producer {
         let mut paths = BTreeSet::new();
         for row in &report.operations {
             let method = &self.methods[&row.operation];
-            let executable = if let Some(binding) = selected.get(method.tool.as_str()) {
-                if !equal_text(&row.executable_sha256, &binding.sha256) {
-                    return Err("original producer operation executable differs".into());
-                }
-                binding.path.clone()
-            } else {
-                let configured =
-                    self.profile.tools.get(&method.tool).ok_or_else(|| {
+            let executable = producer_executable(
+                selected.get(method.tool.as_str()).copied(),
+                &row.executable_sha256,
+                || {
+                    let configured = self.profile.tools.get(&method.tool).ok_or_else(|| {
                         format!("missing original producer tool: {}", method.tool)
                     })?;
-                if !Path::new(configured).is_absolute() && configured.contains('/') {
-                    root.join(configured)
-                        .to_str()
-                        .ok_or("non UTF-8 producer tool")?
-                        .into()
-                } else {
-                    configured.clone()
-                }
-            };
+                    Ok(
+                        if !Path::new(configured).is_absolute() && configured.contains('/') {
+                            root.join(configured)
+                                .to_str()
+                                .ok_or("non UTF-8 producer tool")?
+                                .into()
+                        } else {
+                            configured.clone()
+                        },
+                    )
+                },
+            )?;
             let argv = operation_argv(executable, method, Path::new(&row.stdout.path))?;
             if !policy::operation_record_matches(
                 &row.tool,

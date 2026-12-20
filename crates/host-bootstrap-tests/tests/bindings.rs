@@ -743,3 +743,60 @@ fn construction_effects_preserve_admission_and_stage_failures() {
     );
     assert_eq!(slot, Some(6));
 }
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn fixed_producer_rejects_ambiguous_methods_and_changed_executables() {
+    use chrono_host_bootstrap::original::*;
+    assert_eq!(
+        fixed_source(false, None),
+        Err("fixed original producer belongs to another host")
+    );
+    assert_eq!(
+        fixed_source(true, None),
+        Err("fixed original producer source is missing")
+    );
+    assert_eq!(
+        producer_method::<u8>("build", None),
+        Err("unknown original producer operation: build".into())
+    );
+    assert!(producer_method("build", Some(vec![1, 2])).is_err());
+    assert_eq!(producer_method("build", Some(vec![2])), Ok(2));
+    let hash = "a".repeat(64);
+    let h = hash.as_bytes();
+    assert!(producer_bindings(3, (true, true), h, h).is_err());
+    assert!(producer_bindings(2, (true, false), h, h).is_err());
+    assert!(producer_bindings(2, (true, true), &h[..63], h).is_err());
+    assert!(producer_bindings(2, (true, true), h, h).is_ok());
+    let tool = policy::Executable {
+        path: "/bound".into(),
+        sha256: hash.clone(),
+        version: "1".into(),
+    };
+    assert!(producer_executable(Some(&tool), "wrong", || panic!()).is_err());
+    assert_eq!(
+        producer_executable(Some(&tool), &hash, || panic!()),
+        Ok("/bound".into())
+    );
+    assert_eq!(
+        producer_executable(None, &hash, || Err("missing".into())),
+        Err("missing".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn original_header_source_and_registered_bytes_are_all_required() {
+    use chrono_host_bootstrap::original::admit_original;
+    assert_eq!(
+        admit_original(false, false, false, false, false),
+        Err("original producer header differs")
+    );
+    assert_eq!(
+        admit_original(true, false, false, false, false),
+        Err("original producer source is missing")
+    );
+    assert!(admit_original(true, true, false, true, true).is_err());
+    assert!(admit_original(true, true, true, false, true).is_err());
+    assert!(admit_original(true, true, true, true, false).is_err());
+    assert_eq!(admit_original(true, true, true, true, true), Ok(()));
+}
