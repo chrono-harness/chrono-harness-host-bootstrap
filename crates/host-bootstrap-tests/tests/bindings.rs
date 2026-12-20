@@ -1021,6 +1021,60 @@ fn fixed_producer_rejects_ambiguous_methods_and_changed_executables() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn fixed_source_reads_only_the_declared_tree_and_regular_blob() {
+    use chrono_host_bootstrap::source::*;
+    let id = "a".repeat(40);
+    let oid = id.as_bytes();
+    assert!(committed_reader::<(), _, _>(b"bad", oid, || panic!(), |_| panic!()).is_err());
+    assert!(committed_reader(oid, oid, || Ok(7), |_| Ok(b"wrong\n".to_vec())).is_err());
+    assert_eq!(
+        committed_reader(oid, oid, || Ok(7), |_| Err("git".into())),
+        Err("git".into())
+    );
+    assert_eq!(
+        committed_reader(
+            oid,
+            oid,
+            || Ok(7),
+            |reader| {
+                assert_eq!(*reader, 7);
+                Ok(format!("{id}\n").into_bytes())
+            }
+        ),
+        Ok(7)
+    );
+    assert!(tree_record(b"record").is_err());
+    assert_eq!(tree_record(b"record\0"), Ok(b"record".as_slice()));
+    for (mode, name) in [("120000", "file"), ("100644", "other")] {
+        assert!(read_blob(&[mode, "blob", &id], name, "file", |_| panic!()).is_err());
+    }
+    assert_eq!(
+        read_blob(&["100755", "blob", &id], "file", "file", |hash| {
+            assert_eq!(hash, id);
+            Err("read".into())
+        }),
+        Err("read".into())
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn root_identity_is_required_before_recording_a_source_commit() {
+    use chrono_host_bootstrap::source::*;
+    assert!(source_commit(None, |_| panic!()).is_err());
+    let pair = Some(("root", "head"));
+    assert_eq!(source_commit(pair, |_| Err("io".into())), Err("io".into()));
+    assert!(source_commit(pair, |_| Ok(false)).is_err());
+    assert_eq!(
+        source_commit(pair, |path| Ok(path == "root")),
+        Ok("head".into())
+    );
+    assert!(!dirty_status(String::new()));
+    assert!(dirty_status(" ".into()));
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
 fn original_header_source_and_registered_bytes_are_all_required() {
     use chrono_host_bootstrap::original::admit_original;
     assert_eq!(

@@ -6,9 +6,95 @@ use crate::verified_bindings::artifact_identity;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::SourceObservation;
+use super::{SourceObservation, immutable_producer};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_bindings::immutable_producer;
 
 verus! {
+pub fn committed_reader<R,F:FnOnce()->Result<R,String>,Q:FnOnce(&R)->Result<Vec<u8>,String>>(
+    commit:&[u8], tree:&[u8], open:F, query:Q,
+) -> (out:Result<R,String>)
+    requires open.requires(()), forall|r:&R| query.requires((r,)),
+    ensures if !artifact_identity::oid(commit@) || !artifact_identity::oid(tree@) {
+        out.is_err() && out->Err_0@ == "immutable producer commit and tree are required"@
+    } else {
+        match out {
+            Ok(r) => open.ensures((),Ok::<R,String>(r))
+                && exists|line:Vec<u8>| #[trigger] query.ensures((&r,),Ok::<Vec<u8>,String>(line))
+                    && line@ == tree@.push(10u8),
+            Err(e) => open.ensures((),Err::<R,String>(e))
+                || exists|r:R| #[trigger] open.ensures((),Ok::<R,String>(r))
+                    && (query.ensures((&r,),Err::<Vec<u8>,String>(e))
+                    || (e@ == "immutable producer tree differs"@ &&
+                        exists|line:Vec<u8>| #[trigger] query.ensures((&r,),Ok::<Vec<u8>,String>(line))
+                            && line@ != tree@.push(10u8))),
+        }
+    },
+{
+    if !immutable_producer(commit,tree) {
+        return Err("immutable producer commit and tree are required".to_string());
+    }
+    let reader = open()?;
+    let observed = query(&reader)?;
+    if !exact_tree(observed.as_slice(),tree) {
+        return Err("immutable producer tree differs".to_string());
+    }
+    Ok(reader)
+}
+
+pub fn tree_record(listing:&[u8]) -> (out:Result<&[u8],&'static str>)
+    ensures if listing.len() > 0 && listing[listing.len()-1] == 0 {
+        out.is_ok() && out->Ok_0@ == listing@.take(listing.len()-1)
+    } else { out.is_err() && out->Err_0@ == "missing immutable producer file"@ },
+{
+    if listing.len() == 0 || listing[listing.len()-1] != 0 {
+        return Err("missing immutable producer file");
+    }
+    Ok(listing.split_at(listing.len()-1).0)
+}
+
+pub fn read_blob<'a,F:FnOnce(&'a str)->Result<Vec<u8>,String>>(
+    fields:&[&'a str], name:&str, declared:&str, read:F,
+) -> (out:Result<Vec<u8>,String>)
+    requires forall|s:&'a str| read.requires((s,)),
+    ensures if fields.len() == 3 && (fields[0]@ == "100644"@ || fields[0]@ == "100755"@)
+        && fields[1]@ == "blob"@ && name@ == declared@
+        && artifact_identity::oid(vstd::utf8::encode_utf8(fields[2]@)) {
+        read.ensures((fields[2],),out)
+    } else { out.is_err() &&
+        out->Err_0@ == "immutable producer input is not a regular file: "@ + declared@ },
+{
+    let Some(blob) = regular_blob(fields,name,declared) else {
+        let mut message = "immutable producer input is not a regular file: ".to_string();
+        message.push_str(declared);
+        return Err(message);
+    };
+    read(blob)
+}
+
+pub fn source_commit<'a,F:FnOnce(&'a str)->Result<bool,String>>(
+    identity:Option<(&'a str,&str)>, matches:F,
+) -> (out:Result<String,String>)
+    requires forall|s:&'a str| matches.requires((s,)),
+    ensures match identity {
+        None => out.is_err() && out->Err_0@ == "missing source root/commit"@,
+        Some((root,commit)) => match out {
+            Ok(c) => c@ == commit@ && matches.ensures((root,),Ok::<bool,String>(true)),
+            Err(e) => matches.ensures((root,),Err::<bool,String>(e))
+                || (matches.ensures((root,),Ok::<bool,String>(false))
+                    && e@ == "host root is not the Git source root"@),
+        },
+    },
+{
+    let Some((root,commit)) = identity else { return Err("missing source root/commit".to_string()); };
+    if !matches(root)? { return Err("host root is not the Git source root".to_string()); }
+    Ok(commit.to_string())
+}
+
+pub fn dirty_status(status:String) -> (dirty:bool)
+    ensures dirty == (status@.len() > 0),
+{ !status.is_empty() }
+
 pub fn exact_tree(line: &[u8], tree: &[u8]) -> (matches: bool)
     ensures matches == (line@ == tree@.push(10u8)),
 {
@@ -124,33 +210,31 @@ pub struct Committed<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Committed<'a> {
-    // verus-boundary 27bd9d855440f4109def8832814457628ca19b1ad8c5d4f130b77b8ea60da852 Resolve the native Git path and pass rev-parse bytes to immutable_producer and exact_tree.
+    // verus-boundary 2a86dea4d0ca2a2a9204fa14131a3caf68a8f26277e31080c11a4a853a8e616a Resolve the native Git executable and supply the rev-parse observation to committed_reader.
     pub fn new(
         root: &'a Path,
         environment: &'a Environment,
         commit: &str,
         tree: &str,
     ) -> Result<Self, String> {
-        if !crate::verified_bindings::immutable_producer(commit.as_bytes(), tree.as_bytes()) {
-            return Err("immutable producer commit and tree are required".into());
-        }
-        let search = environment
-            .get(OsStr::new("PATH"))
-            .map(|value| value.to_str().ok_or("non UTF-8 PATH"))
-            .transpose()?;
-        let git = resolve_program(root, "git", search)?;
-        let reader = Self {
-            root,
-            environment,
-            git,
-            commit: commit.into(),
-            tree: tree.into(),
-        };
-        let observed = reader.query(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])?;
-        if !exact_tree(&observed, tree.as_bytes()) {
-            return Err("immutable producer tree differs".into());
-        }
-        Ok(reader)
+        committed_reader(
+            commit.as_bytes(),
+            tree.as_bytes(),
+            || {
+                let search = environment
+                    .get(OsStr::new("PATH"))
+                    .map(|value| value.to_str().ok_or("non UTF-8 PATH"))
+                    .transpose()?;
+                Ok(Self {
+                    root,
+                    environment,
+                    git: resolve_program(root, "git", search)?,
+                    commit: commit.into(),
+                    tree: tree.into(),
+                })
+            },
+            |reader| reader.query(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")]),
+        )
     }
 
     // verus-boundary dcd1a307fc53e139b2dd6e3236b4b6dc1e8356f54b082c4f0fd63f8c69652d49 Execute literal Git reads in the sanitized environment, mapping output_bytes into OS diagnostics.
@@ -186,29 +270,28 @@ impl<'a> Committed<'a> {
         fixed_observation(self.commit.clone(), self.tree.clone())
     }
 
-    // verus-boundary d858e69ac4a634f6624559f3201e77bed89efa7421f7fe1637da96f3ee8013c3 Decode the NUL-terminated ls-tree entry for host_path and regular_blob before reading its Git blob.
+    // verus-boundary 078e81adc11215e7b5327c8ee6119e6edddfce5b90f355a425aabf31fbdaf6d5 Query ls-tree via declared_path and decode the tree_record fields for read_blob before invoking cat-file.
     pub fn read(&self, declared: &str) -> Result<Vec<u8>, String> {
-        if !crate::verified_bindings::host_path(declared.as_bytes(), b"") {
-            return Err(format!("invalid immutable producer path: {declared}"));
-        }
-        // 核固定 Git 对象的文件类型；当前工作树的删除、改写或符号链接不参与原件读取。
-        let listing = self.query(&["ls-tree", "-z", &self.commit, "--", declared])?;
-        let record = listing
-            .strip_suffix(&[0])
-            .ok_or("missing immutable producer file")?;
+        let listing = crate::profile::declared_path(
+            declared.as_bytes(),
+            b"",
+            || self.query(&["ls-tree", "-z", &self.commit, "--", declared]),
+            || format!("invalid immutable producer path: {declared}"),
+        )?;
+        let record = tree_record(&listing)?;
         let record = std::str::from_utf8(record).map_err(|error| error.to_string())?;
         let (metadata, name) = record
             .split_once('\t')
             .ok_or("invalid immutable producer file record")?;
         let fields: Vec<_> = metadata.split_ascii_whitespace().collect();
-        let blob = regular_blob(&fields, name, declared)
-            .ok_or_else(|| format!("immutable producer input is not a regular file: {declared}"))?;
-        self.query(&["cat-file", "blob", blob])
+        read_blob(&fields, name, declared, |blob| {
+            self.query(&["cat-file", "blob", blob])
+        })
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 60e3046a47703fc5ba3482c392b3d498e747a97cd15d2cefed84c4775ccb5ed5 Observe canonical root and Git output through callbacks to observe_source.
+// verus-boundary a1616f4815eb51bcd3bda72885623b200111434abba2f2fe52da006b85127b79 Supply canonical path equality and Git output to source_commit, dirty_status and observe_source.
 pub fn observe(root: &Path, environment: &Environment) -> SourceObservation {
     let resolve = || -> Result<PathBuf, String> {
         let path = environment
@@ -238,13 +321,11 @@ pub fn observe(root: &Path, environment: &Environment) -> SourceObservation {
     };
     let identity = (|| -> Result<String, String> {
         let identity = read(&["rev-parse", "--show-toplevel", "--verify", "HEAD"])?;
-        let (source_root, commit) = identity
-            .rsplit_once('\n')
-            .ok_or("missing source root/commit")?;
-        if std::fs::canonicalize(source_root).map_err(|error| error.to_string())? != root {
-            return Err("host root is not the Git source root".into());
-        }
-        Ok(commit.into())
+        source_commit(identity.rsplit_once('\n'), |source_root| {
+            std::fs::canonicalize(source_root)
+                .map(|canonical| canonical == root)
+                .map_err(|error| error.to_string())
+        })
     })();
     observe_source(
         identity,
@@ -256,7 +337,7 @@ pub fn observe(root: &Path, environment: &Environment) -> SourceObservation {
                 "--untracked-files=normal",
                 "--ignore-submodules=none",
             ])
-            .map(|status| !status.is_empty())
+            .map(dirty_status)
         },
         || read(&["rev-parse", "--verify", "HEAD"]),
     )
