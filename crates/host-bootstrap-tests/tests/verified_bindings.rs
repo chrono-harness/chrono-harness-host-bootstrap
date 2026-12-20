@@ -2266,3 +2266,78 @@ fn protected_install_requires_local_or_shared_identity_and_same_content() {
         "unreadable"
     );
 }
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn sdk_installation_stops_at_the_failed_probe_or_installer() {
+    use chrono_host_bootstrap::environment::{SetupError, installed, prepare_sdk};
+    assert_eq!(
+        prepare_sdk(Err(4), || panic!(), || panic!(), || panic!()),
+        Err(4)
+    );
+    assert_eq!(
+        prepare_sdk(Ok(false), || Err(7), || panic!(), || panic!()),
+        Err(7)
+    );
+    assert_eq!(
+        prepare_sdk(Ok(true), || panic!(), || Err(8), || panic!()),
+        Err(8)
+    );
+    assert_eq!(
+        prepare_sdk(Ok(false), || Ok(()), || Ok(false), || Err(9)),
+        Err(9)
+    );
+    assert_eq!(
+        prepare_sdk(Ok(true), || panic!(), || Ok(true), || panic!()),
+        Ok::<_, u8>(())
+    );
+    assert!(matches!(
+        installed(false, 13),
+        Err(SetupError::Installer(13))
+    ));
+    assert!(installed(true, 0).is_ok());
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn cli_refuses_a_zero_failure_status_or_a_different_diagnostic_exit() {
+    use chrono_host_bootstrap::{
+        construction::{BuildFailure, cli_result, diagnostic_exit},
+        environment::Failure,
+    };
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(cli_result(Ok(())), (0, None));
+    for (code, wanted) in [
+        (None, 1),
+        (Some(-9), 1),
+        (Some(0), 1),
+        (Some(2), 2),
+        (Some(255), 255),
+        (Some(256), 1),
+    ] {
+        assert_eq!(
+            cli_result(Err(BuildFailure {
+                message: "error".into(),
+                exit_code: code
+            })),
+            (wanted, Some("error".into()))
+        );
+    }
+    let selection = BuildFailure::from(Failure::from("bad config"));
+    assert_eq!(
+        (selection.message, selection.exit_code),
+        ("bad config".to_string(), None)
+    );
+    for (status, code) in [(7 << 8, 7), (9, -9)] {
+        let installer = Failure::Installer(std::process::ExitStatus::from_raw(status));
+        let text = installer.to_string();
+        let result = BuildFailure::from(installer);
+        assert_eq!((result.message, result.exit_code), (text, Some(code)));
+    }
+    assert_eq!(diagnostic_exit(Err(1), Some(0), |_| panic!()), Err(1));
+    assert_eq!(
+        diagnostic_exit(Ok(2), Some(2), |_| panic!()),
+        Ok::<_, u8>(2)
+    );
+    assert_eq!(diagnostic_exit(Ok(0), None, |wanted| wanted), Err(0));
+    assert_eq!(diagnostic_exit(Ok(5), Some(0), |wanted| wanted), Err(5));
+}
