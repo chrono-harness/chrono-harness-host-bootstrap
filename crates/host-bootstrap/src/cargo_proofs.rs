@@ -8,6 +8,104 @@ use crate::verified_bindings::{artifact_identity::equal_text, valid_ascii_compon
 use vstd::prelude::*;
 
 verus! {
+pub fn proof_process<S:FnOnce()->Result<bool,String>,T:FnOnce()->Result<bool,String>>(
+    record:bool,original:bool,stdout:bool,stderr:bool,stream:S,tool:T)->(out:Result<(),String>)
+    requires stream.requires(()),tool.requires(()),
+    ensures out.is_ok() ==> record && original && stdout && stderr &&
+        stream.ensures((),Ok::<bool,String>(true)) && tool.ensures((),Ok::<bool,String>(true)),
+        out.is_err() ==> (out->Err_0@=="Cargo proof process identity differs"@ &&
+            (!record || !original || !stdout || !stderr || stream.ensures((),Ok::<bool,String>(false)) ||
+                tool.ensures((),Ok::<bool,String>(false)))) ||
+            stream.ensures((),Err::<bool,String>(out->Err_0)) ||
+            (stream.ensures((),Ok::<bool,String>(true)) && tool.ensures((),Err::<bool,String>(out->Err_0))),
+{
+    if !record || !original || !stdout || !stderr || !stream()? || !tool()? {
+        return Err("Cargo proof process identity differs".to_string());
+    }
+    Ok(())
+}
+
+pub fn archive_artifact(dependency_path:bool,artifact_path:bool,dependency:bool,artifact:bool,length:u64)
+    -> (out:Result<(),&'static str>)
+    ensures out==if dependency_path && artifact_path && dependency && artifact && length!=0 {Ok(())}
+        else {Err("Cargo archive compiler artifact or dependency differs")},
+{
+    if !dependency_path || !artifact_path || !dependency || !artifact || length==0 {
+        return Err("Cargo archive compiler artifact or dependency differs");
+    }
+    Ok(())
+}
+
+
+pub fn dependency_summary(accepted:bool,count:&[u8]) -> (valid:bool)
+    ensures valid==(accepted && count.len()>0 && forall|i:int| 0<=i<count.len() ==> 48<=(#[trigger] count@[i])<=57),
+{
+    if !accepted || count.len()==0 {return false;}
+    let mut i=0;
+    while i<count.len()
+        invariant i<=count.len(),forall|j:int| 0<=j<i ==> 48<=(#[trigger] count@[j])<=57,
+        decreases count.len()-i,
+    {
+        if count[i]<48 || count[i]>57 {return false;}
+        i+=1;
+    }
+    true
+}
+
+pub fn bind_pending<'a>(pending:&mut Option<&'a str>,selected:bool,accepted:bool)
+    -> (bound:Result<Option<&'a str>,bool>)
+    ensures if !accepted {bound==Err(false) && *final(pending)==*old(pending)}
+        else if !selected {bound==Ok(None) && *final(pending)==*old(pending)}
+        else {*final(pending)==None && match *old(pending) {
+            Some(raw)=>bound==Ok(Some(raw)),
+            None=>bound==Err(true),
+        }},
+{
+    if !accepted {return Err(false);}
+    if !selected {return Ok(None);}
+    match pending.take(){Some(raw)=>Ok(Some(raw)),None=>Err(true)}
+}
+
+pub fn proof_target(kinds:&Vec<String>,types:&Vec<String>) -> (out:Result<bool,()>)
+    ensures out==if kinds.len()==1 && (kinds@[0]@=="lib"@ || kinds@[0]@=="example"@) {
+        if types.len()==1 && types@[0]@=="lib"@ {Ok(true)} else {Err(())}
+    } else {Ok(false)},
+{
+    if kinds.len()!=1 || (!equal_text(kinds[0].as_str(),"lib") && !equal_text(kinds[0].as_str(),"example")) {
+        return Ok(false);
+    }
+    if types.len()!=1 || !equal_text(types[0].as_str(),"lib") {return Err(());}
+    Ok(true)
+}
+
+pub fn checked_parent(popped:bool)->(out:Result<(),&'static str>)
+    ensures out==if popped {Ok(())} else {Err("compiler source path escapes its root")},
+{
+    if popped {Ok(())} else {Err("compiler source path escapes its root")}
+}
+
+pub fn archive_invocation(invocation:bool,reused:bool,stdout:bool,tool:Option<&str>,expected:&str)
+    -> (out:Result<(),&'static str>)
+    ensures out==if invocation && !reused && stdout && tool.is_some() && tool.unwrap()@==expected@ {Ok(())}
+        else {Err("Cargo archive invocation differs")},
+{
+    if invocation && !reused && stdout {
+        if let Some(id)=tool {
+            if equal_text(id,expected) {return Ok(());}
+        }
+    }
+    Err("Cargo archive invocation differs")
+}
+
+pub fn collected_output<F:FnOnce()->Result<String,String>>(include:bool,report_text:&str,encode:F)
+    -> (out:Result<String,String>)
+    requires encode.requires(()),
+    ensures if include {encode.ensures((),out)} else {out.is_ok() && out->Ok_0@==report_text@},
+{
+    if include {encode()} else {Ok(report_text.to_string())}
+}
+
+
 /// Cargo creates a proof operation under the caller's canonical host directory.
 pub fn operation_directory(inside_host: bool, operation: &[u8]) -> (accepted: bool)
     ensures accepted == (inside_host && ascii_component(operation@)),
@@ -225,6 +323,7 @@ fn io_error(error: io::Error) -> String {
 /// Cargo supplies the package ID and target. With --jobs 1 the verifier's raw
 /// object precedes its own library artifact. No work is launched by the reader.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f0a88dec375bfed18f1ee28fcc5bfebfa74d138ab3eebbd3274f2db0caf85cd1 Decode raw Cargo and verifier JSON and bind exact slices with SerialProofs, dependency_summary and bind_pending.
 fn collect_records<'a>(
     mut bytes: &'a [u8],
     libraries: &'a BTreeMap<String, Library>,
@@ -246,10 +345,7 @@ fn collect_records<'a>(
             let count = line
                 .strip_suffix(b" verified, 0 errors")
                 .ok_or("invalid dependency summary")?;
-            if !state.accept(SerialEvent::Note)
-                || count.is_empty()
-                || !count.iter().all(u8::is_ascii_digit)
-            {
+            if !dependency_summary(state.accept(SerialEvent::Note), count) {
                 return Err("unexpected dependency summary".into());
             }
             bytes = remaining;
@@ -290,19 +386,23 @@ fn collect_records<'a>(
                     )
                 });
                 let selected = requested.as_ref().map(|(i, _)| *i);
-                if !state.accept(SerialEvent::Artifact {
+                let accepted = state.accept(SerialEvent::Artifact {
                     selected,
                     fresh: artifact.fresh,
-                }) {
-                    return Err(format!(
-                        "unbound Cargo result for {} in {}",
-                        artifact.target.name, artifact.package_id
-                    ));
-                }
-                if let Some((_, (name, library))) = requested {
-                    let proof = pending
-                        .take()
-                        .ok_or_else(|| format!("missing verifier report for {name}"))?;
+                });
+                let proof = bind_pending(&mut pending, selected.is_some(), accepted).map_err(
+                    |missing| {
+                        if let (true, Some((_, (name, _)))) = (missing, requested) {
+                            format!("missing verifier report for {name}")
+                        } else {
+                            format!(
+                                "unbound Cargo result for {} in {}",
+                                artifact.target.name, artifact.package_id
+                            )
+                        }
+                    },
+                )?;
+                if let (Some((_, (name, library))), Some(proof)) = (requested, proof) {
                     results.insert(
                         name.clone(),
                         Original {
@@ -525,6 +625,7 @@ impl Build {
             .collect()
     }
 
+    // verus-boundary 32559b56640a63de274857b6f93f44023a725e1e9d50036c22e05bb70eba2053 Read Cargo metadata and execute cargo-verus for proof_target selections, collecting serial records and writing the native receipt.
     pub fn run(&self, packages: &[String], environment: &Environment) -> Result<(), String> {
         let method = self.method(packages)?;
         fs::create_dir(&self.directory).map_err(io_error)?;
@@ -557,18 +658,12 @@ impl Build {
             }
             let count = inventory.len();
             for target in &package.targets {
-                let [kind] = target.kind.as_slice() else {
-                    continue;
-                };
-                if !matches!(kind.as_str(), "lib" | "example") {
+                if !proof_target(&target.kind, &target.crate_types).map_err(|()| {
+                    format!("expected library crate-type for {name}/{}", target.name)
+                })? {
                     continue;
                 }
-                if target.crate_types != ["lib"] {
-                    return Err(format!(
-                        "expected library crate-type for {name}/{}",
-                        target.name
-                    ));
-                }
+                let kind = &target.kind[0];
                 let key = format!("{name}/{kind}/{}", target.name);
                 let lib = Library {
                     package: name.clone(),
@@ -645,6 +740,7 @@ impl Build {
         self.collect_output(package, contract, manifest, sources, true)
     }
 
+    // verus-boundary f600c9f05380d1e6a3bbb90c3647c1a0a07b2863fbda38915c7d0a3a054f6e09 Read native receipt, files and paths, passing invocation and stream evidence to proof_process, proof_rows and collected_output.
     fn collect_output(
         &self,
         package: &str,
@@ -667,26 +763,27 @@ impl Build {
         argv.extend(method.argv);
         let stdout = self.directory.join("0.stdout");
         let stderr = self.directory.join("0.stderr");
-        if !operation_record_matches(
-            &process.tool,
-            "cargo-verus",
-            &process.argv,
-            &argv,
-            &process.cwd,
-            self.root.to_str().ok_or("host path must be UTF-8")?,
-            process.pid,
-            process.exit_code,
-        ) || !crate::owner_proof::original_for(
-            &process.operation,
-            &self.operation,
-            process.reused_from.is_some(),
-        ) || self.root.join(&process.stdout.path) != stdout
-            || self.root.join(&process.stderr.path) != stderr
-            || file_identity(&stderr)? != (process.stderr.sha256.clone(), process.stderr.size)
-            || file_identity(&self.tool)?.0 != process.executable_sha256
-        {
-            return Err("Cargo proof process identity differs".into());
-        }
+        proof_process(
+            operation_record_matches(
+                &process.tool,
+                "cargo-verus",
+                &process.argv,
+                &argv,
+                &process.cwd,
+                self.root.to_str().ok_or("host path must be UTF-8")?,
+                process.pid,
+                process.exit_code,
+            ),
+            crate::owner_proof::original_for(
+                &process.operation,
+                &self.operation,
+                process.reused_from.is_some(),
+            ),
+            self.root.join(&process.stdout.path) == stdout,
+            self.root.join(&process.stderr.path) == stderr,
+            || Ok(file_identity(&stderr)? == (process.stderr.sha256.clone(), process.stderr.size)),
+            || Ok(file_identity(&self.tool)?.0 == process.executable_sha256),
+        )?;
         let raw = bounded(&stdout)?;
         if (crate::files::sha256(&raw), raw.len() as u64)
             != (process.stdout.sha256.clone(), process.stdout.size)
@@ -740,15 +837,13 @@ impl Build {
             &required,
             SourcePaths::Resolved,
         )?;
-        if !include_original {
-            return Ok(original.proof.into());
-        }
-        // Collection has already checked the raw serial Cargo stream, target, files,
-        // and compiler checksums. Export those same observations before scratch expires.
-        let library = &receipt.inventory[name];
-        let artifact = &outputs[0];
-        let (artifact_sha256, artifact_length) = &receipt.files[artifact];
-        serde_json::to_string(&serde_json::json!({
+        collected_output(include_original, original.proof, || {
+            // Collection has already checked the raw serial Cargo stream, target, files,
+            // and compiler checksums. Export those same observations before scratch expires.
+            let library = &receipt.inventory[name];
+            let artifact = &outputs[0];
+            let (artifact_sha256, artifact_length) = &receipt.files[artifact];
+            serde_json::to_string(&serde_json::json!({
             "schema": "chrono-cargo-verus-root/v1",
             "workspace": self.manifest,
             "receipt": {"path":receipt_path,"sha256":crate::files::sha256(&receipt_bytes),"length":receipt_bytes.len()},
@@ -758,6 +853,7 @@ impl Build {
             "report_sha256": crate::files::sha256(original.proof.as_bytes()),
         }))
         .map_err(|error| error.to_string())
+        })
     }
 }
 /// Read a root from the same completed serial stream and verify the archived compiler bytes.
@@ -811,14 +907,13 @@ struct ArtifactIdentity {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f07a9ac6394c28432aa0407d2503781954474da9c558bdee7ac6ee62109a0403 Use native path components and pass each parent pop to checked_parent.
 fn lexical(path: &Path) -> Result<PathBuf, String> {
     let mut result = PathBuf::new();
     for part in path.components() {
         match part {
             std::path::Component::ParentDir => {
-                if !result.pop() {
-                    return Err("compiler source path escapes its root".into());
-                }
+                checked_parent(result.pop())?;
             }
             std::path::Component::CurDir => {}
             component => result.push(component),
@@ -829,6 +924,7 @@ fn lexical(path: &Path) -> Result<PathBuf, String> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Replay {
+    // verus-boundary c278a768b469962d2b616ce30bae9313a531086955aa7fc143f26eb8efcba94c Read archived path and checksum fields and apply archive_invocation, archive_artifact, archive_source_matches and successful_proofs.
     pub fn validate(
         &self,
         check: impl FnOnce(&OutputContract, &[&str]) -> Result<Vec<Option<bool>>, String>,
@@ -856,22 +952,25 @@ impl Replay {
         };
         let mut argv = vec![tool.clone()];
         argv.extend(build.method(&self.receipt.packages)?.argv);
-        if !operation_record_matches(
-            &process.tool,
-            "cargo-verus",
-            &process.argv,
-            &argv,
-            &process.cwd,
-            &process.cwd,
-            process.pid,
-            process.exit_code,
-        ) || process.reused_from.is_some()
-            || stdout != directory.join("0.stdout")
-            || self.receipt.files.get(Path::new(tool)).map(|id| &id.0)
-                != Some(&process.executable_sha256)
-        {
-            return Err("Cargo archive invocation differs".into());
-        }
+        archive_invocation(
+            operation_record_matches(
+                &process.tool,
+                "cargo-verus",
+                &process.argv,
+                &argv,
+                &process.cwd,
+                &process.cwd,
+                process.pid,
+                process.exit_code,
+            ),
+            process.reused_from.is_some(),
+            stdout == directory.join("0.stdout"),
+            self.receipt
+                .files
+                .get(Path::new(tool))
+                .map(|id| id.0.as_str()),
+            &process.executable_sha256,
+        )?;
         let originals = collect_records(self.stdout.as_bytes(), &self.receipt.inventory)?;
         let mut seen = BTreeSet::new();
         let mut reports = Vec::new();
@@ -903,19 +1002,18 @@ impl Replay {
             }
             reports.push(original.proof);
             let (dep, files) = build.output_paths(original)?;
-            if dep != row.dep_info.path
-                || files[0] != row.artifact.path
-                || self.receipt.files.get(&dep)
-                    != Some(&(
+            archive_artifact(
+                dep == row.dep_info.path,
+                files[0] == row.artifact.path,
+                self.receipt.files.get(&dep)
+                    == Some(&(
                         crate::files::sha256(row.dep_info.original.as_bytes()),
                         row.dep_info.original.len() as u64,
-                    ))
-                || self.receipt.files.get(&files[0])
-                    != Some(&(row.artifact.sha256.clone(), row.artifact.length))
-                || row.artifact.length == 0
-            {
-                return Err("Cargo archive compiler artifact or dependency differs".into());
-            }
+                    )),
+                self.receipt.files.get(&files[0])
+                    == Some(&(row.artifact.sha256.clone(), row.artifact.length)),
+                row.artifact.length,
+            )?;
             let mut used = BTreeSet::new();
             let base = cwd.join(workspace);
             let base = base.parent().ok_or("workspace manifest parent missing")?;

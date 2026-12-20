@@ -1122,3 +1122,52 @@ fn startup_rejects_foreign_manifests_and_missing_producer_exit() {
         assert_eq!(error.message, "producer");
     }
 }
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn cargo_records_keep_the_exact_pending_proof_and_invocation() {
+    use chrono_host_bootstrap::cargo_proofs::*;
+    assert!(dependency_summary(true, b"123"));
+    assert!(!dependency_summary(true, b""));
+    assert!(!dependency_summary(true, b"1a"));
+    assert!(!dependency_summary(false, b"2"));
+    let mut pending = Some("root");
+    assert_eq!(bind_pending(&mut pending, true, false), Err(false));
+    assert_eq!(bind_pending(&mut pending, false, true), Ok(None));
+    assert_eq!(bind_pending(&mut pending, true, true), Ok(Some("root")));
+    assert_eq!(bind_pending(&mut pending, true, true), Err(true));
+    assert!(proof_target(&vec!["lib".into()], &vec!["bin".into()]).is_err());
+    assert_eq!(
+        proof_target(&vec!["example".into()], &vec!["lib".into()]),
+        Ok(true)
+    );
+    assert_eq!(proof_target(&vec!["bin".into()], &vec![]), Ok(false));
+    assert!(checked_parent(false).is_err());
+    assert!(archive_invocation(true, false, true, Some("a"), "a").is_ok());
+    assert!(archive_invocation(true, true, true, Some("a"), "a").is_err());
+    assert!(archive_invocation(true, false, true, None, "a").is_err());
+    assert!(archive_invocation(true, false, true, Some("b"), "a").is_err());
+    assert_eq!(
+        collected_output(false, "proof", || panic!()),
+        Ok("proof".into())
+    );
+    assert_eq!(
+        collected_output(true, "proof", || Err("encode".into())),
+        Err("encode".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn cargo_collection_failures_stop_before_later_identity_reads() {
+    use chrono_host_bootstrap::cargo_proofs::*;
+    assert!(proof_process(true, false, true, true, || panic!(), || panic!()).is_err());
+    assert_eq!(
+        proof_process(true, true, true, true, || Err("stream".into()), || panic!()),
+        Err("stream".into())
+    );
+    assert!(proof_process(true, true, true, true, || Ok(false), || panic!()).is_err());
+    assert!(proof_process(true, true, true, true, || Ok(true), || Ok(false)).is_err());
+    assert!(archive_artifact(true, true, true, true, 0).is_err());
+    assert!(archive_artifact(true, true, false, true, 4).is_err());
+    assert!(archive_artifact(true, true, true, true, 4).is_ok());
+}
