@@ -51,7 +51,7 @@ pub fn with_log<T,F:FnOnce()->T>(ready:bool,run:F) -> (out:Result<T,&'static str
     ensures if ready {out.is_ok() && run.ensures((),out->Ok_0)}
         else {out==Err("chrono-diagnostics did not open the CLI log")},
 {
-    if !ready {return Err("chrono-diagnostics did not open the CLI log");}
+    if ready {return Err("chrono-diagnostics did not open the CLI log");}
     Ok(run())
 }
 
