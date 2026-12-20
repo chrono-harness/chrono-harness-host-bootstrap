@@ -3,6 +3,75 @@ use super::artifact_identity::equal_bytes;
 use vstd::prelude::*;
 
 verus! {
+pub fn valid_packages<F:Fn(usize)->bool>(count:Option<usize>,validate:F) -> (ok:bool)
+    requires forall|i:usize| count.is_some() && i<count.unwrap() ==> validate.requires((i,)),
+    ensures ok ==> count.is_some() && forall|j:usize| j<count.unwrap() ==> validate.ensures((j,),true),
+        !ok && count.is_some() ==> exists|i:usize| i<count.unwrap() && #[trigger] validate.ensures((i,),false)
+            && forall|j:usize| j<i ==> validate.ensures((j,),true),
+{
+    let Some(n)=count else {return false;};
+    let mut i=0;
+    while i<n
+        invariant count==Some(n), i<=n, forall|j:usize| j<n ==> validate.requires((j,)),
+            forall|j:usize| j<i ==> validate.ensures((j,),true),
+        decreases n-i,
+    {
+        if !validate(i) { return false; }
+        i+=1;
+    }
+    true
+}
+
+pub fn metadata_status<F:FnOnce()->Result<bool,u8>>(status:u8,inspect:F) -> (out:Result<bool,u8>)
+    requires inspect.requires(()),
+    ensures status!=0 ==> out==Err(status), status==0 ==> inspect.ensures((),out),
+{
+    if status!=0 { return Err(status); }
+    inspect()
+}
+
+pub fn selection_output<T>(result:Result<(bool,T),u8>) -> (out:Option<T>)
+    ensures out==match result { Ok((true,t))=>Some(t),_=>None },
+{
+    match result { Ok((true,t))=>Some(t),_=>None }
+}
+
+pub fn signal_if_empty(signal:i32,interrupt:i32) -> (only_empty:bool)
+    ensures only_empty == (signal==interrupt),
+{ signal==interrupt }
+
+pub fn install_signal<T,E,F:FnOnce()->Result<T,E>>(ignored:bool,set:F) -> (out:Result<Option<T>,E>)
+    requires set.requires(()),
+    ensures match out {
+        Ok(None)=>ignored,
+        Ok(Some(saved))=>!ignored && set.ensures((),Ok::<T,E>(saved)),
+        Err(e)=>!ignored && set.ensures((),Err::<T,E>(e)),
+    },
+{
+    if ignored { return Ok(None); }
+    Ok(Some(set()?))
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum PipelineMember<T> { Signal(T),Done,Exit(u8) }
+
+pub fn member<T>(signal:Option<T>,success:bool,code:u8) -> (out:PipelineMember<T>)
+    ensures out == match signal { Some(s)=>PipelineMember::Signal(s),
+        None=>if success {PipelineMember::Done} else {PipelineMember::Exit(code)} },
+{
+    if let Some(s)=signal { return PipelineMember::Signal(s); }
+    if success { PipelineMember::Done } else { PipelineMember::Exit(code) }
+}
+
+pub fn before_effect<F:FnOnce()->u8>(pending:i32,effect:F) -> (code:u8)
+    requires effect.requires(()),
+    ensures pending==0 ==> effect.ensures((),code),
+        pending!=0 ==> code!=0, 1<=pending<=127 ==> code as int==128+pending as int,
+{
+    if pending!=0 { return stop_after_wait(0,pending); }
+    effect()
+}
+
 #[derive(Debug,PartialEq,Eq)]
 pub enum NativePlan<R,B> { Registration(R), Candidate(B), Dependencies(bool), Direct(bool) }
 
@@ -586,8 +655,9 @@ pub mod command {
     // of --native. Never run cleanup, allocate or print inside the handler.
     static PENDING: AtomicI32 = AtomicI32::new(0);
 
+    // verus-boundary acd76c50a6fc0d19e120b9b218fe519ef18d517684df9ee562b0e69ad85b289b Update the native pending signal atomic with compare_exchange or store per signal_if_empty.
     extern "C" fn remember(signal: i32) {
-        if signal == libc::SIGINT {
+        if super::signal_if_empty(signal, libc::SIGINT) {
             let _ = PENDING.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
         } else {
             PENDING.store(signal, Ordering::Relaxed);
@@ -597,6 +667,7 @@ pub mod command {
     struct Signals(Vec<(i32, libc::sigaction)>);
 
     impl Signals {
+        // verus-boundary b1dcfbe87b0ab5a9f85a434eed29fb1a5192b1829f6108f4cd6e582522b0ad3f Inspect and install Unix sigaction dispositions via install_signal while retaining original handlers for Drop.
         fn install() -> io::Result<Self> {
             let mut saved = Self(Vec::new());
             for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
@@ -607,17 +678,20 @@ pub mod command {
                     if libc::sigaction(signal, std::ptr::null(), &mut old) != 0 {
                         return Err(io::Error::last_os_error());
                     }
-                    if old.sa_sigaction == libc::SIG_IGN {
-                        continue;
+                    let installed =
+                        super::install_signal(old.sa_sigaction == libc::SIG_IGN, || {
+                            let mut handler = std::mem::zeroed::<libc::sigaction>();
+                            handler.sa_sigaction = remember as *const () as libc::sighandler_t;
+                            handler.sa_flags = libc::SA_RESTART;
+                            libc::sigemptyset(&mut handler.sa_mask);
+                            if libc::sigaction(signal, &handler, std::ptr::null_mut()) != 0 {
+                                return Err(io::Error::last_os_error());
+                            }
+                            Ok(old)
+                        })?;
+                    if let Some(previous) = installed {
+                        saved.0.push((signal, previous));
                     }
-                    let mut handler = std::mem::zeroed::<libc::sigaction>();
-                    handler.sa_sigaction = remember as *const () as libc::sighandler_t;
-                    handler.sa_flags = libc::SA_RESTART;
-                    libc::sigemptyset(&mut handler.sa_mask);
-                    if libc::sigaction(signal, &handler, std::ptr::null_mut()) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    saved.0.push((signal, old));
                 }
             }
             Ok(saved)
@@ -827,6 +901,7 @@ pub mod command {
 
     // Bash 3 prints the source command (including unexpanded variables)
     // and both members of an interrupted foreground pipeline.
+    // verus-boundary d6c91ab4a3f99218135ed8bdd4a573e75c8c2d7e006a35eede47ff4fc0fc40cd Render the native diagnostic string with each declared OS path in source order.
     fn source_check(recipe: &Recipe) -> String {
         let mut text = r#"chrono-host-bootstrap check-compiler-sources native "$stem""#.to_owned();
         for path in &recipe.sources {
@@ -843,11 +918,14 @@ pub mod command {
             .map(|name| (name, signal))
     }
 
+    // verus-boundary 13a3426ffa29d95d3188ad723dd9256f3f9df0fde7bb2cf529c49fa1ba658c9a Format native PID, signal name and shell status selected by member as a Bash pipeline diagnostic.
     fn pipeline_member(pid: u32, status: ExitStatus) -> String {
-        let label = match signal_name(status) {
-            Some((name, sig)) => format!("{name}: {sig}"),
-            None if status.success() => "Done".to_string(),
-            None => format!("Exit {}", status_code(status)),
+        use super::PipelineMember::*;
+        let label = match super::member(signal_name(status), status.success(), status_code(status))
+        {
+            Signal((name, sig)) => format!("{name}: {sig}"),
+            Done => "Done".to_string(),
+            Exit(code) => format!("Exit {code}"),
         };
         format!("{pid:5} {label:23}")
     }
@@ -982,6 +1060,7 @@ pub mod command {
         env::var_os(name).filter(|v| !v.is_empty())
     }
 
+    // verus-boundary a4f1f5f40f52151e5d626f34144166722a42fabf25875728519979634747da10 Print the native E_VERUS_COVERAGE diagnostic and return shell failure.
     fn coverage(message: &str) -> u8 {
         eprintln!("E_VERUS_COVERAGE: {message}");
         1
@@ -1069,6 +1148,7 @@ pub mod command {
             command
         }
 
+        // verus-boundary c66e4eb54022948a360875693a1fa0ce2b87008cda20b8f496403cc89f1aa377 Supply Cargo exit, decoded package list, paths and case folds to metadata_status, valid_packages, local_manifest and remote_source.
         fn metadata(&self, testing: bool) -> u8 {
             let policy = self.recipe.dependencies.as_ref().unwrap();
             let manifest = if testing {
@@ -1093,41 +1173,42 @@ pub mod command {
                     .args(["--format-version", "1"])
                     .stdout(output),
             );
-            if status != 0 {
-                return status;
-            }
-            let cwd = match env::current_dir() {
-                Ok(path) => path,
-                Err(error) => return site.report(1, error),
-            };
-            let product = cwd.join(&self.recipe.product);
-            let tests = cwd.join(&self.recipe.tests);
-            let metadata: Option<serde_json::Value> = fs::read(path)
-                .ok()
-                .and_then(|data| serde_json::from_slice(&data).ok());
-            let packages = metadata
-                .as_ref()
-                .and_then(|data| data["packages"].as_array());
-            if packages.is_some_and(|items| {
-                items.iter().all(|package| match &package["source"] {
-                    serde_json::Value::Null => {
-                        package["manifest_path"].as_str().is_some_and(|path| {
-                            super::local_manifest(
-                                path.as_bytes(),
-                                product.as_os_str().as_bytes(),
-                                tests.as_os_str().as_bytes(),
-                                policy.format_each,
-                                testing,
-                            )
-                        })
+            let valid = super::metadata_status(status, || {
+                let cwd = env::current_dir().map_err(|e| site.report(1, e))?;
+                let product = cwd.join(&self.recipe.product);
+                let tests = cwd.join(&self.recipe.tests);
+                let metadata: Option<serde_json::Value> = fs::read(path)
+                    .ok()
+                    .and_then(|data| serde_json::from_slice(&data).ok());
+                let packages = metadata
+                    .as_ref()
+                    .and_then(|data| data["packages"].as_array());
+                Ok(super::valid_packages(packages.map(Vec::len), |index| {
+                    let package = &packages.expect("index belongs to decoded package list")[index];
+                    match &package["source"] {
+                        serde_json::Value::Null => {
+                            package["manifest_path"].as_str().is_some_and(|path| {
+                                super::local_manifest(
+                                    path.as_bytes(),
+                                    product.as_os_str().as_bytes(),
+                                    tests.as_os_str().as_bytes(),
+                                    policy.format_each,
+                                    testing,
+                                )
+                            })
+                        }
+                        serde_json::Value::String(source) => super::remote_source(
+                            source.as_bytes(),
+                            source.to_lowercase().as_bytes(),
+                        ),
+                        _ => false,
                     }
-                    serde_json::Value::String(source) => {
-                        super::remote_source(source.as_bytes(), source.to_lowercase().as_bytes())
-                    }
-                    _ => false,
-                })
-            }) {
-                return 0;
+                }))
+            });
+            match valid {
+                Ok(true) => return 0,
+                Err(code) => return code,
+                Ok(false) => (),
             }
             if policy.format_each {
                 eprintln!("unexpected dependency source in {}", manifest.display());
@@ -1430,6 +1511,7 @@ pub mod command {
             0
         }
 
+        // verus-boundary b7cae45ee7d3aa10ad0661bcf3a0d6fc6f366aca1a9071d10527bb08e2361bcc Observe compiler-output status and child signals for selection_output and normalize OS bytes with command_path_end and shell_bytes.
         fn select(&mut self) -> u8 {
             if let Some(Managed::Bootstrap(plan)) = &self.recipe.managed {
                 return self.select_candidate(plan);
@@ -1451,21 +1533,23 @@ pub mod command {
             if let Ok(result) = &output {
                 observe_child(result.status.signal());
             }
-            match output {
-                Ok(result) if result.status.success() => {
-                    let end = crate::template::command_path_end(&result.stdout);
+            let selected = super::selection_output(
+                output
+                    .map(|result| (result.status.success(), result.stdout))
+                    .map_err(|e| {
+                        Site(self.entry, self.recipe.lines.select)
+                            .launch_error(cmd.get_program(), e)
+                    }),
+            );
+            match selected {
+                Some(bytes) => {
+                    let end = crate::template::command_path_end(&bytes);
                     self.library = OsString::from_vec(
-                        crate::verified_bindings::hosted_setup::shell_bytes(&result.stdout[..end]),
+                        crate::verified_bindings::hosted_setup::shell_bytes(&bytes[..end]),
                     );
                     0
                 }
-                result => {
-                    if let Err(error) = result {
-                        Site(self.entry, self.recipe.lines.select)
-                            .launch_error(cmd.get_program(), error);
-                    }
-                    coverage("native library was not identified")
-                }
+                None => coverage("native library was not identified"),
             }
         }
     }
@@ -1567,68 +1651,66 @@ pub mod command {
     }
 
     impl Operations<Step> for Native<'_> {
+        // verus-boundary 5e15d178916230dd752c04960a9c902af300f1854fb9ba25e90c1c96f1456d14 Perform the chosen native_steps or dependency_steps effect between before_effect and stop_after_wait using the pending signal atomic.
         fn apply(&mut self, step: Step) -> u8 {
             let r = self.recipe;
             let pending = PENDING.load(Ordering::Relaxed);
-            if pending != 0 {
-                return super::stop_after_wait(0, pending);
-            }
-            let status = match step {
-                Step::MetadataProduct => self.metadata(false),
-                Step::MetadataTests => self.metadata(true),
-                Step::Offline => {
-                    self.offline = true;
-                    0
-                }
-                Step::FormatProduct => self.format(&r.product, r.lines.format_product),
-                Step::FormatTests => self.format(&r.tests, r.lines.format_tests),
-                Step::Build => self.build(),
-                Step::Test => self.test(),
-                Step::SelectLibrary => self.select(),
-                Step::CheckSources => {
-                    // Bash remembers the lookup from the first foreground call,
-                    // including the symlink name if the tool later disappears.
-                    if !r.proofs.is_empty() {
-                        if let Some(path) = super::super::development::executable(OsStr::new(
-                            "chrono-host-bootstrap",
-                        )) {
-                            self.proof_program = path;
+            super::before_effect(pending, || {
+                let status =
+                    match step {
+                        Step::MetadataProduct => self.metadata(false),
+                        Step::MetadataTests => self.metadata(true),
+                        Step::Offline => {
+                            self.offline = true;
+                            0
                         }
-                    }
-                    let status = Site(self.entry, r.lines.sources).foreground(
-                        self.child(&self.proof_program)
-                            .args(["check-compiler-sources", "native"])
-                            .arg(&self.library)
-                            .args(&r.sources),
-                        self.bash3,
-                        || {
-                            (
-                                r.temporary.as_ref().map_or(r.lines.sources, |t| {
-                                    t.source_signal_line
-                                        .unwrap_or_else(|| t.cleanup_line.saturating_sub(1))
-                                }),
-                                source_check(r),
-                            )
-                        },
-                    );
-                    if status == 0 {
-                        0
-                    } else {
-                        match &r.managed {
-                            Some(Managed::Closure(plan)) => coverage(&plan.source_failure),
-                            Some(Managed::Bootstrap(_)) => status,
-                            _ => coverage(
-                                r.dependencies
-                                    .as_ref()
-                                    .map_or("native library differs from required sources", |d| {
-                                        d.source_failure.as_str()
-                                    }),
-                            ),
+                        Step::FormatProduct => self.format(&r.product, r.lines.format_product),
+                        Step::FormatTests => self.format(&r.tests, r.lines.format_tests),
+                        Step::Build => self.build(),
+                        Step::Test => self.test(),
+                        Step::SelectLibrary => self.select(),
+                        Step::CheckSources => {
+                            // Bash remembers the lookup from the first foreground call,
+                            // including the symlink name if the tool later disappears.
+                            if !r.proofs.is_empty() {
+                                if let Some(path) = super::super::development::executable(
+                                    OsStr::new("chrono-host-bootstrap"),
+                                ) {
+                                    self.proof_program = path;
+                                }
+                            }
+                            let status = Site(self.entry, r.lines.sources).foreground(
+                                self.child(&self.proof_program)
+                                    .args(["check-compiler-sources", "native"])
+                                    .arg(&self.library)
+                                    .args(&r.sources),
+                                self.bash3,
+                                || {
+                                    (
+                                        r.temporary.as_ref().map_or(r.lines.sources, |t| {
+                                            t.source_signal_line
+                                                .unwrap_or_else(|| t.cleanup_line.saturating_sub(1))
+                                        }),
+                                        source_check(r),
+                                    )
+                                },
+                            );
+                            if status == 0 {
+                                0
+                            } else {
+                                match &r.managed {
+                                    Some(Managed::Closure(plan)) => coverage(&plan.source_failure),
+                                    Some(Managed::Bootstrap(_)) => status,
+                                    _ => coverage(r.dependencies.as_ref().map_or(
+                                        "native library differs from required sources",
+                                        |d| d.source_failure.as_str(),
+                                    )),
+                                }
+                            }
                         }
-                    }
-                }
-            };
-            super::stop_after_wait(status, PENDING.load(Ordering::Relaxed))
+                    };
+                super::stop_after_wait(status, PENDING.load(Ordering::Relaxed))
+            })
         }
     }
 

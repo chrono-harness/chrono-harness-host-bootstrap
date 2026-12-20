@@ -2974,3 +2974,29 @@ fn native_recipe_selection_and_two_stage_candidate_failures() {
     );
     assert_eq!(local_action(LocalStep::Run, Some(3)), LocalAction::Check);
 }
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn metadata_errors_signals_and_unusable_output_stop_before_consumption() {
+    use chrono_host_bootstrap::verified_bindings::component_check::*;
+    assert_eq!(metadata_status(31, || panic!()), Err(31));
+    assert!(!valid_packages(None, |_| panic!()));
+    assert!(!valid_packages(Some(3), |i| match i {
+        0 => true,
+        1 => false,
+        _ => panic!(),
+    }));
+    assert!(valid_packages(Some(2), |_| true));
+    assert_eq!(selection_output(Ok((false, "unusable"))), None);
+    assert_eq!(selection_output(Ok((true, "library"))), Some("library"));
+    assert_eq!(before_effect(15, || panic!()), 143);
+    assert_eq!(before_effect(0, || 13), 13);
+    assert!(signal_if_empty(2, 2));
+    assert!(!signal_if_empty(15, 2));
+    assert_eq!(install_signal::<u8, u8, _>(true, || panic!()), Ok(None));
+    assert_eq!(install_signal::<u8, u8, _>(false, || Err(3)), Err(3));
+    assert_eq!(
+        member(Some("interrupt"), true, 0),
+        PipelineMember::Signal("interrupt")
+    );
+    assert_eq!(member(None::<u8>, false, 13), PipelineMember::Exit(13));
+}
