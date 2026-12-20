@@ -61,6 +61,7 @@
         {
           "operation": "verify.bootstrap-bindings",
           "sources": [
+            "crates/host-bootstrap/src/lib.rs",
             "crates/host-bootstrap/src/verified_bindings.rs",
             "crates/host-bootstrap/src/main.rs",
             "crates/host-bootstrap/src/bin/chrono-native-maintain.rs",

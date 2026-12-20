@@ -16,7 +16,7 @@ use std::{
 #[cfg(not(verus_keep_ghost))]
 type Client = Rc<RefCell<Session>>;
 #[cfg(not(verus_keep_ghost))]
-thread_local! {static SESSIONS: RefCell<BTreeMap<PathBuf,Weak<RefCell<Session>>>> = RefCell::new(BTreeMap::new());}
+::std::thread_local! {static SESSIONS: RefCell<BTreeMap<PathBuf,Weak<RefCell<Session>>>> = RefCell::new(BTreeMap::new());}
 #[cfg(not(verus_keep_ghost))]
 struct Session {
     socket: UnixStream,

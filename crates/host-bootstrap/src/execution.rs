@@ -9,6 +9,51 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+/// Replay and launch must agree about executable, argument order and side files.
+pub fn bound_arguments(executable: String, declared: &[String], output: &str)
+    -> (argv: Vec<String>)
+    ensures
+        argv@.len() == declared@.len() + 1,
+        argv@[0]@ == executable@,
+        forall|i: int| 0 <= i < declared@.len() ==> argv@[i+1]@ ==
+            if declared@[i]@ == "{operation-output}"@ { output@ } else { declared@[i]@ },
+{
+    let mut argv = Vec::new();
+    argv.push(executable);
+    let mut i = 0;
+    while i < declared.len()
+        invariant
+            0 <= i <= declared.len(),
+            argv@.len() == i + 1,
+            argv@[0]@ == executable@,
+            forall|j: int| 0 <= j < i ==> argv@[j+1]@ ==
+                if declared@[j]@ == "{operation-output}"@ { output@ } else { declared@[j]@ },
+        decreases declared.len() - i,
+    {
+        let argument = operation_argument(declared[i].as_str(), output);
+        argv.push(argument.to_string());
+        i += 1;
+    }
+    argv
+}
+
+/// Both reader threads have already joined. Keep the original wait error first,
+/// then stdout, then stderr, even when a later observation also failed.
+pub fn joined_operation<W, T, E>(wait: Result<W, E>, stdout: Result<T, E>, stderr: Result<T, E>)
+    -> (out: Result<(W, T, T), E>)
+    ensures out == match (wait, stdout, stderr) {
+        (Err(e), _, _) => Err(e),
+        (_, Err(e), _) => Err(e),
+        (_, _, Err(e)) => Err(e),
+        (Ok(status), Ok(output), Ok(errors)) => Ok((status, output, errors)),
+    },
+{
+    let status = wait?;
+    let output = stdout?;
+    let errors = stderr?;
+    Ok((status, output, errors))
+}
+
 pub fn operation_argument<'a>(declared: &'a str, output: &'a str) -> (actual: &'a str)
     ensures actual@ == if declared@ == "{operation-output}"@ { output@ } else { declared@ },
 {
@@ -129,14 +174,7 @@ pub(crate) fn operation_argv(
     let output = stdout.with_extension("output");
     let relative = output.to_str().ok_or("non UTF-8 bootstrap output path")?;
     crate::files::relative_path(relative)?;
-    let mut argv = vec![executable];
-    argv.extend(
-        method
-            .argv
-            .iter()
-            .map(|arg| operation_argument(arg, relative).to_owned()),
-    );
-    Ok(argv)
+    Ok(bound_arguments(executable, &method.argv, relative))
 }
 
 /// 调用方供应当前宿主输出；测试使用标准 Write 接口观察同一条转交链。
@@ -177,9 +215,11 @@ pub fn run_operation(
         // 两个 worker 都必须加入，再传播任一流或等待失败。
         (status, output.join(), errors.join())
     });
-    let status = status.map_err(|error| error.to_string())?;
-    let stdout = output.map_err(|_| "operation stdout worker panicked")??;
-    let stderr = errors.map_err(|_| "operation stderr worker panicked")??;
+    let (status, stdout, stderr) = joined_operation(
+        status.map_err(|error| error.to_string()),
+        output.unwrap_or_else(|_| Err("operation stdout worker panicked".into())),
+        errors.unwrap_or_else(|_| Err("operation stderr worker panicked".into())),
+    )?;
     let exit_code = policy::process_exit(status.code(), status.signal())
         .ok_or("missing terminal operation status")?;
     Ok(Operation {

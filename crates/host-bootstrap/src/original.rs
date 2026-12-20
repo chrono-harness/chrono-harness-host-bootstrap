@@ -11,6 +11,28 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn recorded_value(actual: Option<&str>, expected: &str) -> (matches: bool)
+    ensures matches == match actual { Some(text) => text@ == expected@, None => false },
+{
+    match actual { Some(text) => equal_text(text, expected), None => false }
+}
+
+/// The producer selects exactly the two bound executables. Its compiler
+/// must be the recorded rustc, even if another compiler is available.
+pub fn sdk_record(versions_match: bool, fields: usize, toolchain: Option<&str>,
+    cargo: Option<&str>, rustc: Option<&str>, compiler: Option<&str>,
+    expected_toolchain: &str, expected_cargo: &str, expected_rustc: &str) -> (valid: bool)
+    ensures valid == (versions_match && fields == 4
+        && toolchain.is_some() && toolchain.unwrap()@ == expected_toolchain@
+        && cargo.is_some() && cargo.unwrap()@ == expected_cargo@
+        && rustc.is_some() && rustc.unwrap()@ == expected_rustc@
+        && compiler.is_some() && compiler.unwrap()@ == expected_rustc@),
+{
+    versions_match && fields == 4 && recorded_value(toolchain, expected_toolchain)
+        && recorded_value(cargo, expected_cargo) && recorded_value(rustc, expected_rustc)
+        && recorded_value(compiler, expected_rustc)
+}
+
 pub fn operation_record_matches(tool: &str, expected_tool: &str,
     argv: &Vec<String>, expected_argv: &Vec<String>, cwd: &str, expected_cwd: &str,
     pid: u32, exit_code: i32) -> (valid: bool)
@@ -35,8 +57,6 @@ use crate::{
     source::SourceObservation,
     verified_bindings::{self as policy, BuildStatus, Executable},
 };
-#[cfg(not(verus_keep_ghost))]
-use serde_json::json;
 #[cfg(not(verus_keep_ghost))]
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -224,23 +244,32 @@ impl Producer {
             selected.insert(name, actual);
             versions.insert(name.to_owned(), binding.version.clone());
         }
-        if report.versions != versions
-            || report.selection
-                != Some(json!({
-                    "toolchain": self.profile.rust_toolchain,
-                    "cargo": selected["cargo"].path, "rustc": selected["rustc"].path,
-                    "compiler": selected["rustc"].path,
-                }))
-        {
+        let selection = report
+            .selection
+            .as_ref()
+            .and_then(serde_json::Value::as_object);
+        let field = |name: &str| selection?.get(name)?.as_str();
+        if !sdk_record(
+            report.versions == versions,
+            selection.map_or(0, |record| record.len()),
+            field("toolchain"),
+            field("cargo"),
+            field("rustc"),
+            field("compiler"),
+            &self.profile.rust_toolchain,
+            &selected["cargo"].path,
+            &selected["rustc"].path,
+        ) {
             return Err("original producer SDK selection differs".into());
         }
         let environment = |key: &str, expected: &str| -> Result<(), String> {
-            if report
-                .environment
-                .get(key)
-                .and_then(|value| value.as_deref())
-                != Some(expected)
-            {
+            if !recorded_value(
+                report
+                    .environment
+                    .get(key)
+                    .and_then(|value| value.as_deref()),
+                expected,
+            ) {
                 return Err(format!("original producer environment differs: {key}"));
             }
             Ok(())
@@ -290,7 +319,7 @@ impl Producer {
         for row in &report.operations {
             let method = &self.methods[&row.operation];
             let executable = if let Some(binding) = selected.get(method.tool.as_str()) {
-                if row.executable_sha256 != binding.sha256 {
+                if !equal_text(&row.executable_sha256, &binding.sha256) {
                     return Err("original producer operation executable differs".into());
                 }
                 binding.path.clone()

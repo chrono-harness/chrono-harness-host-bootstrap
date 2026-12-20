@@ -27,7 +27,7 @@
             "--output-json",
             "--compile",
             "--emit=link={operation_state}/verify.bootstrap-bindings.rlib,dep-info={operation_state}/verify.bootstrap-bindings.rlib.d",
-            "crates/host-bootstrap/src/verified_bindings.rs",
+            "crates/host-bootstrap/src/lib.rs",
             "-o",
             "{operation_state}/verify.bootstrap-bindings.rlib",
             "-Zchecksum-hash-algorithm=sha256"
