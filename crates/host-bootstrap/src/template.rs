@@ -1,11 +1,694 @@
 //! Bind a green-template checkout to its own GitHub identity and selected products.
 #[cfg(verus_keep_ghost)]
-use super::byte_prefix;
+use super::{
+    artifact_identity::{equal_bytes, equal_text},
+    byte_prefix, ci_manager,
+    hosted_setup::needs_package,
+};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_bindings::byte_prefix;
+use crate::verified_bindings::{
+    artifact_identity::{equal_bytes, equal_text},
+    byte_prefix, ci_manager,
+    hosted_setup::needs_package,
+};
 use vstd::prelude::*;
 
 verus! {
+
+pub fn origin_parts<'a>(url:Option<Option<(&'a str,&'a str)>>, scp:Option<(&'a str,&'a str)>)
+    -> (out:Option<(&'a str,&'a str)>)
+    ensures out == match url { Some(pair) => pair, None => scp },
+{ match url { Some(pair) => pair, None => scp } }
+
+pub fn stage_after_refresh<E,F:FnOnce()->Result<u8,E>>(refresh:Result<u8,E>, prepare:F, existing:bool)
+    -> (out:Result<Result<bool,u8>,E>)
+    requires prepare.requires(()),
+    ensures match refresh {
+        Err(e) => out == Err(e),
+        Ok(0) => match out {
+            Err(e) => prepare.ensures((),Err::<u8,E>(e)),
+            Ok(Err(code)) => code!=0 && prepare.ensures((),Ok::<u8,E>(code)),
+            Ok(Ok(use_installed)) => use_installed == existing && prepare.ensures((),Ok::<u8,E>(0u8)),
+        },
+        Ok(code) => out == Ok(Err(code)),
+    },
+{
+    let code=on_success(refresh,prepare)?;
+    if code==0 { Ok(Ok(existing)) } else { Ok(Err(code)) }
+}
+
+pub fn same_directory(dev:u64,inode:u64,actual_dev:u64,actual_inode:u64) -> (same:bool)
+    ensures same == (dev == actual_dev && inode == actual_inode),
+{ dev == actual_dev && inode == actual_inode }
+
+pub fn diagnostic_line(registered:bool,tool:&str) -> (out:Result<(),String>)
+    ensures out.is_ok() == registered, out.is_err() ==> out->Err_0@ == "missing CI diagnostic line for "@ + tool@,
+{
+    if registered { return Ok(()); }
+    let mut msg="missing CI diagnostic line for ".to_string();
+    msg.push_str(tool);
+    Err(msg)
+}
+
+
+
+#[verifier::prophetic]
+pub open spec fn linked<E,F:Fn(usize)->Result<Option<u8>,E>>(step:F, i:usize) -> bool {
+    exists|r:Result<Option<u8>,E>| #[trigger] step.ensures((i,),r) && r.is_ok() && r->Ok_0.is_none()
+}
+
+/// An explicit exit, including zero from a public shell trap, ends the tool loop.
+pub fn link_sequence<E,F:Fn(usize)->Result<Option<u8>,E>>(count:usize,step:F) -> (out:Result<Option<u8>,E>)
+    requires forall|i:usize| i<count ==> step.requires((i,)),
+    ensures if out.is_ok() && out->Ok_0.is_none() {
+        forall|j:usize| j<count ==> linked(step,j)
+    } else { exists|i:usize| i<count && #[trigger] step.ensures((i,),out)
+        && forall|j:usize| j<i ==> linked(step,j) },
+{
+    let mut i=0;
+    while i<count
+        invariant i<=count, forall|j:usize| j<count ==> step.requires((j,)),
+            forall|j:usize| j<i ==> linked(step,j),
+        decreases count-i,
+    {
+        let state=step(i);
+        if let Ok(None)=state { assert(linked(step,i)); }
+        else { return state; }
+        i+=1;
+    }
+    Ok(None)
+}
+
+pub fn resolve_tool<E,I,W>(ready:bool, bytes:Vec<u8>, install:I, which:W)
+    -> (out:Result<Result<Vec<u8>,u8>,E>)
+    where I:FnOnce()->Result<u8,E>, W:FnOnce()->Result<(bool,u8,Vec<u8>),E>,
+    requires install.requires(()),which.requires(()),
+    ensures if ready { out == Ok(Ok(bytes)) }
+        else {
+            (out.is_err() && install.ensures((),Err::<u8,E>(out->Err_0))) ||
+            (out.is_ok() && out->Ok_0.is_err() && out->Ok_0->Err_0 != 0
+                && install.ensures((),Ok::<u8,E>(out->Ok_0->Err_0))) ||
+            (install.ensures((),Ok::<u8,E>(0u8)) && (
+                (out.is_err() && which.ensures((),Err::<(bool,u8,Vec<u8>),E>(out->Err_0))) ||
+                exists|v:(bool,u8,Vec<u8>)| #[trigger] which.ensures((),Ok::<(bool,u8,Vec<u8>),E>(v)) &&
+                    out == if v.0 { Ok(Ok(v.2)) } else { Ok(Err(v.1)) }
+            ))
+        },
+{
+    if ready { return Ok(Ok(bytes)); }
+    let status=install()?;
+    if status!=0 { return Ok(Err(status)); }
+    let (ok,exit,path)=which()?;
+    if ok { Ok(Ok(path)) } else { Ok(Err(exit)) }
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum FixedTool { Invalid, NotExecutable, Use }
+
+pub fn fixed_tool<F:FnOnce()->bool>(path:&[u8],prefix:&[u8],suffix:&[u8],access:F) -> (out:FixedTool)
+    requires access.requires(()),
+    ensures (out is Invalid) == !(prefix.len()+suffix.len()<=path.len()
+        && path@.take(prefix.len() as int)==prefix@
+        && path@.skip(path.len() as int - suffix.len() as int)==suffix@),
+        out !is Invalid ==> access.ensures((),out is Use),
+{
+    if !component_path(path,prefix,suffix) { FixedTool::Invalid }
+    else if !access() { FixedTool::NotExecutable }
+    else { FixedTool::Use }
+}
+
+
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum Manager { Reject, Existing, Stage }
+
+pub fn choose_manager(available:bool,hosted:bool,recipe:bool) -> (choice:Manager)
+    ensures (choice is Reject) == (!available && !hosted),
+        (choice is Existing) == (available && !(hosted && recipe)),
+        (choice is Stage) == (hosted && (!available || recipe)),
+{
+    let mode=ci_manager(available,hosted);
+    proof {
+        reveal_strlit("existing"); reveal_strlit("platform"); reveal_strlit("unavailable");
+        assert("existing"@[0] != "platform"@[0]);
+    }
+    if equal_text(mode,"unavailable") { Manager::Reject }
+    else if equal_text(mode,"existing") && !stage_component_recipe(recipe,hosted) { Manager::Existing }
+    else { Manager::Stage }
+}
+
+pub fn check_stage(parent:bool,prefix:bool,directory:bool) -> (out:Result<(),&'static str>)
+    ensures out.is_ok() == (parent && prefix && directory),
+        out.is_err() ==> out->Err_0@ == "mktemp did not return the requested directory"@,
+{
+    if parent && prefix && directory { Ok(()) } else { Err("mktemp did not return the requested directory") }
+}
+
+pub fn cleanup_result<E,F,G>(result:Result<u8,E>, trap:bool, active:u32, mac:bool, report:F, cleanup:G)
+    -> (out:Result<u8,E>)
+    where F:FnOnce(E), G:FnOnce(u32)->Result<u8,E>,
+    requires forall|e:E| report.requires((e,)), forall|line:u32| cleanup.requires((line,)),
+    ensures if !trap { out == result } else {
+        let line=if mac {active} else {1u32};
+        &&& result.is_err() ==> report.ensures((result->Err_0,),())
+        &&& (out != Ok(0u8) && cleanup.ensures((line,),out))
+            || (cleanup.ensures((line,),Ok::<u8,E>(0u8)) &&
+                out == match result { Ok(code)=>Ok(code),Err(_)=>Ok(1u8) })
+    },
+{
+    if !trap { return result; }
+    let code = match result { Ok(c)=>c,Err(e)=>{report(e);1u8} };
+    let status=cleanup(if mac {active} else {1u32})?;
+    if status!=0 { Ok(status) } else { Ok(code) }
+}
+
+pub fn bind_manager<E,F,G,H>(download:Result<u8,E>, checksum:F, executable:G, install:H)
+    -> (out:Result<u8,E>)
+    where F:FnOnce()->Result<u8,E>,G:FnOnce()->Result<u8,E>,H:FnOnce()->Result<u8,E>,
+    requires checksum.requires(()),executable.requires(()),install.requires(()),
+    ensures if download != Ok(0u8) { out == download }
+        else {
+            (out != Ok(0u8) && checksum.ensures((),out)) ||
+            (checksum.ensures((),Ok::<u8,E>(0u8)) && (
+                (out != Ok(0u8) && executable.ensures((),out)) ||
+                (executable.ensures((),Ok::<u8,E>(0u8)) && install.ensures((),out))
+            ))
+        },
+{
+    let status=download?;
+    if status!=0 {return Ok(status);}
+    let status=checksum()?;
+    if status!=0 {return Ok(status);}
+    on_success(executable(),install)
+}
+
+
+
+#[derive(Copy,Clone)]
+pub enum Token { Prefix, Name, Variable }
+
+pub open spec fn allowed(byte:u8, mode:Token) -> bool {
+    let upper = 65 <= byte <= 90;
+    let word = upper || 97 <= byte <= 122 || 48 <= byte <= 57 || byte == 45;
+    match mode {
+        Token::Prefix => word || byte == 95 || byte == 46,
+        Token::Name => word,
+        Token::Variable => upper || byte == 95,
+    }
+}
+
+pub open spec fn token(bytes:Seq<u8>,mode:Token) -> bool {
+    (bytes.len() > 0 || mode is Variable) &&
+        forall|i:int| 0<=i<bytes.len() ==> allowed(bytes[i],mode)
+}
+
+pub fn valid_token(bytes:&[u8], mode:Token) -> (ok:bool)
+    ensures ok == token(bytes@,mode),
+{
+    if bytes.len()==0 { return matches!(mode,Token::Variable); }
+    let mut i=0;
+    while i<bytes.len()
+        invariant i<=bytes.len(), bytes.len()>0, forall|j:int| 0<=j<i ==> allowed(bytes@[j],mode),
+        decreases bytes.len()-i,
+    {
+        let b=bytes[i];
+        let upper=65<=b && b<=90;
+        let word=upper || (97<=b && b<=122) || (48<=b && b<=57) || b==45;
+        let ok=match mode { Token::Prefix => word || b==95 || b==46, Token::Name=>word,
+            Token::Variable=>upper || b==95 };
+        if !ok {
+            assert(!allowed(bytes@[i as int],mode));
+            return false;
+        }
+        i+=1;
+    }
+    true
+}
+
+pub fn valid_declaration(name:&[u8],variable:&[u8]) -> (ok:bool)
+    ensures ok == (token(name@,Token::Name) && name@[0]!=45 && token(variable@,Token::Variable)),
+{
+    valid_token(name,Token::Name) && name[0]!=45 && valid_token(variable,Token::Variable)
+}
+
+pub fn validate_plan(prefix:&[u8], recipe:Option<bool>, filter:Option<&[String]>)
+    -> (out:Result<(),&'static str>)
+    ensures if !token(prefix@,Token::Prefix) { out.is_err() && out->Err_0@ == "invalid CI stage prefix"@ }
+        else if recipe == Some(false) { out.is_err() && out->Err_0@ == "expected a checkout-relative CI recipe"@ }
+        else if filter.is_none() { out == Ok(()) }
+        else {
+            let names=filter.unwrap();
+            &&& out.is_ok() == (recipe.is_some() && names.len()>0 &&
+                forall|i:int| 0<=i<names.len() ==> token(vstd::utf8::encode_utf8(names@[i]@),Token::Name))
+            &&& out.is_err() ==> out->Err_0@ == "expected a recipe with named CI tool sections"@
+        },
+{
+    if !valid_token(prefix,Token::Prefix) { return Err("invalid CI stage prefix"); }
+    if let Some(false)=recipe { return Err("expected a checkout-relative CI recipe"); }
+    if let Some(names)=filter {
+        if recipe.is_none() || names.len()==0 { return Err("expected a recipe with named CI tool sections"); }
+        let mut i=0;
+        while i<names.len()
+            invariant i<=names.len(), names.len()>0, recipe==Some(true),
+                token(prefix@,Token::Prefix), filter==Some(names),
+                forall|j:int| 0<=j<i ==> token(vstd::utf8::encode_utf8(names@[j]@),Token::Name),
+            decreases names.len()-i,
+        {
+            if !valid_token(names[i].as_str().as_bytes(),Token::Name) {
+                assert(!token(vstd::utf8::encode_utf8(names@[i as int]@),Token::Name));
+                return Err("expected a recipe with named CI tool sections");
+            }
+            i+=1;
+        }
+    }
+    Ok(())
+}
+
+pub fn prepare_links<E,F:FnOnce()->Result<u8,E>>(line:Option<u32>,mac:bool,unit:bool,available:bool,
+    brew:F) -> (out:Result<u8,E>)
+    requires brew.requires(()),
+    ensures if line.is_some() && mac && unit && !available { brew.ensures((),out) } else { out == Ok(0u8) },
+{
+    if needs_coreutils(line.is_some(),mac,unit,available) { brew() } else { Ok(0) }
+}
+
+
+
+pub fn package_update<E,Q,F>(platform:&[u8],expected:&[u8], query:Q, refresh:F)
+    -> (out:Result<u8,E>)
+    where Q:FnOnce()->Result<Vec<u8>,E>, F:FnOnce()->Result<u8,E>,
+    requires query.requires(()), refresh.requires(()),
+    ensures if platform@ != vstd::utf8::encode_utf8("Linux"@) { out == Ok(0u8) }
+        else { (out.is_err() && query.ensures((),Err::<Vec<u8>,E>(out->Err_0))) ||
+            exists|v:Vec<u8>| #[trigger] query.ensures((),Ok::<Vec<u8>,E>(v)) &&
+                if v@ == expected@ { out == Ok(0u8) } else { refresh.ensures((),out) }
+        },
+{
+    if !equal_bytes(platform,"Linux".as_bytes()) { return Ok(0); }
+    let installed=query()?;
+    if !needs_package(expected,installed.as_slice()) { return Ok(0); }
+    refresh()
+}
+
+pub fn on_success<E,F:FnOnce()->Result<u8,E>>(first:Result<u8,E>, next:F) -> (out:Result<u8,E>)
+    requires next.requires(()),
+    ensures if first == Ok(0u8) { next.ensures((),out) } else { out == first },
+{
+    if let Ok(0) = first { next() } else { first }
+}
+
+
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum EntryStyle { Plain, Mac, Posix }
+
+pub fn entry_style(public:bool, mac:bool) -> (style:EntryStyle)
+    ensures (style is Plain) == !public, (style is Mac) == (public && mac),
+        (style is Posix) == (public && !mac),
+{
+    if !public { EntryStyle::Plain } else if mac { EntryStyle::Mac } else { EntryStyle::Posix }
+}
+
+pub fn lookup_failure(public:bool, missing:bool, denied:bool, mac:bool, single:bool)
+    -> (out:Option<(bool,&'static str,u8)>)
+    ensures out.is_some() == (public && (missing || denied)),
+        out.is_some() ==> (out.unwrap().0 == (!missing && mac && single)
+            && out.unwrap().1@ == (if !missing { "Permission denied"@ }
+                else if mac { "command not found"@ } else { "not found"@ })
+            && out.unwrap().2 == (if missing || !mac { 127u8 } else { 1u8 })),
+{
+    if !public || !(missing || denied) { return None; }
+    let message = if !missing { "Permission denied" } else if mac { "command not found" } else { "not found" };
+    Some((!missing && mac && single,message,missing_command_status(missing,mac)))
+}
+
+pub fn parameter<'a>(mac:bool, required:Option<&'a str>) -> (out:(&'a str,u8))
+    ensures out.0@ == match required { Some(text)=>text@,
+        None => if mac { "unbound variable"@ } else { "parameter not set"@ } },
+        out.1 == if mac { 1u8 } else { 2u8 },
+{
+    let text=match required { Some(s)=>s, None=>if mac { "unbound variable" } else { "parameter not set" } };
+    (text, if mac {1} else {2})
+}
+
+pub fn executable_probe<F:FnOnce()->bool>(file:bool,access:F) -> (ok:bool)
+    requires access.requires(()),
+    ensures if file { access.ensures((),ok) } else { !ok },
+{ file && access() }
+
+pub fn pipeline<T,A,E>(last:Result<T,E>, worker:Result<A,E>) -> (out:Result<T,E>)
+    ensures out == match worker { Ok(_) => last, Err(e) => Err(e) },
+{
+    worker?;
+    last
+}
+
+
+
+pub fn direct_config<E,F:FnOnce()->Result<(),E>,G:FnOnce()->E>(nested:bool, load:F, invalid:G)
+    -> (out:Result<(),E>)
+    requires load.requires(()), invalid.requires(()),
+    ensures if nested { out.is_err() && invalid.ensures((),out->Err_0) } else { load.ensures((),out) },
+{ if nested { Err(invalid()) } else { load() } }
+
+pub fn advertised<'a>(name:&str, branch:Option<&'a str>) -> (out:Option<&'a str>)
+    ensures out == if name@ == "HEAD"@ {branch} else {None},
+{ if equal_text(name,"HEAD") {branch} else {None} }
+
+pub fn command_text<E,F:FnOnce()->Result<String,E>,G:FnOnce()->E>(ok:bool, decode:F, error:G)
+    -> (out:Result<String,E>)
+    requires decode.requires(()),error.requires(()),
+    ensures if ok { decode.ensures((),out) } else { out.is_err() && error.ensures((),out->Err_0) },
+{ if ok { decode() } else { Err(error()) } }
+
+
+
+pub open spec fn rendered(lines:Seq<&str>, repo:Seq<char>, branch:Seq<char>)
+    -> Option<(bool,bool,Seq<char>)> decreases lines.len()
+{
+    if lines.len()==0 { Some((false,false,Seq::empty())) } else {
+        let line = lines.last()@;
+        let bytes = vstd::utf8::encode_utf8(line);
+        let r = starts(bytes,vstd::utf8::encode_utf8("repository:"@));
+        let b = !r && starts(bytes,vstd::utf8::encode_utf8("dev_branch:"@));
+        match rendered(lines.drop_last(),repo,branch) {
+            None => None,
+            Some((seen_r,seen_b,text)) =>
+                if (r && seen_r) || (b && seen_b) { None } else {
+                    Some((r || seen_r,b || seen_b,text +
+                        (if r { repo } else if b { branch } else { line })
+                        + if r || b { ending(bytes) } else { ""@ }))
+                }
+        }
+    }
+}
+
+proof fn duplicate_persists(lines:Seq<&str>,n:int,r:Seq<char>,b:Seq<char>)
+    requires 0<=n<=lines.len(),rendered(lines.take(n),r,b).is_none(),
+    ensures rendered(lines,r,b).is_none(),
+    decreases lines.len()-n,
+{
+    if n<lines.len() {
+        assert(lines.drop_last().take(n) =~= lines.take(n));
+        duplicate_persists(lines.drop_last(),n,r,b);
+    } else { assert(lines.take(n) =~= lines); }
+}
+
+pub fn answers(lines:&[&str],repo:&str,branch:&str) -> (out:Option<String>)
+    ensures match rendered(lines@,repo@,branch@) {
+        Some((true,true,text)) => out.is_some() && out.unwrap()@ == text,
+        _ => out.is_none(),
+    },
+{
+    let mut fields = AnswerFields{repository:false,branch:false};
+    let mut result = String::new();
+    let mut i=0;
+    assert(lines@.take(0) =~= Seq::<&str>::empty());
+    while i < lines.len()
+        invariant i <= lines.len(),
+            rendered(lines@.take(i as int),repo@,branch@) == Some((fields.repository,fields.branch,result@)),
+        decreases lines.len()-i,
+    {
+        let ghost next = lines@.take(i as int + 1);
+        assert(next.last() == lines@[i as int]);
+        assert(next.drop_last() =~= lines@.take(i as int));
+        reveal_with_fuel(rendered,2);
+        let pair=fields.line(lines[i],repo,branch);
+        if let Some((piece,end))=pair {
+            result.push_str(piece);
+            result.push_str(end);
+        } else {
+            assert(rendered(next,repo@,branch@).is_none());
+            proof { duplicate_persists(lines@,i as int+1,repo@,branch@); }
+            return None;
+        }
+        i+=1;
+    }
+    assert(lines@.take(lines.len() as int) =~= lines@);
+    if fields.complete() { Some(result) } else { None }
+}
+
+
+
+pub fn registry_path<'a>(object:bool, registry:Option<bool>, workflow:Option<Option<&'a str>>)
+    -> (out:Result<Option<&'a str>, &'static str>)
+    ensures if !object { out.is_err() && out->Err_0@ == "host configuration must be an object"@ }
+        else if registry == Some(false) { out.is_err() && out->Err_0@ == "invalid registries object"@ }
+        else if registry.is_none() || workflow.is_none() { out == Ok(None) }
+        else if workflow == Some(None) { out.is_err() && out->Err_0@ == "invalid workflow registry path"@ }
+        else { out == Ok(workflow.unwrap()) },
+{
+    if !object { return Err("host configuration must be an object"); }
+    match registry {
+        None => Ok(None),
+        Some(false) => Err("invalid registries object"),
+        Some(true) => match workflow {
+            None => Ok(None), Some(None) => Err("invalid workflow registry path"), Some(path) => Ok(path),
+        }
+    }
+}
+
+#[derive(PartialEq,Eq,Debug)]
+pub enum ConfigKind { Direct, Platforms, Missing, Unsupported }
+
+pub fn selector(schema:&str, count:usize) -> (out:ConfigKind)
+    ensures
+        (out is Direct) == !starts(vstd::utf8::encode_utf8(schema@),vstd::utf8::encode_utf8("chrono-git-configs/"@)),
+        out !is Direct ==> ((out is Missing) == (count==0)),
+        out !is Direct && count>0 ==> ((out is Platforms) == (schema@ == "chrono-git-configs/v1"@)),
+{
+    if !byte_prefix(schema.as_bytes(),"chrono-git-configs/".as_bytes()) { ConfigKind::Direct }
+    else if count==0 { ConfigKind::Missing }
+    else if equal_text(schema,"chrono-git-configs/v1") { ConfigKind::Platforms }
+    else { ConfigKind::Unsupported }
+}
+
+pub fn merge_target<E,F:FnOnce(&String,&String)->E>(previous:Option<String>, branch:String, blank:bool, missing:E, conflict:F)
+    -> (out:Result<Option<String>,E>)
+    requires forall|p:&String,q:&String| conflict.requires((p,q)),
+    ensures if blank { out == Err(missing) }
+        else if previous.is_some() && previous.unwrap()@ != branch@ {
+            out.is_err() && conflict.ensures((&previous.unwrap(),&branch),out->Err_0)
+        } else { out == Ok(Some(branch)) },
+{
+    if blank { return Err(missing); }
+    if let Some(old_target) = previous {
+        if !equal_text(old_target.as_str(),branch.as_str()) {
+            return Err(conflict(&old_target,&branch));
+        }
+    }
+    Ok(Some(branch))
+}
+
+pub fn migrate(same_repo:bool, old_branch:&str, branch:&str) -> (change:bool)
+    ensures change == (!same_repo && old_branch@ != branch@),
+{ !same_repo && !equal_text(old_branch,branch) }
+
+pub fn workflow_edit<T,E,F:FnOnce()->Result<T,E>>(target:&str, inherited:&str, edit:F)
+    -> (out:Result<Option<T>,E>)
+    requires edit.requires(()),
+    ensures if target@ != inherited@ { out == Ok(None) }
+        else { match out { Ok(Some(value)) => edit.ensures((),Ok::<T,E>(value)),
+            Err(e) => edit.ensures((),Err::<T,E>(e)), _ => false } },
+{ selected(equal_text(target,inherited),edit) }
+
+pub fn separate_output(pr:bool, answers:bool) -> (ok:bool)
+    ensures ok == (!pr && !answers),
+{ !pr && !answers }
+
+pub fn checked_repo(valid:bool, unique:bool, error:String) -> (out:Result<(),String>)
+    ensures out == if valid && unique { Ok(()) } else { Err(error) },
+{ if valid && unique { Ok(()) } else { Err(error) } }
+
+pub fn include_check<E,F:FnOnce()->E>(empty:bool, matched:bool, present:bool, invalid:F)
+    -> (out:Result<bool,E>)
+    requires invalid.requires(()),
+    ensures if empty { out.is_err() && invalid.ensures((),out->Err_0) } else { out == Ok(matched && !present) },
+{
+    if empty { return Err(invalid()); }
+    Ok(matched && !present)
+}
+
+
+
+pub fn event_default(matched:bool, branch:Option<&str>) -> (out:Option<String>)
+    ensures out.is_some() == (matched && branch.is_some() && branch.unwrap()@.len() > 0),
+        out.is_some() ==> out.unwrap()@ == branch.unwrap()@,
+{
+    if matched {
+        if let Some(value) = branch {
+            if !value.is_empty() { return Some(value.to_string()); }
+        }
+    }
+    None
+}
+
+pub fn origin_target<E,F,G>(valid:bool, source:bool, event:F, remote:G, invalid:E)
+    -> (out:Result<Option<String>,E>)
+    where F:FnOnce()->Result<Option<String>,E>, G:FnOnce()->Result<String,E>,
+    requires event.requires(()), remote.requires(()),
+    ensures if !valid { out == Err(invalid) }
+        else if source { out == Ok(None) }
+        else { out != Ok(None) && (
+            event.ensures((),out)
+            || (event.ensures((),Ok::<Option<String>,E>(None)) && match out {
+                Ok(Some(value)) => remote.ensures((),Ok::<String,E>(value)),
+                Err(e) => remote.ensures((),Err::<String,E>(e)),
+                _ => false,
+            })
+        ) },
+{
+    if !valid { return Err(invalid); }
+    if source { return Ok(None); }
+    match event()? {
+        Some(branch) => Ok(Some(branch)),
+        None => Ok(Some(remote()?)),
+    }
+}
+
+pub fn source_branch<E,F:FnOnce()->Result<String,E>>(origin:Option<String>, local:F)
+    -> (out:Result<String,E>)
+    requires local.requires(()),
+    ensures match origin { Some(branch) => out == Ok(branch), None => local.ensures((),out) },
+{
+    match origin { Some(branch) => Ok(branch), None => local() }
+}
+
+pub fn optional_file<E>(read:Result<Vec<u8>,(bool,E)>) -> (out:Result<Option<Vec<u8>>,E>)
+    ensures out == match read { Ok(bytes) => Ok(Some(bytes)), Err((true,_)) => Ok(None), Err((false,e)) => Err(e) },
+{
+    match read { Ok(bytes) => Ok(Some(bytes)), Err((true,_)) => Ok(None), Err((false,e)) => Err(e) }
+}
+
+pub fn selected<T,E,F:FnOnce()->Result<T,E>>(enabled:bool, load:F) -> (out:Result<Option<T>,E>)
+    requires load.requires(()),
+    ensures if enabled { match out {
+        Ok(Some(value)) => load.ensures((),Ok::<T,E>(value)),
+        Err(e) => load.ensures((),Err::<T,E>(e)),
+        _ => false,
+    } } else { out == Ok(None) },
+{
+    if enabled { Ok(Some(load()?)) } else { Ok(None) }
+}
+
+pub fn setup_changes<T,E,P,S>(ci:bool, instructions:bool, plan:P, sync:S, pr:T, answers:T)
+    -> (out:Result<Vec<T>,E>)
+    where P:FnOnce()->Result<Vec<T>,E>, S:FnOnce()->Result<(),E>,
+    requires plan.requires(()), sync.requires(()),
+    ensures if ci { out.is_ok() && out->Ok_0@ == seq![pr] }
+        else { (out.is_err() && plan.ensures((),out))
+            || exists|workflows:Vec<T>| #[trigger] plan.ensures((),Ok::<Vec<T>,E>(workflows)) && (
+                (instructions && out.is_err() && sync.ensures((),Err::<(),E>(out->Err_0)))
+                || ((!instructions || sync.ensures((),Ok::<(),E>(()))) && out.is_ok()
+                    && out->Ok_0@ == workflows@ + seq![pr,answers])
+            )
+        },
+{
+    let (update,sync_rules) = source_updates(ci,instructions);
+    if !update { return Ok(vec![pr]); }
+    let mut changes = plan()?;
+    if sync_rules { sync()?; }
+    let ghost before = changes@;
+    changes.push(pr);
+    changes.push(answers);
+    assert(changes@ =~= before + seq![pr,answers]);
+    Ok(changes)
+}
+
+
+
+pub fn change_bytes<'a,E,W,D>(before:Option<&[u8]>, after:Option<&'a [u8]>, write:W, remove:D)
+    -> (out:Result<(),E>)
+    where W:FnOnce(&'a [u8])->Result<(),E>, D:FnOnce()->Result<(),E>,
+    requires remove.requires(()), forall|b:&'a [u8]| write.requires((b,)),
+    ensures match (before,after) {
+        (None,None) => out == Ok(()),
+        (Some(_),None) => remove.ensures((),out),
+        (_,Some(bytes)) => if before.is_some() && before.unwrap()@ == bytes@ { out == Ok(()) }
+                            else { write.ensures((bytes,),out) },
+    },
+{
+    match after {
+        None => if before.is_some() { remove() } else { Ok(()) },
+        Some(bytes) => {
+            if let Some(previous) = before {
+                if equal_bytes(previous,bytes) { return Ok(()); }
+            }
+            write(bytes)
+        },
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn restored<R:Fn(usize)->Result<(),String>>(undo:R,i:usize) -> bool {
+    exists|r:Result<(),String>| #[trigger] undo.ensures((i,),r)
+}
+
+/// On failure, visit the committed prefix in reverse, including after a restore error.
+fn restore<R:Fn(usize)->Result<(),String>>(count:usize, original:String, undo:R) -> (out:String)
+    requires forall|i:usize| i < count ==> undo.requires((i,)),
+    ensures out@.take(original@.len() as int) == original@, original@.len() <= out@.len(),
+        forall|i:usize| i < count ==> restored(undo,i),
+{
+    let ghost initial = original@;
+    let mut message = original;
+    let mut i = count;
+    while i > 0
+        invariant i <= count,
+            forall|j:usize| j < count ==> undo.requires((j,)),
+            forall|j:usize| i <= j < count ==> restored(undo,j),
+            message@.len() >= initial.len(),
+            message@.take(initial.len() as int) == initial,
+        decreases i,
+    {
+        i -= 1;
+        let result = undo(i);
+        assert(restored(undo,i));
+        if let Err(note) = result {
+            message.push_str(note.as_str());
+            assert(message@.take(initial.len() as int) =~= initial);
+        }
+    }
+    message
+}
+
+#[verifier::prophetic]
+pub open spec fn applied<W:Fn(usize)->Result<(),String>>(write:W,i:usize) -> bool {
+    exists|r:Result<(),String>| #[trigger] write.ensures((i,),r) && r.is_ok()
+}
+
+pub fn transaction<W,R>(count:usize, apply:W, undo:R) -> (out:Result<(),String>)
+    where W:Fn(usize)->Result<(),String>, R:Fn(usize)->Result<(),String>,
+    requires forall|i:usize| i < count ==> apply.requires((i,)),
+        forall|i:usize| i < count ==> undo.requires((i,)),
+    ensures
+        out.is_ok() ==> forall|i:usize| i < count ==> applied(apply,i),
+        out.is_err() ==> exists|i:usize,e:String| i < count &&
+            #[trigger] apply.ensures((i,),Err::<(),String>(e)) &&
+            (forall|j:usize| j < i ==> applied(apply,j)) &&
+            (forall|j:usize| j < i ==> restored(undo,j)) &&
+            e@.len() <= out->Err_0@.len() && out->Err_0@.take(e@.len() as int) == e@,
+{
+    let mut i = 0;
+    while i < count
+        invariant i <= count,
+            forall|j:usize| j < count ==> apply.requires((j,)),
+            forall|j:usize| j < count ==> undo.requires((j,)),
+            forall|j:usize| j < i ==> applied(apply,j),
+        decreases count - i,
+    {
+        let result = apply(i);
+        assert(apply.ensures((i,),result));
+        match result {
+            Err(error) => return Err(restore(i,error,undo)),
+            Ok(()) => { assert(result.is_ok()); assert(applied(apply,i)); }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+
 pub fn stage_component_recipe(has_recipe: bool, hosted: bool) -> (stage: bool)
     ensures stage == (has_recipe && hosted),
 { has_recipe && hosted }
@@ -192,16 +875,19 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 58bdb85a53ba77d6399cab340667c866f2d8c31cb922fae2612ffdcea2c3261c Split native URL and SCP fields and strip Git transport decorations for origin_parts and github_repository.
 fn repository(url: &str) -> Result<&str, String> {
     let invalid = || "origin must identify a GitHub owner/repository".to_owned();
-    let (authority, path) = if let Some((_, rest)) = url.split_once("://") {
-        let (authority, path) = rest.split_once('/').ok_or_else(invalid)?;
-        let host = authority.rsplit('@').next().unwrap_or(authority);
-        (host.split(':').next().unwrap_or(host), path)
-    } else {
-        let (authority, path) = url.split_once(':').ok_or_else(invalid)?;
-        (authority.rsplit('@').next().unwrap_or(authority), path)
-    };
+    let scheme = url.split_once("://").map(|(_, rest)| {
+        rest.split_once('/').map(|(authority, path)| {
+            let host = authority.rsplit('@').next().unwrap_or(authority);
+            (host.split(':').next().unwrap_or(host), path)
+        })
+    });
+    let scp = url
+        .split_once(':')
+        .map(|(authority, path)| (authority.rsplit('@').next().unwrap_or(authority), path));
+    let (authority, path) = origin_parts(scheme, scp).ok_or_else(invalid)?;
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let (owner, name) = path.split_once('/').ok_or_else(invalid)?;
@@ -216,19 +902,21 @@ fn repository(url: &str) -> Result<&str, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 742ddab0b0ab9e95ae333ecf644330ba9dd8f5180448aafddf530f8c9ce4398f Decode the GitHub event and supply the ASCII repository identity and optional branch to event_default.
 fn event_branch(path: &Path, repo: &str) -> Result<Option<String>, String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let event: Value = serde_json::from_slice(&bytes).map_err(|e| format!("GitHub event: {e}"))?;
     let identity = &event["repository"];
-    Ok(identity["full_name"]
-        .as_str()
-        .filter(|s| s.eq_ignore_ascii_case(repo))
-        .and_then(|_| identity["default_branch"].as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned))
+    Ok(event_default(
+        identity["full_name"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(repo)),
+        identity["default_branch"].as_str(),
+    ))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 518192d6adce49f002cc81c20d2b03bd3f14ced9d08eabf8f4825ec8e943e06e Serialize each answer as JSON and pass physical lines with delimiters to answers.
 fn update_answers(text: &str, repo: &str, branch: &str) -> Result<String, String> {
     let repository = format!(
         "repository: {}",
@@ -239,23 +927,12 @@ fn update_answers(text: &str, repo: &str, branch: &str) -> Result<String, String
         serde_json::to_string(branch).map_err(|e| e.to_string())?
     );
     let invalid = "expected exactly one repository and dev_branch in template-answers.yml";
-    let mut fields = AnswerFields {
-        repository: false,
-        branch: false,
-    };
-    let mut result = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let (text, suffix) = fields.line(line, &repository, &branch).ok_or(invalid)?;
-        result.push_str(text);
-        result.push_str(suffix);
-    }
-    if !fields.complete() {
-        return Err(invalid.into());
-    }
-    Ok(result)
+    let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+    answers(&lines, &repository, &branch).ok_or_else(|| invalid.to_owned())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ef6373f4b1064110373026b72e21f85518a4d7249c1ad366e7e6b5c7b3f30303 Decode ordered policy rows and provide ASCII identity, set insertion and JSON membership observations to checked_repo and include_check.
 fn bind_repository_checks(settings: &mut Map<String, Value>, repo: &str) -> Result<(), String> {
     let Some(scoped) = settings.remove("additional_required_checks_by_repository") else {
         return Ok(());
@@ -275,16 +952,19 @@ fn bind_repository_checks(settings: &mut Map<String, Value>, repo: &str) -> Resu
                 project.as_bytes(),
             )
         });
-        if !valid || !repositories.insert(name.to_ascii_lowercase()) {
-            return Err(format!(
-                "pr-policy.json: invalid or duplicate repository {name}"
-            ));
-        }
+        checked_repo(
+            valid,
+            repositories.insert(name.to_ascii_lowercase()),
+            format!("pr-policy.json: invalid or duplicate repository {name}"),
+        )?;
+        let matched = name.eq_ignore_ascii_case(repo);
         for check in checks {
-            if check.trim().is_empty() {
-                return Err(format!("pr-policy.json: empty check for {name}"));
-            }
-            if name.eq_ignore_ascii_case(repo) && !base.iter().any(|existing| existing == &check) {
+            if include_check(
+                check.trim().is_empty(),
+                matched,
+                matched && base.iter().any(|existing| existing == &check),
+                || format!("pr-policy.json: empty check for {name}"),
+            )? {
                 base.push(Value::String(check));
             }
         }
@@ -293,12 +973,14 @@ fn bind_repository_checks(settings: &mut Map<String, Value>, repo: &str) -> Resu
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7facd7d8822bbd6b077e41d9540677c8647143619d0802de103ddf4face7dd0d Supply the OS NotFound observation and original bytes to optional_file.
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+    optional_file(fs::read(path).map_err(|e| {
+        (
+            e.kind() == io::ErrorKind::NotFound,
+            format!("{}: {e}", path.display()),
+        )
+    }))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -309,27 +991,25 @@ struct TemplateIdentity {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a973fcecca6e284cd62228a3f515de25e692598e0026d8193c1a7e2295d75eb3 Translate JSON field kinds for registry_path and insert the selected path into the ordered set.
 fn add_workflow(
     policy: &Value,
     paths: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
-    if !policy.is_object() {
-        return Err("host configuration must be an object".into());
-    }
-    if let Some(registries) = policy.get("registries") {
-        let registries = registries.as_object().ok_or("invalid registries object")?;
-        if let Some(path) = registries.get("workflow") {
-            paths.insert(
-                path.as_str()
-                    .ok_or("invalid workflow registry path")?
-                    .to_owned(),
-            );
-        }
+    let registry = policy.get("registries");
+    let workflow = registry.and_then(|v| v.get("workflow"));
+    if let Some(path) = registry_path(
+        policy.is_object(),
+        registry.map(Value::is_object),
+        workflow.map(Value::as_str),
+    )? {
+        paths.insert(path.to_owned());
     }
     Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f67d618dd4cc17f9c5d7a477bdddbaf8e2467d1066c2099e3714e0a81cd38b02 Resolve host paths and decode JSON for selector and direct_config, iterating the ordered platform path set.
 fn registered_workflows(root: &Path) -> Result<std::collections::BTreeSet<String>, String> {
     use std::collections::BTreeSet;
     let mut workflows = BTreeSet::new();
@@ -338,40 +1018,35 @@ fn registered_workflows(root: &Path) -> Result<std::collections::BTreeSet<String
         return Ok(workflows);
     };
     let config = crate::codec::json(&bytes).map_err(|e| format!("{}: {e}", entry.display()))?;
-    let Some(schema) = config["schema"]
-        .as_str()
-        .filter(|s| s.starts_with("chrono-git-configs/"))
-    else {
-        add_workflow(&config, &mut workflows)?;
-        return Ok(workflows);
-    };
-    let platforms = config["platforms"]
-        .as_object()
-        .filter(|rows| !rows.is_empty())
-        .ok_or("missing platform configurations")?;
-    let mut configs = BTreeSet::new();
-    for platform in platforms.values() {
-        match schema {
-            "chrono-git-configs/v1" => {
-                configs.insert(platform.as_str().ok_or("missing platform policy path")?);
-            }
-            _ => {
-                return Err(format!(
-                    "unsupported Git config selector {schema}, use chrono-git-configs/v1"
-                ));
-            }
+    let schema = config["schema"].as_str().unwrap_or_default();
+    let platforms = config["platforms"].as_object();
+    match selector(schema, platforms.map_or(0, Map::len)) {
+        ConfigKind::Direct => {
+            add_workflow(&config, &mut workflows)?;
+            return Ok(workflows);
         }
+        ConfigKind::Missing => return Err("missing platform configurations".into()),
+        ConfigKind::Unsupported => {
+            return Err(format!(
+                "unsupported Git config selector {schema}, use chrono-git-configs/v1"
+            ));
+        }
+        ConfigKind::Platforms => {}
     }
+    let configs = platforms
+        .ok_or("missing platform configurations")?
+        .values()
+        .map(|p| p.as_str().ok_or("missing platform policy path"))
+        .collect::<Result<BTreeSet<_>, _>>()?;
     for registered in configs {
         let path = crate::files::checked_path(root, registered)?;
         let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let policy = crate::codec::json(&bytes).map_err(|e| format!("{registered}: {e}"))?;
-        if policy.get("platforms").is_some() {
-            return Err(format!(
-                "{registered}: expected a direct host configuration"
-            ));
-        }
-        add_workflow(&policy, &mut workflows).map_err(|e| format!("{registered}: {e}"))?;
+        direct_config(
+            policy.get("platforms").is_some(),
+            || add_workflow(&policy, &mut workflows).map_err(|e| format!("{registered}: {e}")),
+            || format!("{registered}: expected a direct host configuration"),
+        )?;
     }
     Ok(workflows)
 }
@@ -385,6 +1060,7 @@ struct FileChange {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d73ce5b88a1af6c88e49ce99b0e586586ff662c7ca6bd02cc94e6f9012537dd4 Deserialize the borrowed top-level JSON token and its branch text.
 fn workflow_target<'a>(registered: &str, bytes: &'a [u8]) -> Result<(&'a str, String), String> {
     #[derive(serde::Deserialize)]
     struct Workflow<'a> {
@@ -400,29 +1076,29 @@ fn workflow_target<'a>(registered: &str, bytes: &'a [u8]) -> Result<(&'a str, St
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a6ec7fb3e5ec4b5603af195f3e0da0d162ec7b20e06efebc92fe4220b9806501 Supply checked workflow files, decoded names and Unicode whitespace observations to merge_target.
 fn source_target(root: &Path) -> Result<String, String> {
     let mut target = None;
     for registered in registered_workflows(root)? {
         let path = crate::files::checked_path(root, &registered)?;
         let bytes = fs::read(path).map_err(|e| format!("{registered}: {e}"))?;
         let (_, branch) = workflow_target(&registered, &bytes)?;
-        if branch.trim().is_empty() {
-            return Err(format!("{registered}: missing template target branch"));
-        }
-        if let Some(previous) = &target {
-            if previous != &branch {
-                return Err(format!(
-                    "{registered}: template target {branch:?} differs from {previous:?}"
-                ));
-            }
-        } else {
-            target = Some(branch);
-        }
+        let blank = branch.trim().is_empty();
+        target = merge_target(
+            target,
+            branch,
+            blank,
+            format!("{registered}: missing template target branch"),
+            |previous, branch| {
+                format!("{registered}: template target {branch:?} differs from {previous:?}")
+            },
+        )?;
     }
     target.ok_or_else(|| "source template requires a registered workflow target".into())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 073986417d5c8651e6477cfff6e434d9ef3dd154cf1aee042a167503c0b28950 Resolve native paths for migrate and separate_output, supplying JSON token replacement and mode reads to workflow_edit.
 fn workflow_changes(
     root: &Path,
     answers: &str,
@@ -434,85 +1110,98 @@ fn workflow_changes(
         serde_yaml_ng::from_str(answers).map_err(|e| format!("template-answers.yml: {e}"))?;
     let old_branch = inherited_target(&source.dev_branch);
     let mut changes = Vec::new();
-    if source.repository.eq_ignore_ascii_case(repo) || old_branch == branch {
+    if !migrate(
+        source.repository.eq_ignore_ascii_case(repo),
+        old_branch,
+        branch,
+    ) {
         return Ok(changes);
     }
     for registered in registered_workflows(root)? {
         let path = crate::files::checked_path(root, &registered)?;
-        if path == root.join(".chrono-harness/pr.json")
-            || path == root.join(".chrono-harness/template-answers.yml")
-        {
+        if !separate_output(
+            path == root.join(".chrono-harness/pr.json"),
+            path == root.join(".chrono-harness/template-answers.yml"),
+        ) {
             return Err(format!(
                 "{registered}: workflow registry overlaps another setup output"
             ));
         }
         let bytes = fs::read(&path).map_err(|e| format!("{registered}: {e}"))?;
         let (raw, target) = workflow_target(&registered, &bytes)?;
-        if target == old_branch {
-            // RawValue borrows this exact top-level token from the input, preserving all other bytes.
-            let start = raw.as_ptr().addr() - bytes.as_ptr().addr();
-            let mut next = bytes.clone();
-            next.splice(
-                start..start + raw.len(),
-                serde_json::to_vec(branch).map_err(|e| e.to_string())?,
-            );
-            let mode = fs::metadata(&path)
-                .map_err(|e| format!("{registered}: {e}"))?
-                .permissions()
-                .mode();
-            changes.push(FileChange {
-                path,
-                previous: Some(bytes),
-                next: Some(next),
-                mode,
-            });
+        // RawValue borrows this exact top-level token from the input.
+        let start = raw.as_ptr().addr() - bytes.as_ptr().addr();
+        let token = start..start + raw.len();
+        if let Some(change) =
+            workflow_edit(&target, old_branch, || -> Result<FileChange, String> {
+                let mut next = bytes.clone();
+                next.splice(
+                    token,
+                    serde_json::to_vec(branch).map_err(|e| e.to_string())?,
+                );
+                let mode = fs::metadata(&path)
+                    .map_err(|e| format!("{registered}: {e}"))?
+                    .permissions()
+                    .mode();
+                Ok(FileChange {
+                    path,
+                    previous: Some(bytes),
+                    next: Some(next),
+                    mode,
+                })
+            })?
+        {
+            changes.push(change);
         }
     }
     Ok(changes)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d8ccebfddb7df958e8e9021b9e702b60220dfb5e4b7ecaacb82894a9db53f63a Bind indices to native paths and forward or reversed file contents for transaction.
 fn apply_changes(changes: &[FileChange]) -> Result<(), String> {
-    for (index, change) in changes.iter().enumerate() {
-        if let Err(mut error) = write_changed(
-            &change.path,
-            change.previous.as_deref(),
-            change.next.as_deref(),
-            change.mode,
-        ) {
-            for done in changes[..index].iter().rev() {
-                if let Err(rollback) = write_changed(
-                    &done.path,
-                    done.next.as_deref(),
-                    done.previous.as_deref(),
-                    done.mode,
-                ) {
-                    error.push_str(&format!("; restoring {}: {rollback}", done.path.display()));
-                }
-            }
-            return Err(error);
-        }
-    }
-    Ok(())
+    transaction(
+        changes.len(),
+        |i| {
+            let change = &changes[i];
+            write_changed(
+                &change.path,
+                change.previous.as_deref(),
+                change.next.as_deref(),
+                change.mode,
+            )
+        },
+        |i| {
+            let done = &changes[i];
+            write_changed(
+                &done.path,
+                done.next.as_deref(),
+                done.previous.as_deref(),
+                done.mode,
+            )
+            .map_err(|rollback| format!("; restoring {}: {rollback}", done.path.display()))
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3959275aa9eaa6cec89f7d76960d1e0e619428c19571722fc833fe24a78f9dfb Supply atomic file replacement and removal primitives to change_bytes.
 fn write_changed(
     path: &Path,
     previous: Option<&[u8]>,
     next: Option<&[u8]>,
     mode: u32,
 ) -> Result<(), String> {
-    if previous == next {
-        return Ok(());
-    }
-    match next {
-        Some(bytes) => crate::shared::replace(path, bytes, mode),
-        None => fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display())),
-    }
+    change_bytes(
+        previous,
+        next,
+        |bytes| crate::shared::replace(path, bytes, mode),
+        || fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display())),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5d13404c6e6c6a0d5b15f73ec134027e927e806da520b736b08acf15bc0d294f Bind local filesystem and command arguments to prepare_host.
 pub fn prepare(
     root: &Path,
     event: Option<&Path>,
@@ -522,6 +1211,7 @@ pub fn prepare(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 910e1e5cc70355c6ff0411d0031fde152a15f19281990fc496d9c6e9c2a08e12 Supply Git, event, mise, lock and policy adapters for origin_target, source_branch, selected and setup_changes.
 pub fn prepare_host(
     root: &Path,
     event: Option<&Path>,
@@ -531,43 +1221,37 @@ pub fn prepare_host(
 ) -> Result<String, String> {
     let origin = run("git", &["config", "--get", "remote.origin.url"])?;
     let repo = repository(origin.trim())?;
-    if let Some(name) = template_repository {
-        let valid = name.split_once('/').is_some_and(|(owner, project)| {
+    let valid = template_repository.is_none_or(|name| {
+        name.split_once('/').is_some_and(|(owner, project)| {
             crate::verified_bindings::github_repository(
                 b"github.com",
                 owner.as_bytes(),
                 project.as_bytes(),
             )
-        });
-        if !valid {
-            return Err("expected --template-repository OWNER/REPO".into());
-        }
-    }
-    let origin_branch =
-        if template_repository.is_some_and(|source| source.eq_ignore_ascii_case(repo)) {
-            None
-        } else {
-            Some(
-                match event
-                    .map(|path| event_branch(path, repo))
-                    .transpose()?
-                    .flatten()
-                {
-                    Some(branch) => branch,
-                    None => run("git", &["ls-remote", "--symref", "origin", "HEAD"])?
-                        .lines()
-                        .filter_map(|line| line.split_once('\t'))
-                        .find_map(|(target, name)| {
-                            (name == "HEAD")
-                                .then(|| target.strip_prefix("ref: refs/heads/"))
-                                .flatten()
-                        })
-                        .filter(|s| !s.is_empty())
-                        .ok_or("origin does not advertise its default branch")?
-                        .to_owned(),
-                },
-            )
-        };
+        })
+    });
+    let origin_branch = origin_target(
+        valid,
+        template_repository.is_some_and(|source| source.eq_ignore_ascii_case(repo)),
+        || {
+            event
+                .map(|path| event_branch(path, repo))
+                .transpose()
+                .map(Option::flatten)
+        },
+        || {
+            run("git", &["ls-remote", "--symref", "origin", "HEAD"])?
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .find_map(|(target, name)| {
+                    advertised(name, target.strip_prefix("ref: refs/heads/"))
+                })
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| "origin does not advertise its default branch".to_owned())
+        },
+        "expected --template-repository OWNER/REPO".to_owned(),
+    )?;
     let tools: Map<String, Value> =
         serde_json::from_str(&run("mise", &["ls", "--current", "--json"])?)
             .map_err(|e| format!("mise selection: {e}"))?;
@@ -577,44 +1261,36 @@ pub fn prepare_host(
     directory
         .lock()
         .map_err(|e| format!("{}: {e}", policy.display()))?;
-    let branch = match origin_branch {
-        Some(branch) => branch,
-        None => source_target(root)?,
-    };
+    let branch = source_branch(origin_branch, || source_target(root))?;
     let answers = policy.join("template-answers.yml");
     let old_answers =
         fs::read_to_string(&answers).map_err(|e| format!("{}: {e}", answers.display()))?;
     let new_answers = update_answers(&old_answers, repo, &branch)?;
     let pr = policy.join("pr.json");
     let old_pr = read_optional(&pr)?;
-    let new_pr = if tools.contains_key("http:chrono-pr") {
-        let bytes =
-            fs::read(policy.join("pr-policy.json")).map_err(|e| format!("pr-policy.json: {e}"))?;
-        let mut settings: Map<String, Value> =
-            serde_json::from_slice(&bytes).map_err(|e| format!("pr-policy.json: {e}"))?;
-        bind_repository_checks(&mut settings, repo)?;
-        settings.insert("repository".into(), repo.into());
-        settings.insert("base".into(), branch.as_str().into());
-        let mut output = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
-        output.push(b'\n');
-        Some(output)
-    } else {
-        None
-    };
-    let (update_answers_file, sync_rules) =
-        source_updates(ci, tools.contains_key("http:chrono-instructions"));
+    let new_pr = selected(
+        tools.contains_key("http:chrono-pr"),
+        || -> Result<_, String> {
+            let bytes = fs::read(policy.join("pr-policy.json"))
+                .map_err(|e| format!("pr-policy.json: {e}"))?;
+            let mut settings: Map<String, Value> =
+                serde_json::from_slice(&bytes).map_err(|e| format!("pr-policy.json: {e}"))?;
+            bind_repository_checks(&mut settings, repo)?;
+            settings.insert("repository".into(), repo.into());
+            settings.insert("base".into(), branch.as_str().into());
+            let mut output = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
+            output.push(b'\n');
+            Ok(output)
+        },
+    )?;
     let pr_change = FileChange {
         path: pr,
         previous: old_pr,
         next: new_pr,
         mode: 0o600,
     };
-    if !update_answers_file {
-        apply_changes(&[pr_change])?;
-        return Ok(format!("Configured {repo} on {branch}"));
-    }
-    let mut changes = workflow_changes(root, &old_answers, repo, &branch)?;
-    if sync_rules {
+    let workflows = || workflow_changes(root, &old_answers, repo, &branch);
+    let sync = || {
         run(
             "mise",
             &[
@@ -625,21 +1301,28 @@ pub fn prepare_host(
                 "--host-root",
                 ".",
             ],
-        )?;
-    }
-    changes.push(pr_change);
-    // The answers identify a completed binding. Apply them last so interrupted writes can be retried.
-    changes.push(FileChange {
-        path: answers,
-        previous: Some(old_answers.into_bytes()),
-        next: Some(new_answers.into_bytes()),
-        mode: 0o600,
-    });
+        )
+        .map(|_| ())
+    };
+    let changes = setup_changes(
+        ci,
+        tools.contains_key("http:chrono-instructions"),
+        workflows,
+        sync,
+        pr_change,
+        FileChange {
+            path: answers,
+            previous: Some(old_answers.as_bytes().to_vec()),
+            next: Some(new_answers.into_bytes()),
+            mode: 0o600,
+        },
+    )?;
     apply_changes(&changes)?;
     Ok(format!("Configured {repo} on {branch}"))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4c13c6129a799939f81e67409bb2030a79c58fee720ba3baa01f3a96d7ae09bc Pass the host CI environment, native command status and UTF-8 decoder to prepare_host and command_text.
 pub fn run(template_repository: Option<&str>) -> Result<String, String> {
     let ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true");
     let event = ci.then(|| std::env::var_os("GITHUB_EVENT_PATH")).flatten();
@@ -654,14 +1337,11 @@ pub fn run(template_repository: Option<&str>) -> Result<String, String> {
                 .stderr(Stdio::inherit())
                 .output()
                 .map_err(|e| format!("{program}: {e}"))?;
-            if !output.status.success() {
-                return Err(format!(
-                    "{program} {} exited {}",
-                    args.join(" "),
-                    output.status
-                ));
-            }
-            String::from_utf8(output.stdout).map_err(|e| format!("{program}: {e}"))
+            command_text(
+                output.status.success(),
+                || String::from_utf8(output.stdout).map_err(|e| format!("{program}: {e}")),
+                || format!("{program} {} exited {}", args.join(" "), output.status),
+            )
         },
     )
 }
@@ -669,6 +1349,7 @@ pub fn run(template_repository: Option<&str>) -> Result<String, String> {
 /// Produce the finite POSIX dispatch table for a fresh checkout. The selector only
 /// matches an observed key. Unknown keys fail before a download or link update.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3046b1ccbd86047cf682fc20c6ab0c207670f67d6c3c7ec88020d6fef1ab00c6 Format the POSIX dispatch table from ci_manager, ci_mise_asset, ci_mise_digest, ci_storage and ci_link choices.
 pub fn ci_install_table(check_storage_and_links: bool) -> String {
     use crate::verified_bindings::{
         ci_link, ci_manager, ci_mise_asset, ci_mise_digest, ci_storage,
@@ -715,6 +1396,7 @@ pub fn ci_install_table(check_storage_and_links: bool) -> String {
 /// Execute the same registered link operation with an existing mise or a
 /// checksum-checked, short-lived manager from the hosted platform recipe.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 014a4f1e8a0a5106303964005c7c191ab4e5ae1615558f35b109b911033b72c7 Provide the public installation callback to with_ci_manager.
 pub fn ci_install_tools(tools: &[std::ffi::OsString]) -> Result<u8, String> {
     with_ci_manager(
         "bootstrap-mise.",
@@ -726,32 +1408,36 @@ pub fn ci_install_tools(tools: &[std::ffi::OsString]) -> Result<u8, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary abc40a0cbc3897c407efa19c6b460c86029e563034e529d58768cf5ece79eb5a Format the observed public shell path, line and diagnostic using entry_style.
 fn entry_message(line: u32, message: &str) -> String {
-    match std::env::var_os("CHRONO_PUBLIC_SH_ENTRY") {
-        Some(path) if cfg!(target_os = "macos") => {
-            format!("{}: line {line}: {message}", Path::new(&path).display())
-        }
-        Some(path) => format!("{}: {line}: {message}", Path::new(&path).display()),
-        None => message.to_owned(),
+    let path = std::env::var_os("CHRONO_PUBLIC_SH_ENTRY");
+    let style = entry_style(path.is_some(), cfg!(target_os = "macos"));
+    let path = path.as_deref().unwrap_or_default();
+    match style {
+        EntryStyle::Mac => format!("{}: line {line}: {message}", Path::new(path).display()),
+        EntryStyle::Posix => format!("{}: {line}: {message}", Path::new(path).display()),
+        EntryStyle::Plain => message.to_owned(),
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary cfd79ec6fc293da9f2da9eb96dee9286dbede1854a0104c65c68f4c0440c0833 Pass native spawn errors to lookup_failure, resolve the requested PATH diagnostic and encode the Unix status.
 fn entry_output(command: &mut Command, line: u32) -> Result<std::process::Output, String> {
     use std::os::unix::process::ExitStatusExt;
     match command.output() {
         Ok(output) => Ok(output),
-        Err(e)
-            if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some()
-                && matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) =>
-        {
-            let missing = e.kind() == io::ErrorKind::NotFound;
-            let mac = cfg!(target_os = "macos");
+        Err(e) => {
             let mut program = PathBuf::from(command.get_program());
-            if !missing && mac && program.components().count() == 1 {
+            let Some((search, reason, code)) = lookup_failure(
+                std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some(),
+                e.kind() == io::ErrorKind::NotFound,
+                e.kind() == io::ErrorKind::PermissionDenied,
+                cfg!(target_os = "macos"),
+                program.components().count() == 1,
+            ) else {
+                return Err(e.to_string());
+            };
+            if search {
                 if let Some(path) = std::env::var_os("PATH").and_then(|p| {
                     std::env::split_paths(&p)
                         .map(|dir| dir.join(&program))
@@ -760,29 +1446,21 @@ fn entry_output(command: &mut Command, line: u32) -> Result<std::process::Output
                     program = path;
                 }
             }
-            let reason = if !missing {
-                "Permission denied"
-            } else if mac {
-                "command not found"
-            } else {
-                "not found"
-            };
             eprintln!(
                 "{}",
                 entry_message(line, &format!("{}: {reason}", program.display()))
             );
-            let code = missing_command_status(missing, mac);
             Ok(std::process::Output {
                 status: std::process::ExitStatus::from_raw(i32::from(code) << 8),
                 stdout: Vec::new(),
                 stderr: Vec::new(),
             })
         }
-        Err(e) => Err(e.to_string()),
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c8ecf6feac84e96e61a415cd61c2b9d1203f95fd1da5bb19e17d194c9fac9e6b Supply inherited streams and the process exit or signal to shell_exit.
 fn entry_run(command: &mut Command, line: u32) -> Result<u8, String> {
     use std::os::unix::process::ExitStatusExt;
     let status = entry_output(
@@ -800,15 +1478,12 @@ fn entry_run(command: &mut Command, line: u32) -> Result<u8, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary aa4b9fe55e34554df841a17e42a2560dfc36c2da05033494f45ad2a13c9b69e4 Print the parameter diagnostic returned by parameter.
 fn missing_parameter(line: u32, name: &str, required: Option<&str>) -> u8 {
     let mac = cfg!(target_os = "macos");
-    let detail = required.unwrap_or(if mac {
-        "unbound variable"
-    } else {
-        "parameter not set"
-    });
+    let (detail, code) = parameter(mac, required);
     eprintln!("{}", entry_message(line, &format!("{name}: {detail}")));
-    if mac { 1 } else { 2 }
+    code
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -868,15 +1543,19 @@ struct CompilerBinding {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 525b125e3a23909b3b2c61ace3413d4beef1dc8a17341067b16ff7d2b793eb79 Iterate native PATH components and supply file and EXEC_OK probes to executable_probe.
 fn path_has_program(name: &str) -> bool {
     let paths = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&paths).any(|dir| {
         let path = dir.join(name);
-        path.is_file() && rustix::fs::access(&path, rustix::fs::Access::EXEC_OK).is_ok()
+        executable_probe(path.is_file(), || {
+            rustix::fs::access(&path, rustix::fs::Access::EXEC_OK).is_ok()
+        })
     })
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5b4517f9ac41296df40c1d8fc6a18ccae5fd9d7f137a6cb611e0dcc984c0a77d Construct a native Command with the optional mise trust directory.
 fn staged_command(name: &str, directory: Option<&Path>) -> Command {
     let mut command = Command::new(name);
     if let Some(directory) = directory {
@@ -886,6 +1565,7 @@ fn staged_command(name: &str, directory: Option<&Path>) -> Command {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 522a2bf1c45fe6b92f0f8feea492ba5daf2bb3f44ea2a43c1f8b7dbb880f958f Create the stage file, pipe and command arguments and join the awk worker for pipeline.
 fn refresh_component_recipe(
     plan: &ComponentInstall,
     recipe: &Path,
@@ -939,9 +1619,11 @@ fn refresh_component_recipe(
             });
             let result = entry_output(sed.stdin(reader), plan.lines.refresh);
             drop(sed);
-            awk.join()
-                .map_err(|_| "awk worker did not finish".to_string())??;
-            result
+            let worker = awk
+                .join()
+                .map_err(|_| "awk worker did not finish".to_string())
+                .and_then(|r| r);
+            pipeline(result, worker)
         })?
     } else {
         entry_output(sed.arg(recipe).stdin(Stdio::inherit()), plan.lines.refresh)?
@@ -953,6 +1635,7 @@ fn refresh_component_recipe(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 975ec8cf4cb4e29048da8c35dd5780cea587168f2cb0ed8b56ed1f2b6a56ca02 Supply uname, dpkg-query, stage file and apt commands to package_update and on_success.
 fn prepare_component_binutils(
     plan: &ComponentBinutils,
     stage: &Path,
@@ -964,55 +1647,54 @@ fn prepare_component_binutils(
         command("uname").arg("-s").stderr(Stdio::inherit()),
         plan.platform_line,
     )?;
-    if &platform.stdout[..command_path_end(&platform.stdout)] != b"Linux" {
-        return Ok(0);
-    }
-    let query = entry_output(
-        command("dpkg-query")
-            .args(["-W", "-f=${Version}", "binutils-x86-64-linux-gnu"])
-            .stderr(Stdio::inherit()),
-        plan.query_line,
-    )?;
-    if !crate::verified_bindings::hosted_setup::needs_package(
+    package_update(
+        &platform.stdout[..command_path_end(&platform.stdout)],
         plan.version.as_bytes(),
-        &query.stdout[..command_path_end(&query.stdout)],
-    ) {
-        return Ok(0);
-    }
-    *line = plan.source_line;
-    let list = stage.join("binutils.list");
-    let mut file = fs::File::create(&list).map_err(|error| error.to_string())?;
-    writeln!(file, "{}", plan.source).map_err(|error| error.to_string())?;
-    drop(file);
-    let mut source_list = std::ffi::OsString::from("Dir::Etc::sourcelist=");
-    source_list.push(list);
-    let apt = || {
-        let mut cmd = command("sudo");
-        cmd.args(["apt-get", "-o"]).arg(&source_list).args([
-            "-o",
-            "Dir::Etc::sourceparts=-",
-            "-o",
-            "APT::Get::List-Cleanup=false",
-        ]);
-        cmd
-    };
-    *line = plan.update_line;
-    let status = entry_run(apt().arg("update"), *line)?;
-    if status != 0 {
-        return Ok(status);
-    }
-    *line = plan.install_line;
-    entry_run(
-        apt()
-            .args([
-                "install",
-                "--yes",
-                "--no-remove",
-                "--no-install-recommends",
-                "--allow-downgrades",
-            ])
-            .arg(format!("binutils={}", plan.version)),
-        *line,
+        || {
+            let mut query = entry_output(
+                command("dpkg-query")
+                    .args(["-W", "-f=${Version}", "binutils-x86-64-linux-gnu"])
+                    .stderr(Stdio::inherit()),
+                plan.query_line,
+            )?;
+            query.stdout.truncate(command_path_end(&query.stdout));
+            Ok(query.stdout)
+        },
+        || {
+            *line = plan.source_line;
+            let list = stage.join("binutils.list");
+            let mut file = fs::File::create(&list).map_err(|error| error.to_string())?;
+            writeln!(file, "{}", plan.source).map_err(|error| error.to_string())?;
+            drop(file);
+            let mut source_list = std::ffi::OsString::from("Dir::Etc::sourcelist=");
+            source_list.push(list);
+            let apt = || {
+                let mut cmd = command("sudo");
+                cmd.args(["apt-get", "-o"]).arg(&source_list).args([
+                    "-o",
+                    "Dir::Etc::sourceparts=-",
+                    "-o",
+                    "APT::Get::List-Cleanup=false",
+                ]);
+                cmd
+            };
+            *line = plan.update_line;
+            on_success(entry_run(apt().arg("update"), *line), || {
+                *line = plan.install_line;
+                entry_run(
+                    apt()
+                        .args([
+                            "install",
+                            "--yes",
+                            "--no-remove",
+                            "--no-install-recommends",
+                            "--allow-downgrades",
+                        ])
+                        .arg(format!("binutils={}", plan.version)),
+                    *line,
+                )
+            })
+        },
     )
 }
 
@@ -1040,44 +1722,26 @@ struct ComponentLines {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4c9fb478a3d1e67e4f13989ae6620c316d8700fc1f331dae8b1cb459751f5bbe Decode the recipe, map native path components and file identities to validate_plan and same_directory, and supply Homebrew and link actions to prepare_links and on_success.
 pub fn ci_install_component(request: &Path, args: &[std::ffi::OsString]) -> Result<u8, String> {
     let bytes = fs::read(request).map_err(|error| error.to_string())?;
     let plan: ComponentInstall =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    if plan.stage_prefix.is_empty()
-        || !plan
-            .stage_prefix
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-    {
-        return Err("invalid CI stage prefix".into());
-    }
-    if let Some(recipe) = &plan.recipe {
-        if recipe.as_os_str().is_empty()
-            || !recipe
-                .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)))
-        {
-            return Err("expected a checkout-relative CI recipe".into());
-        }
-    }
-    if let Some(filter) = &plan.filter {
-        if plan.recipe.is_none()
-            || filter.tools.is_empty()
-            || filter.tools.iter().any(|name| {
-                name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-        {
-            return Err("expected a recipe with named CI tool sections".into());
-        }
-    }
+    validate_plan(
+        plan.stage_prefix.as_bytes(),
+        plan.recipe.as_ref().map(|recipe| {
+            !recipe.as_os_str().is_empty()
+                && recipe
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+        }),
+        plan.filter.as_ref().map(|filter| filter.tools.as_slice()),
+    )?;
     let tools: Vec<std::ffi::OsString> = plan.tools.iter().map(Into::into).collect();
     let requested = use_component_arguments(plan.accept_tool_arguments, args.len()).then_some(args);
     for declaration in &plan.tools {
         if let Some((name, _)) = declaration.split_once('=') {
-            if !plan.fixed_lines.contains_key(name) {
-                return Err(format!("missing CI diagnostic line for {name}"));
-            }
+            diagnostic_line(plan.fixed_lines.contains_key(name), name)?;
         }
     }
     let cwd = std::env::var_os("PWD")
@@ -1086,7 +1750,7 @@ pub fn ci_install_component(request: &Path, args: &[std::ffi::OsString]) -> Resu
                 use std::os::unix::fs::MetadataExt;
                 Path::new(".")
                     .metadata()
-                    .is_ok_and(|c| c.dev() == m.dev() && c.ino() == m.ino())
+                    .is_ok_and(|c| same_directory(c.dev(), c.ino(), m.dev(), m.ino()))
             })
         })
         .map(PathBuf::from)
@@ -1101,37 +1765,45 @@ pub fn ci_install_component(request: &Path, args: &[std::ffi::OsString]) -> Resu
             } else {
                 &cwd
             };
-            if let Some(line) = plan.coreutils_line {
+            let prepared = if let Some(line) = plan.coreutils_line {
                 let mac =
                     std::env::var_os("RUNNER_OS").as_deref() == Some(std::ffi::OsStr::new("macOS"));
                 let unit = std::env::var_os("GITHUB_JOB").as_deref()
                     == Some(std::ffi::OsStr::new("unit_ci"));
-                if mac && unit && needs_coreutils(true, mac, unit, path_has_program("gtimeout")) {
-                    *cleanup_line = line;
-                    let code = entry_run(
-                        staged_command("brew", hosted.then_some(directory))
-                            .args(["install", "coreutils"]),
-                        line,
-                    )?;
-                    if code != 0 {
-                        return Ok(code);
-                    }
-                }
-            }
-            link_tools_at(
-                manager,
-                &tools,
-                requested,
-                false,
-                cleanup_line,
-                Some((&plan, directory, hosted)),
-            )
+                prepare_links(
+                    Some(line),
+                    mac,
+                    unit,
+                    mac && unit && path_has_program("gtimeout"),
+                    || {
+                        *cleanup_line = line;
+                        entry_run(
+                            staged_command("brew", hosted.then_some(directory))
+                                .args(["install", "coreutils"]),
+                            line,
+                        )
+                    },
+                )
+            } else {
+                Ok(0)
+            };
+            on_success(prepared, || {
+                link_tools_at(
+                    manager,
+                    &tools,
+                    requested,
+                    false,
+                    cleanup_line,
+                    Some((&plan, directory, hosted)),
+                )
+            })
         },
     )
 }
 
 /// Resolve the manager and retain its temporary directory throughout the installation.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 33bc8b7162590260243d236bb0cd0336aac59bf7bf8936102abb5ff69bbfa287 Pass the caller OS string and installation callback to run_ci_manager without a component recipe.
 pub(crate) fn with_ci_manager(
     stage_prefix: &str,
     data_directory: Option<&std::ffi::OsStr>,
@@ -1141,13 +1813,14 @@ pub(crate) fn with_ci_manager(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 82b550259777961e0659e49119c14598fbb78c4d03a4b61aa10ec811f6ad5c8e Bind process status, temporary directory, download, checksum, mode and removal operations to choose_manager, check_stage, stage_after_refresh, bind_manager and cleanup_result.
 fn run_ci_manager(
     stage_prefix: &str,
     data_directory: Option<&std::ffi::OsStr>,
     component: Option<&ComponentInstall>,
     install: impl FnOnce(&std::ffi::OsStr, Option<&Path>, bool, &mut u32) -> Result<u8, String>,
 ) -> Result<u8, String> {
-    use crate::verified_bindings::{ci_manager, ci_mise_asset, ci_mise_digest};
+    use crate::verified_bindings::{ci_mise_asset, ci_mise_digest};
     use std::ffi::OsStr;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -1160,11 +1833,10 @@ fn run_ci_manager(
     let manager_mode = ci_manager(available, hosted);
     let recipe = component.and_then(|plan| plan.recipe.as_deref());
     let staged_recipe = stage_component_recipe(recipe.is_some(), hosted);
-    if manager_mode == "unavailable" {
-        return Err("Install mise and run mise trust in the checkout".into());
-    }
-    if manager_mode == "existing" && !staged_recipe {
-        return install(OsStr::new("mise"), None, hosted, &mut cleanup_line);
+    match choose_manager(available, hosted, recipe.is_some()) {
+        Manager::Reject => return Err("Install mise and run mise trust in the checkout".into()),
+        Manager::Existing => return install(OsStr::new("mise"), None, hosted, &mut cleanup_line),
+        Manager::Stage => {}
     }
     let configured = |tool: &str| {
         let mut cmd = Command::new(tool);
@@ -1227,14 +1899,12 @@ fn run_ci_manager(
         let mut bytes = out.stdout;
         bytes.truncate(command_path_end(&bytes));
         let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
-        if path.parent() != Some(parent.as_path())
-            || !path
-                .file_name()
-                .is_some_and(|n| n.as_encoded_bytes().starts_with(stage_prefix.as_bytes()))
-            || !path.symlink_metadata().is_ok_and(|m| m.is_dir())
-        {
-            return Err("mktemp did not return the requested directory".into());
-        }
+        check_stage(
+            path.parent() == Some(parent.as_path()),
+            path.file_name()
+                .is_some_and(|n| n.as_encoded_bytes().starts_with(stage_prefix.as_bytes())),
+            path.symlink_metadata().is_ok_and(|m| m.is_dir()),
+        )?;
         path
     } else {
         native_stage = tempfile::Builder::new()
@@ -1248,26 +1918,30 @@ fn run_ci_manager(
     let install = || -> Result<u8, String> {
         if let (Some(plan), Some(recipe)) = (component, recipe) {
             cleanup_line = plan.lines.refresh;
-            let code = refresh_component_recipe(plan, recipe, &stage)?;
-            if code != 0 {
-                return Ok(code);
-            }
-            exported = Some(stage.clone());
-            if let Some(binutils) = &plan.system_binutils {
-                let code = prepare_component_binutils(binutils, &stage, &mut cleanup_line)?;
-                if code != 0 {
-                    return Ok(code);
+            match stage_after_refresh(
+                refresh_component_recipe(plan, recipe, &stage),
+                || {
+                    exported = Some(stage.clone());
+                    match &plan.system_binutils {
+                        Some(binutils) => {
+                            prepare_component_binutils(binutils, &stage, &mut cleanup_line)
+                        }
+                        None => Ok(0),
+                    }
+                },
+                manager_mode == "existing",
+            )? {
+                Err(code) => return Ok(code),
+                Ok(true) => {
+                    return install(OsStr::new("mise"), Some(&stage), hosted, &mut cleanup_line);
                 }
+                Ok(false) => cleanup_line = plan.lines.platform_error,
             }
-            if manager_mode == "existing" {
-                return install(OsStr::new("mise"), Some(&stage), hosted, &mut cleanup_line);
-            }
-            cleanup_line = plan.lines.platform_error;
         }
         let configured = |name: &str| {
             let mut command = configured(name);
-            if let Some(directory) = &exported {
-                command.env("MISE_TRUSTED_CONFIG_PATHS", directory);
+            if recipe.is_some() {
+                command.env("MISE_TRUSTED_CONFIG_PATHS", &stage);
             }
             command
         };
@@ -1300,76 +1974,79 @@ fn run_ci_manager(
         if component.is_some() {
             cleanup_line = download_line;
         }
-        let code = entry_run(download.arg(&manager), download_line)?;
-        if code != 0 {
-            return Ok(code);
-        }
-
-        use std::io::Seek;
-        let mut input = tempfile::tempfile().map_err(|e| e.to_string())?;
-        writeln!(input, "{digest}  mise").map_err(|e| e.to_string())?;
-        input.rewind().map_err(|e| e.to_string())?;
-        let checksum_line = component.map_or(32, |p| p.lines.checksum);
-        if component.is_some() {
-            cleanup_line = checksum_line;
-        }
-        let checksum = entry_output(
-            configured("shasum")
-                .args(["-a", "256", "-c", "-"])
-                .current_dir(&stage)
-                .stdin(input)
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit()),
-            checksum_line,
-        )?
-        .status;
-        let code =
-            crate::verified_bindings::native_policy::shell_exit(checksum.code(), checksum.signal());
-        if code != 0 {
-            return Ok(code);
-        }
-        if public_entry {
-            let chmod_line = component.map_or(33, |p| p.lines.chmod);
-            if component.is_some() {
-                cleanup_line = chmod_line;
-            }
-            let code = entry_run(configured("chmod").arg("700").arg(&manager), chmod_line)?;
-            if code != 0 {
-                return Ok(code);
-            }
-        } else {
-            fs::set_permissions(&manager, fs::Permissions::from_mode(0o700))
-                .map_err(|e| e.to_string())?;
-        }
-        if component.is_some() && recipe.is_none() && hosted {
-            exported = std::env::var_os("PWD").map(PathBuf::from);
-        }
-        install(manager.as_os_str(), Some(&stage), hosted, &mut cleanup_line)
+        let downloaded = entry_run(download.arg(&manager), download_line);
+        let line = std::cell::Cell::new(cleanup_line);
+        let result = bind_manager(
+            downloaded,
+            || {
+                use std::io::Seek;
+                let mut input = tempfile::tempfile().map_err(|e| e.to_string())?;
+                writeln!(input, "{digest}  mise").map_err(|e| e.to_string())?;
+                input.rewind().map_err(|e| e.to_string())?;
+                let checksum_line = component.map_or(32, |p| p.lines.checksum);
+                if component.is_some() {
+                    line.set(checksum_line);
+                }
+                let checksum = entry_output(
+                    configured("shasum")
+                        .args(["-a", "256", "-c", "-"])
+                        .current_dir(&stage)
+                        .stdin(input)
+                        .stdout(Stdio::inherit())
+                        .stderr(Stdio::inherit()),
+                    checksum_line,
+                )?
+                .status;
+                Ok(crate::verified_bindings::native_policy::shell_exit(
+                    checksum.code(),
+                    checksum.signal(),
+                ))
+            },
+            || {
+                if public_entry {
+                    let chmod_line = component.map_or(33, |p| p.lines.chmod);
+                    if component.is_some() {
+                        line.set(chmod_line);
+                    }
+                    entry_run(configured("chmod").arg("700").arg(&manager), chmod_line)
+                } else {
+                    fs::set_permissions(&manager, fs::Permissions::from_mode(0o700))
+                        .map_err(|e| e.to_string())?;
+                    Ok(0)
+                }
+            },
+            || {
+                if component.is_some() && recipe.is_none() && hosted {
+                    exported = std::env::var_os("PWD").map(PathBuf::from);
+                }
+                let mut active = line.get();
+                let result = install(manager.as_os_str(), Some(&stage), hosted, &mut active);
+                line.set(active);
+                result
+            },
+        );
+        cleanup_line = line.get();
+        result
     };
-    let mut result = install();
-    if public_entry || staged_recipe {
-        if let Err(message) = &result {
-            eprintln!("{message}");
-            result = Ok(1);
-        }
-        let trap_line = if cfg!(target_os = "macos") {
-            cleanup_line
-        } else {
-            1
-        };
-        let mut remove = Command::new("rm");
-        if let Some(directory) = &exported {
-            remove.env("MISE_TRUSTED_CONFIG_PATHS", directory);
-        }
-        let cleanup = entry_run(remove.args(["-rf", "--"]).arg(stage), trap_line)?;
-        if cleanup != 0 {
-            return Ok(cleanup);
-        }
-    }
-    result
+    let result = install();
+    cleanup_result(
+        result,
+        public_entry || staged_recipe,
+        cleanup_line,
+        cfg!(target_os = "macos"),
+        |message| eprintln!("{message}"),
+        |trap_line| {
+            let mut remove = Command::new("rm");
+            if let Some(directory) = &exported {
+                remove.env("MISE_TRUSTED_CONFIG_PATHS", directory);
+            }
+            entry_run(remove.args(["-rf", "--"]).arg(stage), trap_line)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e1d8f4518e1bd10d4a00fde13d35e8e33bc592372c85e1567896d9db42f1cf9c Pass native tool arguments and the trust setting to link_tools_at.
 pub fn ci_link_tools(
     manager: &std::ffi::OsStr,
     tools: &[std::ffi::OsString],
@@ -1379,6 +2056,7 @@ pub fn ci_link_tools(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary bed00f2df820677580e63f814aba40917718d4d0f854dd8b0b7d40d6cf64f547 Supply native tool and environment lookups, process results and path file appends to link_sequence, valid_declaration, fixed_tool, resolve_tool and on_success.
 fn link_tools_at(
     manager: &std::ffi::OsStr,
     tools: &[std::ffi::OsString],
@@ -1391,6 +2069,7 @@ fn link_tools_at(
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::process::ExitStatusExt;
 
+    // verus-boundary bf4ff0f7e34e2fd41dd4912bb8e5feb8b3fbbec5bb195edc9ad1dda3c04350f5 Decode Unix exit and signal observations for shell_exit.
     fn exit(status: std::process::ExitStatus) -> u8 {
         crate::verified_bindings::native_policy::shell_exit(status.code(), status.signal())
     }
@@ -1420,8 +2099,11 @@ fn link_tools_at(
         return Ok(status);
     }
 
-    for item in requested.unwrap_or(tools) {
-        *cleanup_line = lines.map_or(46, |l| l.tool_loop);
+    let items = requested.unwrap_or(tools);
+    let line = std::cell::Cell::new(*cleanup_line);
+    let sequence = link_sequence(items.len(), |index| -> Result<Option<u8>, String> {
+        let item = &items[index];
+        line.set(lines.map_or(46, |l| l.tool_loop));
         let declaration = if requested.is_some() {
             // The shell matches fixed Action outputs against the caller's exact name.
             tools
@@ -1437,13 +2119,7 @@ fn link_tools_at(
         let (name, variable) = match declaration {
             Some(declaration) => {
                 let (name, variable) = declaration.split_once('=').unwrap_or((declaration, ""));
-                if name.is_empty()
-                    || name.starts_with('-')
-                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    || !variable
-                        .bytes()
-                        .all(|b| b.is_ascii_uppercase() || b == b'_')
-                {
+                if !valid_declaration(name.as_bytes(), variable.as_bytes()) {
                     return Err(format!("invalid CI tool declaration: {declaration}"));
                 }
                 (name, variable)
@@ -1467,16 +2143,16 @@ fn link_tools_at(
                 };
                 let detail = format!("missing fixed {subject} from the installation Action");
                 if let Some((p, _, _)) = component {
-                    *cleanup_line = p.fixed_lines[name];
-                    let status = missing_parameter(*cleanup_line, variable, Some(&detail));
+                    line.set(p.fixed_lines[name]);
+                    let status = missing_parameter(line.get(), variable, Some(&detail));
                     // The macOS shell uses its EXIT trap status for a failed
                     // parameter expansion after the component stage exists.
                     let has_trap = p.recipe.is_some() || manager != OsStr::new("mise");
-                    return Ok(fixed_output_status(
+                    return Ok(Some(fixed_output_status(
                         cfg!(target_os = "macos"),
                         has_trap,
                         status,
-                    ));
+                    )));
                 }
                 if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() {
                     let order = [
@@ -1492,33 +2168,36 @@ fn link_tools_at(
                         "chrono-judge-filemap",
                     ];
                     if let Some(index) = order.iter().position(|tool| *tool == name) {
-                        *cleanup_line = 50 + index as u32;
-                        return Ok(missing_parameter(*cleanup_line, variable, Some(&detail)));
+                        line.set(50 + index as u32);
+                        return Ok(Some(missing_parameter(line.get(), variable, Some(&detail))));
                     }
                 }
                 return Err(format!("{variable}: {detail}"));
             };
             let Some(mut prefix) = std::env::var_os("RUNNER_TEMP") else {
                 if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() {
-                    *cleanup_line = lines.map_or(63, |l| l.case_path.unwrap_or(l.fixed_path));
-                    return Ok(missing_parameter(*cleanup_line, "RUNNER_TEMP", None));
+                    line.set(lines.map_or(63, |l| l.case_path.unwrap_or(l.fixed_path)));
+                    return Ok(Some(missing_parameter(line.get(), "RUNNER_TEMP", None)));
                 }
                 return Err("RUNNER_TEMP: parameter not set".into());
             };
             prefix.push("/chrono-component.");
-            if !component_path(
+            match fixed_tool(
                 value.as_bytes(),
                 prefix.as_bytes(),
                 format!("/{name}").as_bytes(),
+                || rustix::fs::access(Path::new(&value), rustix::fs::Access::EXEC_OK).is_ok(),
             ) {
-                *cleanup_line = lines.map_or(65, |l| l.invalid_path);
-                return Err(format!("Invalid verified executable path for {name}"));
+                FixedTool::Invalid => {
+                    line.set(lines.map_or(65, |l| l.invalid_path));
+                    return Err(format!("Invalid verified executable path for {name}"));
+                }
+                FixedTool::NotExecutable => {
+                    line.set(lines.map_or(63, |l| l.fixed_path));
+                    return Ok(Some(1));
+                }
+                FixedTool::Use => value,
             }
-            if rustix::fs::access(Path::new(&value), rustix::fs::Access::EXEC_OK).is_err() {
-                *cleanup_line = lines.map_or(63, |l| l.fixed_path);
-                return Ok(1);
-            }
-            value
         } else {
             let manager_command = || -> Result<Command, String> {
                 let mut command = configured(manager);
@@ -1538,80 +2217,88 @@ fn link_tools_at(
                 command.arg("which").arg(tool).stdout(Stdio::piped());
                 Ok(command)
             };
-            let mut found = which()?
+            let found = which()?
                 .stderr(Stdio::null())
                 .output()
                 .map_err(|e| e.to_string())?;
-            if !found.status.success() {
-                let mut package = OsString::from("http:");
-                package.push(tool);
-                let status = entry_run(
-                    manager_command()?.arg("install").arg(package),
-                    lines.map_or(68, |l| l.install),
-                )?;
-                if status != 0 {
-                    return Ok(status);
-                }
-                found = entry_output(
-                    which()?.stderr(Stdio::inherit()),
-                    lines.map_or(69, |l| l.which),
-                )?;
-                if !found.status.success() {
-                    return Ok(exit(found.status));
-                }
-            }
-            found.stdout.truncate(command_path_end(&found.stdout));
-            OsString::from_vec(found.stdout)
+            let resolved = resolve_tool(
+                found.status.success(),
+                found.stdout,
+                || {
+                    let mut package = OsString::from("http:");
+                    package.push(tool);
+                    entry_run(
+                        manager_command()?.arg("install").arg(package),
+                        lines.map_or(68, |l| l.install),
+                    )
+                },
+                || {
+                    let found = entry_output(
+                        which()?.stderr(Stdio::inherit()),
+                        lines.map_or(69, |l| l.which),
+                    )?;
+                    Ok((found.status.success(), exit(found.status), found.stdout))
+                },
+            )?;
+            let mut bytes = match resolved {
+                Ok(path) => path,
+                Err(status) => return Ok(Some(status)),
+            };
+            bytes.truncate(command_path_end(&bytes));
+            OsString::from_vec(bytes)
         };
         let mut destination = OsString::from(".chrono-harness/bin/");
         destination.push(tool);
-        let status = entry_run(
+        let linked = entry_run(
             configured(OsStr::new("ln"))
                 .arg("-sfn")
                 .arg(&executable)
                 .arg(destination),
             lines.map_or(71, |l| l.link),
-        )?;
-        if status != 0 {
-            return Ok(status);
-        }
-        if let Some(path) = &path_file {
-            let output = match fs::OpenOptions::new().create(true).append(true).open(path) {
-                Ok(file) => file,
-                Err(error) if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() => {
-                    let path = Path::new(path).display();
-                    let text = error.to_string();
-                    let reason = text.split(" (os error ").next().unwrap_or(&text);
-                    let (status, message) = if cfg!(target_os = "macos") {
-                        (1, format!("{path}: {reason}"))
-                    } else {
-                        let reason = if error.kind() == io::ErrorKind::NotFound {
-                            "Directory nonexistent"
+        );
+        let status = on_success(linked, || {
+            if let Some(path) = &path_file {
+                let output = match fs::OpenOptions::new().create(true).append(true).open(path) {
+                    Ok(file) => file,
+                    Err(error) if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() => {
+                        let path = Path::new(path).display();
+                        let text = error.to_string();
+                        let reason = text.split(" (os error ").next().unwrap_or(&text);
+                        let (status, message) = if cfg!(target_os = "macos") {
+                            (1, format!("{path}: {reason}"))
                         } else {
-                            reason
+                            let reason = if error.kind() == io::ErrorKind::NotFound {
+                                "Directory nonexistent"
+                            } else {
+                                reason
+                            };
+                            (2, format!("cannot create {path}: {reason}"))
                         };
-                        (2, format!("cannot create {path}: {reason}"))
-                    };
-                    eprintln!("{}", entry_message(lines.map_or(73, |l| l.path), &message));
-                    return Ok(status);
-                }
-                Err(error) => return Err(error.to_string()),
-            };
-            let status = exit(
-                entry_output(
-                    configured(OsStr::new("dirname"))
-                        .arg(executable)
-                        .stdin(Stdio::inherit())
-                        .stdout(output)
-                        .stderr(Stdio::inherit()),
-                    lines.map_or(73, |l| l.path),
-                )?
-                .status,
-            );
-            if status != 0 {
+                        eprintln!("{}", entry_message(lines.map_or(73, |l| l.path), &message));
+                        return Ok(status);
+                    }
+                    Err(error) => return Err(error.to_string()),
+                };
+                let status = exit(
+                    entry_output(
+                        configured(OsStr::new("dirname"))
+                            .arg(executable)
+                            .stdin(Stdio::inherit())
+                            .stdout(output)
+                            .stderr(Stdio::inherit()),
+                        lines.map_or(73, |l| l.path),
+                    )?
+                    .status,
+                );
                 return Ok(status);
             }
-        }
+            Ok(0)
+        })?;
+        Ok((status != 0).then_some(status))
+    });
+    *cleanup_line = line.get();
+    if let Some(code) = sequence? {
+        return Ok(code);
     }
     // A missing fixed output can exit with status zero on macOS. Bind
     // the compiler only after the entire tool loop has completed.

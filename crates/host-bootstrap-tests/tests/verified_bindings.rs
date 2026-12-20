@@ -3208,3 +3208,400 @@ fn dependency_bytes_require_full_source_coverage_before_checksum_query() {
         );
     }
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn setup_rolls_back_only_the_successful_prefix_and_keeps_restore_errors() {
+    use chrono_host_bootstrap::template::{change_bytes, transaction};
+    use std::cell::RefCell;
+    let visits = RefCell::new(Vec::new());
+    let error = transaction(
+        5,
+        |i| {
+            visits.borrow_mut().push((i, false));
+            if i == 3 {
+                Err("primary".into())
+            } else {
+                Ok(())
+            }
+        },
+        |i| {
+            visits.borrow_mut().push((i, true));
+            if i == 1 {
+                Ok(())
+            } else {
+                Err(format!(" restore {i}"))
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error, "primary restore 2 restore 0");
+    assert_eq!(
+        visits.into_inner(),
+        [
+            (0, false),
+            (1, false),
+            (2, false),
+            (3, false),
+            (2, true),
+            (1, true),
+            (0, true)
+        ]
+    );
+    assert_eq!(
+        transaction(1, |_| Err("first".into()), |_| panic!()),
+        Err("first".into())
+    );
+    assert_eq!(transaction(2, |_| Ok(()), |_| panic!()), Ok(()));
+    assert_eq!(
+        change_bytes::<(), _, _>(Some(b"x"), Some(b"x"), |_| panic!(), || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        change_bytes::<(), _, _>(None, None, |_| panic!(), || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        change_bytes(Some(b"x"), None, |_| panic!(), || Err("remove")),
+        Err("remove")
+    );
+    assert_eq!(
+        change_bytes(
+            Some(b"x"),
+            Some(b""),
+            |new| {
+                assert!(new.is_empty());
+                Err("write")
+            },
+            || panic!()
+        ),
+        Err("write")
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn template_rendering_preserves_unrelated_lines_and_rejects_late_duplicates() {
+    use chrono_host_bootstrap::template::answers;
+    let mut lines = vec!["repository: old\r\n", "other: true\n", "dev_branch: old"];
+    assert_eq!(
+        answers(&lines, "r", "b").as_deref(),
+        Some("r\r\nother: true\nb")
+    );
+    lines.push("repository: duplicate\n");
+    lines.push("tail");
+    assert!(answers(&lines, "r", "b").is_none());
+    assert!(answers(&lines[..2], "r", "b").is_none());
+    assert!(answers(&[], "r", "b").is_none());
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn template_setup_keeps_source_and_event_errors_and_commits_answers_last() {
+    use chrono_host_bootstrap::template::*;
+    assert!(origin_target(false, true, || panic!(), || panic!(), "invalid").is_err());
+    assert_eq!(
+        origin_target(true, true, || panic!(), || panic!(), "invalid"),
+        Ok(None)
+    );
+    assert_eq!(
+        origin_target(true, false, || Err("event"), || panic!(), "invalid"),
+        Err("event")
+    );
+    assert_eq!(
+        origin_target(
+            true,
+            false,
+            || Ok(event_default(true, Some("main"))),
+            || panic!(),
+            "invalid"
+        ),
+        Ok(Some("main".into()))
+    );
+    assert_eq!(
+        origin_target(
+            true,
+            false,
+            || Ok(event_default(false, Some("main"))),
+            || Err("remote"),
+            "invalid"
+        ),
+        Err("remote")
+    );
+    assert_eq!(source_branch(None, || Err("conflict")), Err("conflict"));
+    assert_eq!(optional_file(Err((true, "missing"))), Ok(None));
+    assert_eq!(optional_file(Err((false, "denied"))), Err("denied"));
+    assert_eq!(
+        setup_changes::<_, (), _, _>(true, true, || panic!(), || panic!(), 3, 4),
+        Ok(vec![3])
+    );
+    assert_eq!(
+        setup_changes(false, true, || Err("workflow"), || panic!(), 3, 4),
+        Err("workflow")
+    );
+    assert_eq!(
+        setup_changes(false, true, || Ok(vec![1, 2]), || Err("sync"), 3, 4),
+        Err("sync")
+    );
+    assert_eq!(
+        setup_changes::<_, (), _, _>(false, false, || Ok(vec![1, 2]), || panic!(), 3, 4),
+        Ok(vec![1, 2, 3, 4])
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn workflow_selection_preserves_independent_targets_and_rejects_invalid_registries() {
+    use chrono_host_bootstrap::template::*;
+    assert_eq!(selector("other", 0), ConfigKind::Direct);
+    assert_eq!(selector("chrono-git-configs/v2", 0), ConfigKind::Missing);
+    assert_eq!(
+        selector("chrono-git-configs/v2", 1),
+        ConfigKind::Unsupported
+    );
+    assert_eq!(selector("chrono-git-configs/v1", 2), ConfigKind::Platforms);
+    assert!(registry_path(false, None, None).is_err());
+    assert!(registry_path(true, Some(false), None).is_err());
+    assert!(registry_path(true, Some(true), Some(None)).is_err());
+    assert_eq!(
+        registry_path(true, Some(true), Some(Some("path"))),
+        Ok(Some("path"))
+    );
+    assert!(!migrate(true, "main", "dev"));
+    assert!(!migrate(false, "dev", "dev"));
+    assert!(migrate(false, "main", "dev"));
+    assert_eq!(
+        workflow_edit::<_, (), _>("release", "dev", || Ok(9)),
+        Ok(None)
+    );
+    assert_eq!(
+        workflow_edit::<_, (), _>("dev", "dev", || Ok(9)),
+        Ok(Some(9))
+    );
+    assert!(!separate_output(false, true));
+    assert!(!separate_output(true, false));
+    assert_eq!(
+        merge_target(Some("a".into()), "b".into(), false, "blank", |a, b| {
+            assert_eq!((a.as_str(), b.as_str()), ("a", "b"));
+            "conflict"
+        }),
+        Err("conflict")
+    );
+    assert_eq!(include_check(true, false, false, || "empty"), Err("empty"));
+    assert_eq!(include_check(false, true, true, || "empty"), Ok(false));
+    assert_eq!(include_check(false, true, false, || "empty"), Ok(true));
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn entry_lookup_and_pipeline_preserve_platform_and_worker_failures() {
+    use chrono_host_bootstrap::template::*;
+    assert_eq!(lookup_failure(false, true, false, false, true), None);
+    assert_eq!(lookup_failure(true, false, false, true, true), None);
+    assert_eq!(
+        lookup_failure(true, true, false, true, true),
+        Some((false, "command not found", 127))
+    );
+    assert_eq!(
+        lookup_failure(true, false, true, true, true),
+        Some((true, "Permission denied", 1))
+    );
+    assert_eq!(
+        lookup_failure(true, false, true, false, true),
+        Some((false, "Permission denied", 127))
+    );
+    assert_eq!(parameter(false, None), ("parameter not set", 2));
+    assert_eq!(parameter(true, Some("required")), ("required", 1));
+    assert!(!executable_probe(false, || panic!()));
+    assert_eq!(pipeline::<u8, u8, _>(Err("sed"), Err("awk")), Err("awk"));
+    assert_eq!(pipeline::<_, _, ()>(Ok(17), Ok(9)), Ok(17));
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn package_installer_runs_only_after_a_required_successful_update() {
+    use chrono_host_bootstrap::template::{on_success, package_update};
+    assert_eq!(
+        package_update::<(), _, _>(b"Darwin", b"v", || panic!(), || panic!()),
+        Ok(0)
+    );
+    assert_eq!(
+        package_update::<(), _, _>(b"Linux", b"v", || Ok(vec![118]), || panic!()),
+        Ok(0)
+    );
+    assert_eq!(
+        package_update(b"Linux", b"v", || Err("query"), || panic!()),
+        Err("query")
+    );
+    for code in [Ok(7), Err("launch")] {
+        assert_eq!(
+            package_update(
+                b"Linux",
+                b"v",
+                || Ok(vec![]),
+                || on_success(code, || panic!())
+            ),
+            code
+        );
+    }
+    assert_eq!(
+        package_update(
+            b"Linux",
+            b"v",
+            || Ok(vec![119]),
+            || on_success(Ok(0), || Err("install"))
+        ),
+        Err("install")
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn stage_plan_rejects_bad_tool_names_and_unsupported_recipe_paths() {
+    use chrono_host_bootstrap::template::*;
+    let names = ["a".into(), "2-".into()];
+    assert!(validate_plan(b"_.-", Some(true), Some(&names)).is_ok());
+    for prefix in [b"".as_slice(), b"a/b", b"a b"] {
+        assert!(validate_plan(prefix, Some(true), None).is_err());
+    }
+    assert!(validate_plan(b"x", Some(false), None).is_err());
+    assert!(validate_plan(b"x", None, Some(&names)).is_err());
+    assert!(validate_plan(b"x", Some(true), Some(&[])).is_err());
+    assert!(validate_plan(b"x", Some(true), Some(&["first".into(), "bad_name".into()])).is_err());
+    assert!(!valid_declaration(b"-name", b"CHECK"));
+    assert!(!valid_declaration(b"name", b"CHECK_1"));
+    assert!(valid_declaration(b"name-1", b"CHECK_ME"));
+    assert!(valid_declaration(b"name", b""));
+    assert_eq!(origin_parts(Some(None), Some(("host", "name"))), None);
+    assert_eq!(
+        origin_parts(None, Some(("host", "name"))),
+        Some(("host", "name"))
+    );
+    assert!(!same_directory(1, 2, 1, 3));
+    assert!(diagnostic_line(false, "abc").is_err());
+    assert!(check_stage(true, true, false).is_err());
+    assert!(check_stage(false, true, true).is_err());
+    assert!(check_stage(true, false, true).is_err());
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn installation_stops_before_executing_any_unverified_manager() {
+    use chrono_host_bootstrap::template::*;
+    assert_eq!(choose_manager(false, false, false), Manager::Reject);
+    assert_eq!(choose_manager(true, true, false), Manager::Existing);
+    assert_eq!(choose_manager(true, true, true), Manager::Stage);
+    assert_eq!(choose_manager(false, true, false), Manager::Stage);
+    assert_eq!(
+        stage_after_refresh::<(), _>(Ok(15), || panic!(), true),
+        Ok(Err(15))
+    );
+    assert_eq!(
+        stage_after_refresh(Ok(0), || Err("packages"), true),
+        Err("packages")
+    );
+    assert_eq!(
+        stage_after_refresh::<(), _>(Ok(0), || Ok(0), true),
+        Ok(Ok(true))
+    );
+    assert_eq!(
+        bind_manager::<(), _, _, _>(Ok(2), || panic!(), || panic!(), || panic!()),
+        Ok(2)
+    );
+    assert_eq!(
+        bind_manager::<(), _, _, _>(Ok(0), || Ok(8), || panic!(), || panic!()),
+        Ok(8)
+    );
+    assert_eq!(
+        bind_manager(Ok(0), || Ok(0), || Err("chmod"), || panic!()),
+        Err("chmod")
+    );
+    assert_eq!(
+        bind_manager::<(), _, _, _>(Ok(0), || Ok(0), || Ok(0), || Ok(9)),
+        Ok(9)
+    );
+    assert_eq!(
+        cleanup_result(Err("error"), false, 44, true, |_| panic!(), |_| panic!()),
+        Err("error")
+    );
+    assert_eq!(
+        cleanup_result(
+            Err("error"),
+            true,
+            44,
+            true,
+            |e| assert_eq!(e, "error"),
+            |line| {
+                assert_eq!(line, 44);
+                Ok(0)
+            }
+        ),
+        Ok(1)
+    );
+    assert_eq!(
+        cleanup_result::<(), _, _>(
+            Ok(8),
+            true,
+            44,
+            false,
+            |_| panic!(),
+            |line| {
+                assert_eq!(line, 1);
+                Ok(13)
+            }
+        ),
+        Ok(13)
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn zero_trap_exit_still_stops_linking_and_fallback_requires_successful_install() {
+    use chrono_host_bootstrap::template::*;
+    for code in [0, 1, 19] {
+        assert_eq!(
+            link_sequence::<(), _>(3, |i| match i {
+                0 => Ok(None),
+                1 => Ok(Some(code)),
+                _ => panic!(),
+            }),
+            Ok(Some(code))
+        );
+    }
+    assert_eq!(
+        link_sequence(2, |i| {
+            assert_eq!(i, 0);
+            Err("link")
+        }),
+        Err("link")
+    );
+    assert_eq!(link_sequence::<(), _>(2, |_| Ok(None)), Ok(None));
+    assert_eq!(
+        resolve_tool::<(), _, _>(true, vec![1], || panic!(), || panic!()),
+        Ok(Ok(vec![1]))
+    );
+    assert_eq!(
+        resolve_tool::<(), _, _>(false, vec![], || Ok(8), || panic!()),
+        Ok(Err(8))
+    );
+    assert_eq!(
+        resolve_tool::<(), _, _>(false, vec![1], || Ok(0), || Ok((false, 7, vec![2]))),
+        Ok(Err(7))
+    );
+    assert_eq!(
+        resolve_tool::<(), _, _>(false, vec![1], || Ok(0), || Ok((true, 0, vec![2]))),
+        Ok(Ok(vec![2]))
+    );
+    assert_eq!(
+        fixed_tool(b"wrong", b"dir/", b"/bin", || panic!()),
+        FixedTool::Invalid
+    );
+    assert_eq!(
+        fixed_tool(b"dir/1/bin", b"dir/", b"/bin", || false),
+        FixedTool::NotExecutable
+    );
+    assert_eq!(
+        fixed_tool(b"dir/1/bin", b"dir/", b"/bin", || true),
+        FixedTool::Use
+    );
+}
