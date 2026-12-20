@@ -1046,6 +1046,91 @@ fn transfer_relocates_only_the_producer_and_preserves_tool_metadata() {
 }
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn installed_evidence_stops_at_first_mismatch() {
+    use chrono_host_bootstrap::{
+        construction::{BuildFailure, ConstructionSteps},
+        shared::verify_installation,
+    };
+    use std::cell::RefCell;
+
+    struct Rows<'a>(&'a RefCell<Vec<usize>>, usize, usize);
+    impl ConstructionSteps<BuildFailure> for Rows<'_> {
+        fn run(&mut self, index: usize) -> Result<(), BuildFailure> {
+            let step = self.1 + index;
+            self.0.borrow_mut().push(step);
+            if step == self.2 {
+                return Err(BuildFailure { exit_code: Some(42), message: "bad row".into() });
+            }
+            Ok(())
+        }
+    }
+
+    for stop in 0..=7 {
+        let trace = RefCell::new(vec![]);
+        let result = verify_installation(
+            stop != 0,
+            2,
+            &mut Rows(&trace, 1, stop),
+            || {
+                trace.borrow_mut().push(3);
+                Ok((vec![7], vec![if stop == 3 { 8 } else { 7 }]))
+            },
+            2,
+            &mut Rows(&trace, 4, stop),
+            || {
+                trace.borrow_mut().push(6);
+                if stop == 6 {
+                    return Err(BuildFailure { exit_code: Some(23), message: "sdk".into() });
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(*trace.borrow(), (1..=stop.min(6)).collect::<Vec<_>>());
+        match stop {
+            0 => assert_eq!(result.unwrap_err().message, "startup installation source differs"),
+            3 => assert_eq!(result.unwrap_err().message, "installed startup report differs"),
+            6 => assert_eq!(result.unwrap_err().exit_code, Some(23)),
+            7 => result.unwrap(),
+            _ => assert_eq!(result.unwrap_err().exit_code, Some(42)),
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn verify_checks_exact_versions_payloads_and_installed_paths() {
+    use chrono_host_bootstrap::shared::*;
+    let local = || vec![policy::Executable {
+        path: "/local".into(), sha256: "sha".into(), version: "v".into(),
+    }];
+    let versions = (Some("c"), Some("r"));
+    for (count, observed) in [(3, versions), (2, (None, Some("r"))), (2, (Some("c"), Some("x")))] {
+        let err = consumer_sdk(count, "c", "r", observed, Some(local()), || panic!()).unwrap_err();
+        assert_eq!(err, "startup consumer toolchain differs");
+    }
+    assert!(consumer_sdk(2, "c", "r", versions, None, || panic!()).is_err());
+    let err = consumer_sdk(2, "c", "r", versions, Some(local()), || Err("decode".into()));
+    assert_eq!(err.unwrap_err(), "decode");
+    let mut relocated = local();
+    relocated[0].path = "/producer".into();
+    let sdk = consumer_sdk(2, "c", "r", versions, Some(local()), || Ok(relocated)).unwrap();
+    assert!(installed_sdk(&sdk, None).is_err());
+    assert!(installed_sdk(&sdk, Some(&local())).is_ok());
+    let mut moved = local();
+    moved[0].path = "/moved".into();
+    assert!(installed_sdk(&sdk, Some(&moved)).is_err());
+    moved[0].sha256 = "wrong".into();
+    assert!(consumer_sdk(2, "c", "r", versions, Some(local()), || Ok(moved)).is_err());
+    assert!(installed_stream("a", "a", 7, 7).is_ok());
+    assert!(installed_stream("a", "a", 7, 8).is_err());
+    assert!(installed_stream("a", "b", 7, 7).is_err());
+    assert!(require_tool(Ok(true), || panic!()).is_ok());
+    assert_eq!(require_tool(Err("stat".into()), || panic!()), Err("stat".into()));
+    assert_eq!(require_tool(Ok(false), || "mode".into()), Err("mode".into()));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn startup_receipts_follow_the_complete_ordered_transfer() {
     use chrono_host_bootstrap::{construction::ConstructionSteps, shared::*};
     struct Writes(Vec<usize>);
