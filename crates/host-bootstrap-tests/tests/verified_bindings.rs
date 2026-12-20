@@ -3208,3 +3208,186 @@ fn dependency_bytes_require_full_source_coverage_before_checksum_query() {
         );
     }
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn setup_rolls_back_only_the_successful_prefix_and_keeps_restore_errors() {
+    use chrono_host_bootstrap::template::{change_bytes, transaction};
+    use std::cell::RefCell;
+    let visits = RefCell::new(Vec::new());
+    let error = transaction(
+        5,
+        |i| {
+            visits.borrow_mut().push((i, false));
+            if i == 3 {
+                Err("primary".into())
+            } else {
+                Ok(())
+            }
+        },
+        |i| {
+            visits.borrow_mut().push((i, true));
+            if i == 1 {
+                Ok(())
+            } else {
+                Err(format!(" restore {i}"))
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error, "primary restore 2 restore 0");
+    assert_eq!(
+        visits.into_inner(),
+        [
+            (0, false),
+            (1, false),
+            (2, false),
+            (3, false),
+            (2, true),
+            (1, true),
+            (0, true)
+        ]
+    );
+    assert_eq!(
+        transaction(1, |_| Err("first".into()), |_| panic!()),
+        Err("first".into())
+    );
+    assert_eq!(transaction(2, |_| Ok(()), |_| panic!()), Ok(()));
+    assert_eq!(
+        change_bytes::<(), _, _>(Some(b"x"), Some(b"x"), |_| panic!(), || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        change_bytes::<(), _, _>(None, None, |_| panic!(), || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        change_bytes(Some(b"x"), None, |_| panic!(), || Err("remove")),
+        Err("remove")
+    );
+    assert_eq!(
+        change_bytes(
+            Some(b"x"),
+            Some(b""),
+            |new| {
+                assert!(new.is_empty());
+                Err("write")
+            },
+            || panic!()
+        ),
+        Err("write")
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn template_rendering_preserves_unrelated_lines_and_rejects_late_duplicates() {
+    use chrono_host_bootstrap::template::answers;
+    let mut lines = vec!["repository: old\r\n", "other: true\n", "dev_branch: old"];
+    assert_eq!(
+        answers(&lines, "r", "b").as_deref(),
+        Some("r\r\nother: true\nb")
+    );
+    lines.push("repository: duplicate\n");
+    lines.push("tail");
+    assert!(answers(&lines, "r", "b").is_none());
+    assert!(answers(&lines[..2], "r", "b").is_none());
+    assert!(answers(&[], "r", "b").is_none());
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn template_setup_keeps_source_and_event_errors_and_commits_answers_last() {
+    use chrono_host_bootstrap::template::*;
+    assert!(origin_target(false, true, || panic!(), || panic!(), "invalid").is_err());
+    assert_eq!(
+        origin_target(true, true, || panic!(), || panic!(), "invalid"),
+        Ok(None)
+    );
+    assert_eq!(
+        origin_target(true, false, || Err("event"), || panic!(), "invalid"),
+        Err("event")
+    );
+    assert_eq!(
+        origin_target(
+            true,
+            false,
+            || Ok(event_default(true, Some("main"))),
+            || panic!(),
+            "invalid"
+        ),
+        Ok(Some("main".into()))
+    );
+    assert_eq!(
+        origin_target(
+            true,
+            false,
+            || Ok(event_default(false, Some("main"))),
+            || Err("remote"),
+            "invalid"
+        ),
+        Err("remote")
+    );
+    assert_eq!(source_branch(None, || Err("conflict")), Err("conflict"));
+    assert_eq!(optional_file(Err((true, "missing"))), Ok(None));
+    assert_eq!(optional_file(Err((false, "denied"))), Err("denied"));
+    assert_eq!(
+        setup_changes::<_, (), _, _>(true, true, || panic!(), || panic!(), 3, 4),
+        Ok(vec![3])
+    );
+    assert_eq!(
+        setup_changes(false, true, || Err("workflow"), || panic!(), 3, 4),
+        Err("workflow")
+    );
+    assert_eq!(
+        setup_changes(false, true, || Ok(vec![1, 2]), || Err("sync"), 3, 4),
+        Err("sync")
+    );
+    assert_eq!(
+        setup_changes::<_, (), _, _>(false, false, || Ok(vec![1, 2]), || panic!(), 3, 4),
+        Ok(vec![1, 2, 3, 4])
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn workflow_selection_preserves_independent_targets_and_rejects_invalid_registries() {
+    use chrono_host_bootstrap::template::*;
+    assert_eq!(selector("other", 0), ConfigKind::Direct);
+    assert_eq!(selector("chrono-git-configs/v2", 0), ConfigKind::Missing);
+    assert_eq!(
+        selector("chrono-git-configs/v2", 1),
+        ConfigKind::Unsupported
+    );
+    assert_eq!(selector("chrono-git-configs/v1", 2), ConfigKind::Platforms);
+    assert!(registry_path(false, None, None).is_err());
+    assert!(registry_path(true, Some(false), None).is_err());
+    assert!(registry_path(true, Some(true), Some(None)).is_err());
+    assert_eq!(
+        registry_path(true, Some(true), Some(Some("path"))),
+        Ok(Some("path"))
+    );
+    assert!(!migrate(true, "main", "dev"));
+    assert!(!migrate(false, "dev", "dev"));
+    assert!(migrate(false, "main", "dev"));
+    assert_eq!(
+        workflow_edit::<_, (), _>("release", "dev", || Ok(9)),
+        Ok(None)
+    );
+    assert_eq!(
+        workflow_edit::<_, (), _>("dev", "dev", || Ok(9)),
+        Ok(Some(9))
+    );
+    assert!(!separate_output(false, true));
+    assert!(!separate_output(true, false));
+    assert_eq!(
+        merge_target(Some("a".into()), "b".into(), false, "blank", |a, b| {
+            assert_eq!((a.as_str(), b.as_str()), ("a", "b"));
+            "conflict"
+        }),
+        Err("conflict")
+    );
+    assert_eq!(include_check(true, false, false, || "empty"), Err("empty"));
+    assert_eq!(include_check(false, true, true, || "empty"), Ok(false));
+    assert_eq!(include_check(false, true, false, || "empty"), Ok(true));
+}

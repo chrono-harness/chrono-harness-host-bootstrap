@@ -1,11 +1,362 @@
 //! Bind a green-template checkout to its own GitHub identity and selected products.
 #[cfg(verus_keep_ghost)]
-use super::byte_prefix;
+use super::{
+    artifact_identity::{equal_bytes, equal_text},
+    byte_prefix,
+};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_bindings::byte_prefix;
+use crate::verified_bindings::{
+    artifact_identity::{equal_bytes, equal_text},
+    byte_prefix,
+};
 use vstd::prelude::*;
 
 verus! {
+
+pub fn direct_config<E,F:FnOnce()->Result<(),E>,G:FnOnce()->E>(nested:bool, load:F, invalid:G)
+    -> (out:Result<(),E>)
+    requires load.requires(()), invalid.requires(()),
+    ensures if nested { out.is_err() && invalid.ensures((),out->Err_0) } else { load.ensures((),out) },
+{ if nested { Err(invalid()) } else { load() } }
+
+pub fn advertised<'a>(name:&str, branch:Option<&'a str>) -> (out:Option<&'a str>)
+    ensures out == if name@ == "HEAD"@ {branch} else {None},
+{ if equal_text(name,"HEAD") {branch} else {None} }
+
+pub fn command_text<E,F:FnOnce()->Result<String,E>,G:FnOnce()->E>(ok:bool, decode:F, error:G)
+    -> (out:Result<String,E>)
+    requires decode.requires(()),error.requires(()),
+    ensures if ok { decode.ensures((),out) } else { out.is_err() && error.ensures((),out->Err_0) },
+{ if ok { decode() } else { Err(error()) } }
+
+
+
+pub open spec fn rendered(lines:Seq<&str>, repo:Seq<char>, branch:Seq<char>)
+    -> Option<(bool,bool,Seq<char>)> decreases lines.len()
+{
+    if lines.len()==0 { Some((false,false,Seq::empty())) } else {
+        let line = lines.last()@;
+        let bytes = vstd::utf8::encode_utf8(line);
+        let r = starts(bytes,vstd::utf8::encode_utf8("repository:"@));
+        let b = !r && starts(bytes,vstd::utf8::encode_utf8("dev_branch:"@));
+        match rendered(lines.drop_last(),repo,branch) {
+            None => None,
+            Some((seen_r,seen_b,text)) =>
+                if (r && seen_r) || (b && seen_b) { None } else {
+                    Some((r || seen_r,b || seen_b,text +
+                        (if r { repo } else if b { branch } else { line })
+                        + if r || b { ending(bytes) } else { ""@ }))
+                }
+        }
+    }
+}
+
+proof fn duplicate_persists(lines:Seq<&str>,n:int,r:Seq<char>,b:Seq<char>)
+    requires 0<=n<=lines.len(),rendered(lines.take(n),r,b).is_none(),
+    ensures rendered(lines,r,b).is_none(),
+    decreases lines.len()-n,
+{
+    if n<lines.len() {
+        assert(lines.drop_last().take(n) =~= lines.take(n));
+        duplicate_persists(lines.drop_last(),n,r,b);
+    } else { assert(lines.take(n) =~= lines); }
+}
+
+pub fn answers(lines:&[&str],repo:&str,branch:&str) -> (out:Option<String>)
+    ensures match rendered(lines@,repo@,branch@) {
+        Some((true,true,text)) => out.is_some() && out.unwrap()@ == text,
+        _ => out.is_none(),
+    },
+{
+    let mut fields = AnswerFields{repository:false,branch:false};
+    let mut result = String::new();
+    let mut i=0;
+    assert(lines@.take(0) =~= Seq::<&str>::empty());
+    while i < lines.len()
+        invariant i <= lines.len(),
+            rendered(lines@.take(i as int),repo@,branch@) == Some((fields.repository,fields.branch,result@)),
+        decreases lines.len()-i,
+    {
+        let ghost next = lines@.take(i as int + 1);
+        assert(next.last() == lines@[i as int]);
+        assert(next.drop_last() =~= lines@.take(i as int));
+        reveal_with_fuel(rendered,2);
+        let pair=fields.line(lines[i],repo,branch);
+        if let Some((piece,end))=pair {
+            result.push_str(piece);
+            result.push_str(end);
+        } else {
+            assert(rendered(next,repo@,branch@).is_none());
+            proof { duplicate_persists(lines@,i as int+1,repo@,branch@); }
+            return None;
+        }
+        i+=1;
+    }
+    assert(lines@.take(lines.len() as int) =~= lines@);
+    if fields.complete() { Some(result) } else { None }
+}
+
+
+
+pub fn registry_path<'a>(object:bool, registry:Option<bool>, workflow:Option<Option<&'a str>>)
+    -> (out:Result<Option<&'a str>, &'static str>)
+    ensures if !object { out.is_err() && out->Err_0@ == "host configuration must be an object"@ }
+        else if registry == Some(false) { out.is_err() && out->Err_0@ == "invalid registries object"@ }
+        else if registry.is_none() || workflow.is_none() { out == Ok(None) }
+        else if workflow == Some(None) { out.is_err() && out->Err_0@ == "invalid workflow registry path"@ }
+        else { out == Ok(workflow.unwrap()) },
+{
+    if !object { return Err("host configuration must be an object"); }
+    match registry {
+        None => Ok(None),
+        Some(false) => Err("invalid registries object"),
+        Some(true) => match workflow {
+            None => Ok(None), Some(None) => Err("invalid workflow registry path"), Some(path) => Ok(path),
+        }
+    }
+}
+
+#[derive(PartialEq,Eq,Debug)]
+pub enum ConfigKind { Direct, Platforms, Missing, Unsupported }
+
+pub fn selector(schema:&str, count:usize) -> (out:ConfigKind)
+    ensures
+        (out is Direct) == !starts(vstd::utf8::encode_utf8(schema@),vstd::utf8::encode_utf8("chrono-git-configs/"@)),
+        out !is Direct ==> ((out is Missing) == (count==0)),
+        out !is Direct && count>0 ==> ((out is Platforms) == (schema@ == "chrono-git-configs/v1"@)),
+{
+    if !byte_prefix(schema.as_bytes(),"chrono-git-configs/".as_bytes()) { ConfigKind::Direct }
+    else if count==0 { ConfigKind::Missing }
+    else if equal_text(schema,"chrono-git-configs/v1") { ConfigKind::Platforms }
+    else { ConfigKind::Unsupported }
+}
+
+pub fn merge_target<E,F:FnOnce(&String,&String)->E>(previous:Option<String>, branch:String, blank:bool, missing:E, conflict:F)
+    -> (out:Result<Option<String>,E>)
+    requires forall|p:&String,q:&String| conflict.requires((p,q)),
+    ensures if blank { out == Err(missing) }
+        else if previous.is_some() && previous.unwrap()@ != branch@ {
+            out.is_err() && conflict.ensures((&previous.unwrap(),&branch),out->Err_0)
+        } else { out == Ok(Some(branch)) },
+{
+    if blank { return Err(missing); }
+    if let Some(old_target) = previous {
+        if !equal_text(old_target.as_str(),branch.as_str()) {
+            return Err(conflict(&old_target,&branch));
+        }
+    }
+    Ok(Some(branch))
+}
+
+pub fn migrate(same_repo:bool, old_branch:&str, branch:&str) -> (change:bool)
+    ensures change == (!same_repo && old_branch@ != branch@),
+{ !same_repo && !equal_text(old_branch,branch) }
+
+pub fn workflow_edit<T,E,F:FnOnce()->Result<T,E>>(target:&str, inherited:&str, edit:F)
+    -> (out:Result<Option<T>,E>)
+    requires edit.requires(()),
+    ensures if target@ != inherited@ { out == Ok(None) }
+        else { match out { Ok(Some(value)) => edit.ensures((),Ok::<T,E>(value)),
+            Err(e) => edit.ensures((),Err::<T,E>(e)), _ => false } },
+{ selected(equal_text(target,inherited),edit) }
+
+pub fn separate_output(pr:bool, answers:bool) -> (ok:bool)
+    ensures ok == (!pr && !answers),
+{ !pr && !answers }
+
+pub fn checked_repo(valid:bool, unique:bool, error:String) -> (out:Result<(),String>)
+    ensures out == if valid && unique { Ok(()) } else { Err(error) },
+{ if valid && unique { Ok(()) } else { Err(error) } }
+
+pub fn include_check<E,F:FnOnce()->E>(empty:bool, matched:bool, present:bool, invalid:F)
+    -> (out:Result<bool,E>)
+    requires invalid.requires(()),
+    ensures if empty { out.is_err() && invalid.ensures((),out->Err_0) } else { out == Ok(matched && !present) },
+{
+    if empty { return Err(invalid()); }
+    Ok(matched && !present)
+}
+
+
+
+pub fn event_default(matched:bool, branch:Option<&str>) -> (out:Option<String>)
+    ensures out.is_some() == (matched && branch.is_some() && branch.unwrap()@.len() > 0),
+        out.is_some() ==> out.unwrap()@ == branch.unwrap()@,
+{
+    if matched {
+        if let Some(value) = branch {
+            if !value.is_empty() { return Some(value.to_string()); }
+        }
+    }
+    None
+}
+
+pub fn origin_target<E,F,G>(valid:bool, source:bool, event:F, remote:G, invalid:E)
+    -> (out:Result<Option<String>,E>)
+    where F:FnOnce()->Result<Option<String>,E>, G:FnOnce()->Result<String,E>,
+    requires event.requires(()), remote.requires(()),
+    ensures if !valid { out == Err(invalid) }
+        else if source { out == Ok(None) }
+        else { out != Ok(None) && (
+            event.ensures((),out)
+            || (event.ensures((),Ok::<Option<String>,E>(None)) && match out {
+                Ok(Some(value)) => remote.ensures((),Ok::<String,E>(value)),
+                Err(e) => remote.ensures((),Err::<String,E>(e)),
+                _ => false,
+            })
+        ) },
+{
+    if !valid { return Err(invalid); }
+    if source { return Ok(None); }
+    match event()? {
+        Some(branch) => Ok(Some(branch)),
+        None => Ok(Some(remote()?)),
+    }
+}
+
+pub fn source_branch<E,F:FnOnce()->Result<String,E>>(origin:Option<String>, local:F)
+    -> (out:Result<String,E>)
+    requires local.requires(()),
+    ensures match origin { Some(branch) => out == Ok(branch), None => local.ensures((),out) },
+{
+    match origin { Some(branch) => Ok(branch), None => local() }
+}
+
+pub fn optional_file<E>(read:Result<Vec<u8>,(bool,E)>) -> (out:Result<Option<Vec<u8>>,E>)
+    ensures out == match read { Ok(bytes) => Ok(Some(bytes)), Err((true,_)) => Ok(None), Err((false,e)) => Err(e) },
+{
+    match read { Ok(bytes) => Ok(Some(bytes)), Err((true,_)) => Ok(None), Err((false,e)) => Err(e) }
+}
+
+pub fn selected<T,E,F:FnOnce()->Result<T,E>>(enabled:bool, load:F) -> (out:Result<Option<T>,E>)
+    requires load.requires(()),
+    ensures if enabled { match out {
+        Ok(Some(value)) => load.ensures((),Ok::<T,E>(value)),
+        Err(e) => load.ensures((),Err::<T,E>(e)),
+        _ => false,
+    } } else { out == Ok(None) },
+{
+    if enabled { Ok(Some(load()?)) } else { Ok(None) }
+}
+
+pub fn setup_changes<T,E,P,S>(ci:bool, instructions:bool, plan:P, sync:S, pr:T, answers:T)
+    -> (out:Result<Vec<T>,E>)
+    where P:FnOnce()->Result<Vec<T>,E>, S:FnOnce()->Result<(),E>,
+    requires plan.requires(()), sync.requires(()),
+    ensures if ci { out.is_ok() && out->Ok_0@ == seq![pr] }
+        else { (out.is_err() && plan.ensures((),out))
+            || exists|workflows:Vec<T>| #[trigger] plan.ensures((),Ok::<Vec<T>,E>(workflows)) && (
+                (instructions && out.is_err() && sync.ensures((),Err::<(),E>(out->Err_0)))
+                || ((!instructions || sync.ensures((),Ok::<(),E>(()))) && out.is_ok()
+                    && out->Ok_0@ == workflows@ + seq![pr,answers])
+            )
+        },
+{
+    let (update,sync_rules) = source_updates(ci,instructions);
+    if !update { return Ok(vec![pr]); }
+    let mut changes = plan()?;
+    if sync_rules { sync()?; }
+    let ghost before = changes@;
+    changes.push(pr);
+    changes.push(answers);
+    assert(changes@ =~= before + seq![pr,answers]);
+    Ok(changes)
+}
+
+
+
+pub fn change_bytes<'a,E,W,D>(before:Option<&[u8]>, after:Option<&'a [u8]>, write:W, remove:D)
+    -> (out:Result<(),E>)
+    where W:FnOnce(&'a [u8])->Result<(),E>, D:FnOnce()->Result<(),E>,
+    requires remove.requires(()), forall|b:&'a [u8]| write.requires((b,)),
+    ensures match (before,after) {
+        (None,None) => out == Ok(()),
+        (Some(_),None) => remove.ensures((),out),
+        (_,Some(bytes)) => if before.is_some() && before.unwrap()@ == bytes@ { out == Ok(()) }
+                            else { write.ensures((bytes,),out) },
+    },
+{
+    match after {
+        None => if before.is_some() { remove() } else { Ok(()) },
+        Some(bytes) => {
+            if let Some(previous) = before {
+                if equal_bytes(previous,bytes) { return Ok(()); }
+            }
+            write(bytes)
+        },
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn restored<R:Fn(usize)->Result<(),String>>(undo:R,i:usize) -> bool {
+    exists|r:Result<(),String>| #[trigger] undo.ensures((i,),r)
+}
+
+/// On failure, visit the committed prefix in reverse, including after a restore error.
+fn restore<R:Fn(usize)->Result<(),String>>(count:usize, original:String, undo:R) -> (out:String)
+    requires forall|i:usize| i < count ==> undo.requires((i,)),
+    ensures out@.take(original@.len() as int) == original@, original@.len() <= out@.len(),
+        forall|i:usize| i < count ==> restored(undo,i),
+{
+    let ghost initial = original@;
+    let mut message = original;
+    let mut i = count;
+    while i > 0
+        invariant i <= count,
+            forall|j:usize| j < count ==> undo.requires((j,)),
+            forall|j:usize| i <= j < count ==> restored(undo,j),
+            message@.len() >= initial.len(),
+            message@.take(initial.len() as int) == initial,
+        decreases i,
+    {
+        i -= 1;
+        let result = undo(i);
+        assert(restored(undo,i));
+        if let Err(note) = result {
+            message.push_str(note.as_str());
+            assert(message@.take(initial.len() as int) =~= initial);
+        }
+    }
+    message
+}
+
+#[verifier::prophetic]
+pub open spec fn applied<W:Fn(usize)->Result<(),String>>(write:W,i:usize) -> bool {
+    exists|r:Result<(),String>| #[trigger] write.ensures((i,),r) && r.is_ok()
+}
+
+pub fn transaction<W,R>(count:usize, apply:W, undo:R) -> (out:Result<(),String>)
+    where W:Fn(usize)->Result<(),String>, R:Fn(usize)->Result<(),String>,
+    requires forall|i:usize| i < count ==> apply.requires((i,)),
+        forall|i:usize| i < count ==> undo.requires((i,)),
+    ensures
+        out.is_ok() ==> forall|i:usize| i < count ==> applied(apply,i),
+        out.is_err() ==> exists|i:usize,e:String| i < count &&
+            #[trigger] apply.ensures((i,),Err::<(),String>(e)) &&
+            (forall|j:usize| j < i ==> applied(apply,j)) &&
+            (forall|j:usize| j < i ==> restored(undo,j)) &&
+            e@.len() <= out->Err_0@.len() && out->Err_0@.take(e@.len() as int) == e@,
+{
+    let mut i = 0;
+    while i < count
+        invariant i <= count,
+            forall|j:usize| j < count ==> apply.requires((j,)),
+            forall|j:usize| j < count ==> undo.requires((j,)),
+            forall|j:usize| j < i ==> applied(apply,j),
+        decreases count - i,
+    {
+        let result = apply(i);
+        assert(apply.ensures((i,),result));
+        match result {
+            Err(error) => return Err(restore(i,error,undo)),
+            Ok(()) => { assert(result.is_ok()); assert(applied(apply,i)); }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+
 pub fn stage_component_recipe(has_recipe: bool, hosted: bool) -> (stage: bool)
     ensures stage == (has_recipe && hosted),
 { has_recipe && hosted }
@@ -216,19 +567,21 @@ fn repository(url: &str) -> Result<&str, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 742ddab0b0ab9e95ae333ecf644330ba9dd8f5180448aafddf530f8c9ce4398f Decode the GitHub event and supply the ASCII repository identity and optional branch to event_default.
 fn event_branch(path: &Path, repo: &str) -> Result<Option<String>, String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let event: Value = serde_json::from_slice(&bytes).map_err(|e| format!("GitHub event: {e}"))?;
     let identity = &event["repository"];
-    Ok(identity["full_name"]
-        .as_str()
-        .filter(|s| s.eq_ignore_ascii_case(repo))
-        .and_then(|_| identity["default_branch"].as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned))
+    Ok(event_default(
+        identity["full_name"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(repo)),
+        identity["default_branch"].as_str(),
+    ))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 518192d6adce49f002cc81c20d2b03bd3f14ced9d08eabf8f4825ec8e943e06e Serialize each answer as JSON and pass physical lines with delimiters to answers.
 fn update_answers(text: &str, repo: &str, branch: &str) -> Result<String, String> {
     let repository = format!(
         "repository: {}",
@@ -239,23 +592,12 @@ fn update_answers(text: &str, repo: &str, branch: &str) -> Result<String, String
         serde_json::to_string(branch).map_err(|e| e.to_string())?
     );
     let invalid = "expected exactly one repository and dev_branch in template-answers.yml";
-    let mut fields = AnswerFields {
-        repository: false,
-        branch: false,
-    };
-    let mut result = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let (text, suffix) = fields.line(line, &repository, &branch).ok_or(invalid)?;
-        result.push_str(text);
-        result.push_str(suffix);
-    }
-    if !fields.complete() {
-        return Err(invalid.into());
-    }
-    Ok(result)
+    let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+    answers(&lines, &repository, &branch).ok_or_else(|| invalid.to_owned())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ef6373f4b1064110373026b72e21f85518a4d7249c1ad366e7e6b5c7b3f30303 Decode ordered policy rows and provide ASCII identity, set insertion and JSON membership observations to checked_repo and include_check.
 fn bind_repository_checks(settings: &mut Map<String, Value>, repo: &str) -> Result<(), String> {
     let Some(scoped) = settings.remove("additional_required_checks_by_repository") else {
         return Ok(());
@@ -275,16 +617,19 @@ fn bind_repository_checks(settings: &mut Map<String, Value>, repo: &str) -> Resu
                 project.as_bytes(),
             )
         });
-        if !valid || !repositories.insert(name.to_ascii_lowercase()) {
-            return Err(format!(
-                "pr-policy.json: invalid or duplicate repository {name}"
-            ));
-        }
+        checked_repo(
+            valid,
+            repositories.insert(name.to_ascii_lowercase()),
+            format!("pr-policy.json: invalid or duplicate repository {name}"),
+        )?;
+        let matched = name.eq_ignore_ascii_case(repo);
         for check in checks {
-            if check.trim().is_empty() {
-                return Err(format!("pr-policy.json: empty check for {name}"));
-            }
-            if name.eq_ignore_ascii_case(repo) && !base.iter().any(|existing| existing == &check) {
+            if include_check(
+                check.trim().is_empty(),
+                matched,
+                matched && base.iter().any(|existing| existing == &check),
+                || format!("pr-policy.json: empty check for {name}"),
+            )? {
                 base.push(Value::String(check));
             }
         }
@@ -293,12 +638,14 @@ fn bind_repository_checks(settings: &mut Map<String, Value>, repo: &str) -> Resu
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7facd7d8822bbd6b077e41d9540677c8647143619d0802de103ddf4face7dd0d Supply the OS NotFound observation and original bytes to optional_file.
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+    optional_file(fs::read(path).map_err(|e| {
+        (
+            e.kind() == io::ErrorKind::NotFound,
+            format!("{}: {e}", path.display()),
+        )
+    }))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -309,27 +656,25 @@ struct TemplateIdentity {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a973fcecca6e284cd62228a3f515de25e692598e0026d8193c1a7e2295d75eb3 Translate JSON field kinds for registry_path and insert the selected path into the ordered set.
 fn add_workflow(
     policy: &Value,
     paths: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
-    if !policy.is_object() {
-        return Err("host configuration must be an object".into());
-    }
-    if let Some(registries) = policy.get("registries") {
-        let registries = registries.as_object().ok_or("invalid registries object")?;
-        if let Some(path) = registries.get("workflow") {
-            paths.insert(
-                path.as_str()
-                    .ok_or("invalid workflow registry path")?
-                    .to_owned(),
-            );
-        }
+    let registry = policy.get("registries");
+    let workflow = registry.and_then(|v| v.get("workflow"));
+    if let Some(path) = registry_path(
+        policy.is_object(),
+        registry.map(Value::is_object),
+        workflow.map(Value::as_str),
+    )? {
+        paths.insert(path.to_owned());
     }
     Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f67d618dd4cc17f9c5d7a477bdddbaf8e2467d1066c2099e3714e0a81cd38b02 Resolve host paths and decode JSON for selector and direct_config, iterating the ordered platform path set.
 fn registered_workflows(root: &Path) -> Result<std::collections::BTreeSet<String>, String> {
     use std::collections::BTreeSet;
     let mut workflows = BTreeSet::new();
@@ -338,40 +683,35 @@ fn registered_workflows(root: &Path) -> Result<std::collections::BTreeSet<String
         return Ok(workflows);
     };
     let config = crate::codec::json(&bytes).map_err(|e| format!("{}: {e}", entry.display()))?;
-    let Some(schema) = config["schema"]
-        .as_str()
-        .filter(|s| s.starts_with("chrono-git-configs/"))
-    else {
-        add_workflow(&config, &mut workflows)?;
-        return Ok(workflows);
-    };
-    let platforms = config["platforms"]
-        .as_object()
-        .filter(|rows| !rows.is_empty())
-        .ok_or("missing platform configurations")?;
-    let mut configs = BTreeSet::new();
-    for platform in platforms.values() {
-        match schema {
-            "chrono-git-configs/v1" => {
-                configs.insert(platform.as_str().ok_or("missing platform policy path")?);
-            }
-            _ => {
-                return Err(format!(
-                    "unsupported Git config selector {schema}, use chrono-git-configs/v1"
-                ));
-            }
+    let schema = config["schema"].as_str().unwrap_or_default();
+    let platforms = config["platforms"].as_object();
+    match selector(schema, platforms.map_or(0, Map::len)) {
+        ConfigKind::Direct => {
+            add_workflow(&config, &mut workflows)?;
+            return Ok(workflows);
         }
+        ConfigKind::Missing => return Err("missing platform configurations".into()),
+        ConfigKind::Unsupported => {
+            return Err(format!(
+                "unsupported Git config selector {schema}, use chrono-git-configs/v1"
+            ));
+        }
+        ConfigKind::Platforms => {}
     }
+    let configs = platforms
+        .ok_or("missing platform configurations")?
+        .values()
+        .map(|p| p.as_str().ok_or("missing platform policy path"))
+        .collect::<Result<BTreeSet<_>, _>>()?;
     for registered in configs {
         let path = crate::files::checked_path(root, registered)?;
         let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let policy = crate::codec::json(&bytes).map_err(|e| format!("{registered}: {e}"))?;
-        if policy.get("platforms").is_some() {
-            return Err(format!(
-                "{registered}: expected a direct host configuration"
-            ));
-        }
-        add_workflow(&policy, &mut workflows).map_err(|e| format!("{registered}: {e}"))?;
+        direct_config(
+            policy.get("platforms").is_some(),
+            || add_workflow(&policy, &mut workflows).map_err(|e| format!("{registered}: {e}")),
+            || format!("{registered}: expected a direct host configuration"),
+        )?;
     }
     Ok(workflows)
 }
@@ -385,6 +725,7 @@ struct FileChange {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d73ce5b88a1af6c88e49ce99b0e586586ff662c7ca6bd02cc94e6f9012537dd4 Deserialize the borrowed top-level JSON token and its branch text.
 fn workflow_target<'a>(registered: &str, bytes: &'a [u8]) -> Result<(&'a str, String), String> {
     #[derive(serde::Deserialize)]
     struct Workflow<'a> {
@@ -400,29 +741,29 @@ fn workflow_target<'a>(registered: &str, bytes: &'a [u8]) -> Result<(&'a str, St
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a6ec7fb3e5ec4b5603af195f3e0da0d162ec7b20e06efebc92fe4220b9806501 Supply checked workflow files, decoded names and Unicode whitespace observations to merge_target.
 fn source_target(root: &Path) -> Result<String, String> {
     let mut target = None;
     for registered in registered_workflows(root)? {
         let path = crate::files::checked_path(root, &registered)?;
         let bytes = fs::read(path).map_err(|e| format!("{registered}: {e}"))?;
         let (_, branch) = workflow_target(&registered, &bytes)?;
-        if branch.trim().is_empty() {
-            return Err(format!("{registered}: missing template target branch"));
-        }
-        if let Some(previous) = &target {
-            if previous != &branch {
-                return Err(format!(
-                    "{registered}: template target {branch:?} differs from {previous:?}"
-                ));
-            }
-        } else {
-            target = Some(branch);
-        }
+        let blank = branch.trim().is_empty();
+        target = merge_target(
+            target,
+            branch,
+            blank,
+            format!("{registered}: missing template target branch"),
+            |previous, branch| {
+                format!("{registered}: template target {branch:?} differs from {previous:?}")
+            },
+        )?;
     }
     target.ok_or_else(|| "source template requires a registered workflow target".into())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8218dac1ae7276b1619ef7df4f3d0d41108a1aa472c79be753ca4aa6f2359cfc Resolve native paths for migrate and separate_output, supplying JSON token replacement and mode reads to workflow_edit.
 fn workflow_changes(
     root: &Path,
     answers: &str,
@@ -434,85 +775,97 @@ fn workflow_changes(
         serde_yaml_ng::from_str(answers).map_err(|e| format!("template-answers.yml: {e}"))?;
     let old_branch = inherited_target(&source.dev_branch);
     let mut changes = Vec::new();
-    if source.repository.eq_ignore_ascii_case(repo) || old_branch == branch {
+    if !migrate(
+        source.repository.eq_ignore_ascii_case(repo),
+        old_branch,
+        branch,
+    ) {
         return Ok(changes);
     }
     for registered in registered_workflows(root)? {
         let path = crate::files::checked_path(root, &registered)?;
-        if path == root.join(".chrono-harness/pr.json")
-            || path == root.join(".chrono-harness/template-answers.yml")
-        {
+        if !separate_output(
+            path == root.join(".chrono-harness/pr.json"),
+            path == root.join(".chrono-harness/template-answers.yml"),
+        ) {
             return Err(format!(
                 "{registered}: workflow registry overlaps another setup output"
             ));
         }
         let bytes = fs::read(&path).map_err(|e| format!("{registered}: {e}"))?;
         let (raw, target) = workflow_target(&registered, &bytes)?;
-        if target == old_branch {
-            // RawValue borrows this exact top-level token from the input, preserving all other bytes.
-            let start = raw.as_ptr().addr() - bytes.as_ptr().addr();
-            let mut next = bytes.clone();
-            next.splice(
-                start..start + raw.len(),
-                serde_json::to_vec(branch).map_err(|e| e.to_string())?,
-            );
-            let mode = fs::metadata(&path)
-                .map_err(|e| format!("{registered}: {e}"))?
-                .permissions()
-                .mode();
-            changes.push(FileChange {
-                path,
-                previous: Some(bytes),
-                next: Some(next),
-                mode,
-            });
+        if let Some(change) =
+            workflow_edit(&target, old_branch, || -> Result<FileChange, String> {
+                // RawValue borrows this exact top-level token from the input, preserving all other bytes.
+                let start = raw.as_ptr().addr() - bytes.as_ptr().addr();
+                let mut next = bytes.clone();
+                next.splice(
+                    start..start + raw.len(),
+                    serde_json::to_vec(branch).map_err(|e| e.to_string())?,
+                );
+                let mode = fs::metadata(&path)
+                    .map_err(|e| format!("{registered}: {e}"))?
+                    .permissions()
+                    .mode();
+                Ok(FileChange {
+                    path,
+                    previous: Some(bytes),
+                    next: Some(next),
+                    mode,
+                })
+            })?
+        {
+            changes.push(change);
         }
     }
     Ok(changes)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d8ccebfddb7df958e8e9021b9e702b60220dfb5e4b7ecaacb82894a9db53f63a Bind indices to native paths and forward or reversed file contents for transaction.
 fn apply_changes(changes: &[FileChange]) -> Result<(), String> {
-    for (index, change) in changes.iter().enumerate() {
-        if let Err(mut error) = write_changed(
-            &change.path,
-            change.previous.as_deref(),
-            change.next.as_deref(),
-            change.mode,
-        ) {
-            for done in changes[..index].iter().rev() {
-                if let Err(rollback) = write_changed(
-                    &done.path,
-                    done.next.as_deref(),
-                    done.previous.as_deref(),
-                    done.mode,
-                ) {
-                    error.push_str(&format!("; restoring {}: {rollback}", done.path.display()));
-                }
-            }
-            return Err(error);
-        }
-    }
-    Ok(())
+    transaction(
+        changes.len(),
+        |i| {
+            let change = &changes[i];
+            write_changed(
+                &change.path,
+                change.previous.as_deref(),
+                change.next.as_deref(),
+                change.mode,
+            )
+        },
+        |i| {
+            let done = &changes[i];
+            write_changed(
+                &done.path,
+                done.next.as_deref(),
+                done.previous.as_deref(),
+                done.mode,
+            )
+            .map_err(|rollback| format!("; restoring {}: {rollback}", done.path.display()))
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3959275aa9eaa6cec89f7d76960d1e0e619428c19571722fc833fe24a78f9dfb Supply atomic file replacement and removal primitives to change_bytes.
 fn write_changed(
     path: &Path,
     previous: Option<&[u8]>,
     next: Option<&[u8]>,
     mode: u32,
 ) -> Result<(), String> {
-    if previous == next {
-        return Ok(());
-    }
-    match next {
-        Some(bytes) => crate::shared::replace(path, bytes, mode),
-        None => fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display())),
-    }
+    change_bytes(
+        previous,
+        next,
+        |bytes| crate::shared::replace(path, bytes, mode),
+        || fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display())),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5d13404c6e6c6a0d5b15f73ec134027e927e806da520b736b08acf15bc0d294f Bind local filesystem and command arguments to prepare_host.
 pub fn prepare(
     root: &Path,
     event: Option<&Path>,
@@ -522,6 +875,7 @@ pub fn prepare(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 910e1e5cc70355c6ff0411d0031fde152a15f19281990fc496d9c6e9c2a08e12 Supply Git, event, mise, lock and policy adapters for origin_target, source_branch, selected and setup_changes.
 pub fn prepare_host(
     root: &Path,
     event: Option<&Path>,
@@ -531,43 +885,37 @@ pub fn prepare_host(
 ) -> Result<String, String> {
     let origin = run("git", &["config", "--get", "remote.origin.url"])?;
     let repo = repository(origin.trim())?;
-    if let Some(name) = template_repository {
-        let valid = name.split_once('/').is_some_and(|(owner, project)| {
+    let valid = template_repository.is_none_or(|name| {
+        name.split_once('/').is_some_and(|(owner, project)| {
             crate::verified_bindings::github_repository(
                 b"github.com",
                 owner.as_bytes(),
                 project.as_bytes(),
             )
-        });
-        if !valid {
-            return Err("expected --template-repository OWNER/REPO".into());
-        }
-    }
-    let origin_branch =
-        if template_repository.is_some_and(|source| source.eq_ignore_ascii_case(repo)) {
-            None
-        } else {
-            Some(
-                match event
-                    .map(|path| event_branch(path, repo))
-                    .transpose()?
-                    .flatten()
-                {
-                    Some(branch) => branch,
-                    None => run("git", &["ls-remote", "--symref", "origin", "HEAD"])?
-                        .lines()
-                        .filter_map(|line| line.split_once('\t'))
-                        .find_map(|(target, name)| {
-                            (name == "HEAD")
-                                .then(|| target.strip_prefix("ref: refs/heads/"))
-                                .flatten()
-                        })
-                        .filter(|s| !s.is_empty())
-                        .ok_or("origin does not advertise its default branch")?
-                        .to_owned(),
-                },
-            )
-        };
+        })
+    });
+    let origin_branch = origin_target(
+        valid,
+        template_repository.is_some_and(|source| source.eq_ignore_ascii_case(repo)),
+        || {
+            event
+                .map(|path| event_branch(path, repo))
+                .transpose()
+                .map(Option::flatten)
+        },
+        || {
+            run("git", &["ls-remote", "--symref", "origin", "HEAD"])?
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .find_map(|(target, name)| {
+                    advertised(name, target.strip_prefix("ref: refs/heads/"))
+                })
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| "origin does not advertise its default branch".to_owned())
+        },
+        "expected --template-repository OWNER/REPO".to_owned(),
+    )?;
     let tools: Map<String, Value> =
         serde_json::from_str(&run("mise", &["ls", "--current", "--json"])?)
             .map_err(|e| format!("mise selection: {e}"))?;
@@ -577,44 +925,36 @@ pub fn prepare_host(
     directory
         .lock()
         .map_err(|e| format!("{}: {e}", policy.display()))?;
-    let branch = match origin_branch {
-        Some(branch) => branch,
-        None => source_target(root)?,
-    };
+    let branch = source_branch(origin_branch, || source_target(root))?;
     let answers = policy.join("template-answers.yml");
     let old_answers =
         fs::read_to_string(&answers).map_err(|e| format!("{}: {e}", answers.display()))?;
     let new_answers = update_answers(&old_answers, repo, &branch)?;
     let pr = policy.join("pr.json");
     let old_pr = read_optional(&pr)?;
-    let new_pr = if tools.contains_key("http:chrono-pr") {
-        let bytes =
-            fs::read(policy.join("pr-policy.json")).map_err(|e| format!("pr-policy.json: {e}"))?;
-        let mut settings: Map<String, Value> =
-            serde_json::from_slice(&bytes).map_err(|e| format!("pr-policy.json: {e}"))?;
-        bind_repository_checks(&mut settings, repo)?;
-        settings.insert("repository".into(), repo.into());
-        settings.insert("base".into(), branch.as_str().into());
-        let mut output = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
-        output.push(b'\n');
-        Some(output)
-    } else {
-        None
-    };
-    let (update_answers_file, sync_rules) =
-        source_updates(ci, tools.contains_key("http:chrono-instructions"));
+    let new_pr = selected(
+        tools.contains_key("http:chrono-pr"),
+        || -> Result<_, String> {
+            let bytes = fs::read(policy.join("pr-policy.json"))
+                .map_err(|e| format!("pr-policy.json: {e}"))?;
+            let mut settings: Map<String, Value> =
+                serde_json::from_slice(&bytes).map_err(|e| format!("pr-policy.json: {e}"))?;
+            bind_repository_checks(&mut settings, repo)?;
+            settings.insert("repository".into(), repo.into());
+            settings.insert("base".into(), branch.as_str().into());
+            let mut output = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
+            output.push(b'\n');
+            Ok(output)
+        },
+    )?;
     let pr_change = FileChange {
         path: pr,
         previous: old_pr,
         next: new_pr,
         mode: 0o600,
     };
-    if !update_answers_file {
-        apply_changes(&[pr_change])?;
-        return Ok(format!("Configured {repo} on {branch}"));
-    }
-    let mut changes = workflow_changes(root, &old_answers, repo, &branch)?;
-    if sync_rules {
+    let workflows = || workflow_changes(root, &old_answers, repo, &branch);
+    let sync = || {
         run(
             "mise",
             &[
@@ -625,21 +965,28 @@ pub fn prepare_host(
                 "--host-root",
                 ".",
             ],
-        )?;
-    }
-    changes.push(pr_change);
-    // The answers identify a completed binding. Apply them last so interrupted writes can be retried.
-    changes.push(FileChange {
-        path: answers,
-        previous: Some(old_answers.into_bytes()),
-        next: Some(new_answers.into_bytes()),
-        mode: 0o600,
-    });
+        )
+        .map(|_| ())
+    };
+    let changes = setup_changes(
+        ci,
+        tools.contains_key("http:chrono-instructions"),
+        workflows,
+        sync,
+        pr_change,
+        FileChange {
+            path: answers,
+            previous: Some(old_answers.as_bytes().to_vec()),
+            next: Some(new_answers.into_bytes()),
+            mode: 0o600,
+        },
+    )?;
     apply_changes(&changes)?;
     Ok(format!("Configured {repo} on {branch}"))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4c13c6129a799939f81e67409bb2030a79c58fee720ba3baa01f3a96d7ae09bc Pass the host CI environment, native command status and UTF-8 decoder to prepare_host and command_text.
 pub fn run(template_repository: Option<&str>) -> Result<String, String> {
     let ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true");
     let event = ci.then(|| std::env::var_os("GITHUB_EVENT_PATH")).flatten();
@@ -654,14 +1001,11 @@ pub fn run(template_repository: Option<&str>) -> Result<String, String> {
                 .stderr(Stdio::inherit())
                 .output()
                 .map_err(|e| format!("{program}: {e}"))?;
-            if !output.status.success() {
-                return Err(format!(
-                    "{program} {} exited {}",
-                    args.join(" "),
-                    output.status
-                ));
-            }
-            String::from_utf8(output.stdout).map_err(|e| format!("{program}: {e}"))
+            command_text(
+                output.status.success(),
+                || String::from_utf8(output.stdout).map_err(|e| format!("{program}: {e}")),
+                || format!("{program} {} exited {}", args.join(" "), output.status),
+            )
         },
     )
 }
