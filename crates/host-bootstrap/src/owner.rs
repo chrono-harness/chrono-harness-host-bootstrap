@@ -352,6 +352,59 @@ pub fn shared_install<A,C,D,L>(bound: bool, anchor: C, destination: D, check: L)
 }
 
 
+pub fn inventory_record(raw: &[u8]) -> (first: &[u8])
+    ensures first.len() <= raw.len(), first@ == raw@.take(first.len() as int),
+        forall|i:int| 0 <= i < first.len() ==> first@[i] != 0,
+        first.len() < raw.len() ==> raw@[first.len() as int] == 0,
+{
+    let mut end = 0;
+    while end < raw.len() && raw[end] != 0
+        invariant end <= raw.len(), forall|i:int| 0 <= i < end ==> raw@[i] != 0,
+        decreases raw.len()-end,
+    { end += 1; }
+    let (first,_) = raw.split_at(end);
+    assert(first@ =~= raw@.take(end as int));
+    first
+}
+
+pub fn current_target<T,E,F: FnOnce() -> Result<T,E>>(present: bool, read: F)
+    -> (out: Result<Option<T>,E>)
+    requires read.requires(()),
+    ensures if !present { out == Ok(None) } else {
+        match out {
+            Err(e) => read.ensures((),Err::<T,E>(e)),
+            Ok(value) => value.is_some() && read.ensures((),Ok::<T,E>(value->Some_0)),
+        }
+    },
+{
+    if !present { return Ok(None); }
+    Ok(Some(read()?))
+}
+
+pub fn adoption_search(value: Option<Option<&str>>) -> (out: Result<Option<&str>,&'static str>)
+    ensures out == match value {
+        None => Ok(None), Some(None) => Err("non UTF-8 PATH"), Some(Some(path)) => Ok(Some(path)),
+    },
+{
+    match value {
+        None => Ok(None), Some(None) => Err("non UTF-8 PATH"), Some(Some(path)) => Ok(Some(path)),
+    }
+}
+
+pub fn protect_stage<E,D: FnOnce() -> Result<(),E>,R: FnOnce() -> Result<(),E>>(
+    publishing: bool, diagnostic: D, register: R,
+) -> (out: Result<(),E>)
+    requires diagnostic.requires(()), register.requires(()),
+    ensures if !publishing { out == Ok(()) } else {
+        (out.is_err() && diagnostic.ensures((),out)) ||
+        (diagnostic.ensures((),Ok::<(),E>(())) && register.ensures((),out))
+    },
+{
+    if !publishing { return Ok(()); }
+    diagnostic()?;
+    register()
+}
+
 /// Git worktree list --porcelain -z starts with the coordinator, possibly non-UTF-8.
 pub fn inventory_root(first: &[u8]) -> (path: Result<&[u8], &'static str>)
     ensures ({
@@ -548,7 +601,7 @@ use std::{
 pub const STAGES: &str = ".chrono-harness/bin/owner-stages/";
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b70ef6426982115dd3bf6b573bd208eaedeb041429e7f1b3bef714dcac099a47 Capture the Git inventory, split its first NUL field and convert inventory_root bytes to a Unix path after query_reply.
+// verus-boundary 0b43c269929f1e3f0621a0d92235a6cd60e1059c5a6c4e4a074837cd310c1c30 Capture the Git worktree query and supply stdout bytes to inventory_record and inventory_root.
 pub fn coordinator_root(
     root: &Path,
     profile: &Profile,
@@ -578,18 +631,14 @@ pub fn coordinator_root(
         },
         || {
             use std::os::unix::ffi::OsStrExt;
-            let first = output
-                .stdout
-                .split(|byte| *byte == 0)
-                .next()
-                .unwrap_or_default();
+            let first = inventory_record(&output.stdout);
             Ok(PathBuf::from(OsStr::from_bytes(inventory_root(first)?)))
         },
     )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9b5a7d459fa0fe1575a1d4a9333476dd987ddc9841a19ea9c5b51e982532387e Supply host, path and file observations to shared_install and shared_target.
+// verus-boundary 58b59ac337a084233ecd8d3e5eb71aa99e14747a14d1fc5190da7f65823f923b Supply native presence and binding observations to shared_install, current_target and shared_target.
 pub fn check_shared_install(
     root: &Path,
     environment: &Environment,
@@ -606,7 +655,7 @@ pub fn check_shared_install(
         || coordinator_root(root, profile, environment),
         || profile::path(root, program, b".chrono-harness/bin/").map(|local| target == local),
         |anchor| {
-            let current = target.exists().then(|| file_binding(target)).transpose()?;
+            let current = current_target(target.exists(), || file_binding(target))?;
             shared_target(
                 anchor == root,
                 current
@@ -814,7 +863,7 @@ pub(crate) struct Adoption {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c123781a3aecead1f217214cb1a63ae2b44aa32b7cfa6ce7ea061589277b63a3 Resolve chrono-worktree and pass adoption_args and captured status to query_reply with the JSON decoder.
+// verus-boundary a8d999d3fb8320f1ecaa5d709854a075d1479c058bf2383f0700ca07c5adf85c Supply PATH, native owner arguments and captured JSON to adoption_search, adoption_args and query_reply.
 pub(crate) fn adopted_owner(
     root: &Path,
     environment: &Environment,
@@ -822,10 +871,11 @@ pub(crate) fn adopted_owner(
     if_installed: bool,
     commit: Option<&str>,
 ) -> Result<Option<Adoption>, String> {
-    let path = environment
-        .get(OsStr::new("PATH"))
-        .map(|value| value.to_str().ok_or("non UTF-8 PATH"))
-        .transpose()?;
+    let path = adoption_search(
+        environment
+            .get(OsStr::new("PATH"))
+            .map(|value| value.to_str()),
+    )?;
     let program = crate::files::resolve_program(root, "chrono-worktree", path)?;
     let args = adoption_args(
         root.to_str().ok_or("non UTF-8 host root")?,
@@ -892,7 +942,7 @@ pub fn require_capabilities(root: &Path, environment: &Environment) -> Result<()
 
 /// 只构造独立 stage，不改选中 owner；独占发布仍由原 Rust 生命周期入口执行。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 961596c0c6ffc49ad01a9c38a24d8a4566211c1fb204ff7601e8797843a1599e Observe the selected owner and staged files for selected_owner and staged_copy, and bind native publication, copy and permission operations.
+// verus-boundary 189b8ebcabf9a16d684fab60a86deb81d747fa68049acc3a7be9f6cf03c4d32a Supply filesystem observations, diagnostic registration and publication to selected_owner, protect_stage, write_destination and staged_copy.
 pub fn stage(
     root: &Path,
     environment: &Environment,
@@ -928,12 +978,12 @@ pub fn stage(
         .map_err(|e| e.to_string())?
         .to_str()
         .ok_or("non UTF-8 owner stage")?;
-    crate::construction::apply_if(Ok(publication.is_some()), || {
-        scope.diagnostic(relative)?;
-        // The live construction report owns this stage before any writer can
-        // release it. Current/adopted report references later own its lifetime.
-        scope.dependencies(report_directory, &[relative.into()])
-    })?;
+    // The live construction report owns this stage before any writer can release it.
+    protect_stage(
+        publication.is_some(),
+        || scope.diagnostic(relative),
+        || scope.dependencies(report_directory, &[relative.into()]),
+    )?;
     let target = directory.join("chrono-worktree");
     crate::lifecycle::write_destination(
         publication.as_ref(),

@@ -55,6 +55,32 @@ pub fn publish_stage<E,F: FnOnce() -> Result<(),E>>(built: Result<(),E>, stage: 
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub enum BuildStep { Prerequisites, Select, Operations, Install(usize), Stage }
 
+pub fn dispatch_step<C,E,P,S,O,I,A>(
+    step: BuildStep, state: C, prerequisites: P, select: S, operations: O, install: I, stage: A,
+) -> (out: Result<(),E>)
+    where P: FnOnce(C) -> Result<(),E>, S: FnOnce(C) -> Result<(),E>,
+        O: FnOnce(C) -> Result<(),E>, I: FnOnce(C,usize) -> Result<(),E>,
+        A: FnOnce(C) -> Result<(),E>,
+    requires prerequisites.requires((state,)), select.requires((state,)),
+        operations.requires((state,)), stage.requires((state,)),
+        forall|i:usize| install.requires((state,i)),
+    ensures match step {
+        BuildStep::Prerequisites => prerequisites.ensures((state,),out),
+        BuildStep::Select => select.ensures((state,),out),
+        BuildStep::Operations => operations.ensures((state,),out),
+        BuildStep::Install(i) => install.ensures((state,i),out),
+        BuildStep::Stage => stage.ensures((state,),out),
+    },
+{
+    match step {
+        BuildStep::Prerequisites => prerequisites(state),
+        BuildStep::Select => select(state),
+        BuildStep::Operations => operations(state),
+        BuildStep::Install(i) => install(state,i),
+        BuildStep::Stage => stage(state),
+    }
+}
+
 pub fn build_steps(count:usize,stage:bool) -> (plan:Vec<BuildStep>)
     ensures plan.len()==3+count+(if stage {1int} else {0int}),
         plan@[0] is Prerequisites,plan@[1] is Select,plan@[2] is Operations,
@@ -145,7 +171,7 @@ use serde_json::json;
 use std::{io::Write, path::Path, process::ExitCode};
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fccb817cc075a754858689c0a56aee18ec8e27d149d6232d77dd82c2a4c03cb2 Read host, SDK and owner observations for begin_mode and build_if_needed, dispatch build_steps to Construction and emit publish_stage output.
+// verus-boundary badc62f72df4c5fd67816c5ba694a619a3d2036a9547233a9a54301814ca3998 Read SDK and host inputs, supply Construction methods to dispatch_step and emit the selected stage result under publish_stage.
 fn bootstrap(host: &str, config: &str, stage_only: bool) -> Result<(), BuildFailure> {
     let root = std::fs::canonicalize(Path::new(host)).map_err(|error| error.to_string())?;
     let environment = std::env::vars_os().collect();
@@ -182,33 +208,30 @@ fn bootstrap(host: &str, config: &str, stage_only: bool) -> Result<(), BuildFail
             let mut construction = Construction::begin(&root, loaded, &environment)?;
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
-            let outcome = (|| {
-                for step in build_steps(construction.profile.install.len(), stage) {
-                    match step {
-                        BuildStep::Prerequisites => {
-                            construction.prerequisites(&mut stdout, &mut stderr)?
-                        }
-                        BuildStep::Select => construction.select()?,
-                        BuildStep::Operations => construction.operations_reusing_owner(
-                            &native,
-                            &mut stdout,
-                            &mut stderr,
-                        )?,
-                        BuildStep::Install(i) => {
-                            let item = &construction.profile.install[i];
+            let outcome = build_steps(construction.profile.install.len(), stage)
+                .into_iter()
+                .try_for_each(|step| {
+                    dispatch_step(
+                        step,
+                        (&mut construction, &mut stdout, &mut stderr),
+                        |(build, out, err)| build.prerequisites(out, err),
+                        |(build, _, _)| build.select(),
+                        |(build, out, err)| build.operations_reusing_owner(&native, out, err),
+                        |(build, _, _), i| {
+                            let item = &build.profile.install[i];
                             let source = root.join(&item.source);
                             let destination = item.destination.clone();
-                            construction.install_tool(&source, &destination)?;
-                        }
-                        BuildStep::Stage => construction.stage_owner(
-                            previous
-                                .as_ref()
-                                .ok_or("owner stage declaration is missing")?,
-                        )?,
-                    }
-                }
-                Ok(())
-            })();
+                            build.install_tool(&source, &destination)
+                        },
+                        |(build, _, _)| {
+                            build.stage_owner(
+                                previous
+                                    .as_ref()
+                                    .ok_or("owner stage declaration is missing")?,
+                            )
+                        },
+                    )
+                });
             let published = construction.finish(outcome)?;
             eprintln!(
                 "bootstrap original report: {}",
