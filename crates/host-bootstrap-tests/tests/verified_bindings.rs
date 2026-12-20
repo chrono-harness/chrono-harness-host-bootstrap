@@ -1894,3 +1894,56 @@ fn installer_rejects_the_first_bad_tool_before_launch() {
         [Install::Staged, Install::Download]
     ));
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn managed_compiler_requires_every_root_and_an_unmixed_recipe() {
+    use policy::managed_check::{
+        CheckPlan, collection_args, compatible, compiler_complete, covers,
+    };
+    assert!(!compiler_complete(false, true, 1, |_| panic!()));
+    assert!(!compiler_complete(true, false, 1, |_| panic!()));
+    assert!(!compiler_complete(true, true, 0, |_| panic!()));
+    assert!(!compiler_complete(true, true, 2, |i| (i == 0, 1)));
+    assert!(!compiler_complete(true, true, 2, |i| (true, 1 - i)));
+    assert!(compiler_complete(true, true, 2, |i| (true, i + 1)));
+    let split = || Some(CheckPlan::Split(true, true));
+    assert!(compatible(split(), false, false, false, 0, 1, None));
+    assert!(!compatible(split(), false, false, false, 1, 1, None));
+    assert!(!compatible(split(), false, false, false, 0, 0, None));
+    assert!(!compatible(
+        split(),
+        false,
+        false,
+        false,
+        0,
+        1,
+        Some((true, true))
+    ));
+    assert!(compatible(
+        Some(CheckPlan::Closure),
+        false,
+        false,
+        false,
+        0,
+        1,
+        Some((true, true))
+    ));
+    assert!(!compatible(
+        Some(CheckPlan::Bootstrap(true, false)),
+        false,
+        false,
+        false,
+        0,
+        1,
+        None
+    ));
+    assert_eq!(collection_args(vec!["program".into()]), Err(4));
+    assert_eq!(
+        collection_args(vec!["program".into(), "input".into()]).unwrap(),
+        ["input"]
+    );
+    assert!(covers(Some("test-execution"), Some("test:a"), "test:a"));
+    assert!(!covers(Some("runtime-input"), Some("test:a"), "test:a"));
+    assert!(!covers(Some("test-execution"), Some("test:b"), "test:a"));
+}

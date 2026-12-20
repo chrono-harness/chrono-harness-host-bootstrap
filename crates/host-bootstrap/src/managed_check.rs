@@ -1,6 +1,83 @@
 //! Phase selection and compiler receipts for supervisor-owned native directories.
 use vstd::prelude::*;
 verus! {
+#[verifier::prophetic]
+pub open spec fn complete_at<F: Fn(usize) -> (bool,usize)>(inspect: F, i: usize) -> bool {
+    exists|n: usize| n > 0 && #[trigger] inspect.ensures((i,), (true,n))
+}
+
+/// The compiler declaration requires a version and revision, and each
+/// proof operation needs a nonempty name and at least one declared source.
+pub fn compiler_complete<F: Fn(usize) -> (bool,usize)>(
+    version: bool, revision: bool, count: usize, inspect: F,
+) -> (ok: bool)
+    requires forall|i: usize| i < count ==> inspect.requires((i,)),
+    ensures ok ==> version && revision && count > 0
+        && forall|i: usize| i < count ==> #[trigger] complete_at(inspect, i),
+        !ok && version && revision && count > 0 ==> exists|i:usize, named:bool, n:usize|
+            i < count && (!named || n == 0) && #[trigger] inspect.ensures((i,), (named,n)),
+{
+    if !version || !revision || count == 0 { return false; }
+    let mut i = 0usize;
+    while i < count
+        invariant i <= count,
+            forall|j: usize| j < count ==> inspect.requires((j,)),
+            forall|j: usize| j < i ==> #[trigger] complete_at(inspect, j),
+        decreases count - i,
+    {
+        let (named, sources) = inspect(i);
+        if !named || sources == 0 { return false; }
+        assert(complete_at(inspect, i));
+        i += 1;
+    }
+    true
+}
+
+pub enum CheckPlan { Closure, Split(bool,bool), Bootstrap(bool,bool) }
+
+pub fn compatible(plan: Option<CheckPlan>, temporary: bool, inner: bool, dependencies: bool,
+    proofs: usize, sources: usize, consumers: Option<(bool, bool)>) -> (accepted: bool)
+    ensures accepted == (plan.is_none() || (!temporary && !inner && !dependencies
+        && proofs == 0 && sources > 0 && match plan {
+            Some(CheckPlan::Closure) => consumers == Some((true, true)),
+            Some(CheckPlan::Split(links, complete)) => consumers.is_none() && links && complete,
+            Some(CheckPlan::Bootstrap(binary, complete)) => consumers.is_none() && binary && complete,
+            None => true,
+        })),
+{
+    let plan = match plan { None => return true, Some(p) => p };
+    if temporary || inner || dependencies || proofs > 0 || sources == 0 { return false; }
+    match plan {
+        CheckPlan::Closure => matches!(consumers, Some((true, true))),
+        CheckPlan::Split(links, complete) => consumers.is_none() && links && complete,
+        CheckPlan::Bootstrap(binary, complete) => consumers.is_none() && binary && complete,
+    }
+}
+
+pub fn collection_args(mut declared: Vec<String>) -> (result: Result<Vec<String>, u8>)
+    ensures match result {
+        Ok(args) => declared.len() > 1 && args@ == declared@.skip(1),
+        Err(code) => declared.len() <= 1 && code == 4,
+    },
+{
+    if declared.len() <= 1 { return Err(4); }
+    declared.remove(0);
+    Ok(declared)
+}
+
+pub fn covers(kind: Option<&str>, destination: Option<&str>, target: &str) -> (matched: bool)
+    ensures matched == match (kind, destination) {
+        (Some(k), Some(to)) => k@ == "test-execution"@ && to@ == target@,
+        _ => false,
+    },
+{
+    match (kind, destination) {
+        (Some(k), Some(to)) => super::artifact_identity::equal_text(k, "test-execution")
+            && super::artifact_identity::equal_text(to, target),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase { Native, Build, Verify }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +200,7 @@ pub mod recipe {
     struct ReportFormat;
     use std::io::{self, Write};
     impl serde_json::ser::Formatter for ReportFormat {
+        // verus-boundary 25eb67bf32dc91c60044284078cb16d725bf7578cc224404283864d410b5aef4 Write the serde object delimiter after the first key.
         fn begin_object_key<W: ?Sized + Write>(
             &mut self,
             writer: &mut W,
@@ -134,9 +212,11 @@ pub mod recipe {
                 writer.write_all(b", ")
             }
         }
+        // verus-boundary a4b8dc115d22b8c27de8b8b9b90e3286d22d1d338e5476c15663ab0f49b476d3 Write the native report key separator.
         fn begin_object_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
             writer.write_all(b": ")
         }
+        // verus-boundary 9124b9bff74eb4401c60368fd86b7fd698739f3089b9bf53763bbd3ecd72046b Write the serde array delimiter after the first entry.
         fn begin_array_value<W: ?Sized + Write>(
             &mut self,
             writer: &mut W,
@@ -164,6 +244,7 @@ pub mod recipe {
         }
     }
 
+    // verus-boundary 4453bc5b9c160f30c9f3cee8f521b01d600ff49db10a35acd4a6c8ef2d73c6ad Deserialize the original verifier report and serialize its verification-results field to stdout.
     pub fn project(bytes: &[u8]) -> Result<(), String> {
         use serde::Serialize;
         #[derive(Deserialize)]
@@ -184,6 +265,7 @@ pub mod recipe {
         writeln!(stdout).map_err(|e| e.to_string())
     }
 
+    // verus-boundary 5f58d5ab1a1f4266b58e7a4e5aade161389acf2228713b3248df9626f29f4556 Read units.json and supply the bootstrap vector to collection_args, preserving I/O and decode diagnostics.
     pub fn declaration() -> Result<Vec<String>, u8> {
         #[derive(Deserialize)]
         struct Units {
@@ -202,17 +284,7 @@ pub mod recipe {
             eprintln!("{file}: {e}");
             5u8
         })?;
-        let arguments = units
-            .collection
-            .bootstrap
-            .into_iter()
-            .skip(1)
-            .collect::<Vec<_>>();
-        if arguments.is_empty() {
-            Err(4)
-        } else {
-            Ok(arguments)
-        }
+        super::collection_args(units.collection.bootstrap)
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -236,14 +308,17 @@ pub mod recipe {
         pub roots: Vec<Root>,
     }
     impl Compiler {
+        // verus-boundary 8a654a7c85df1404a2d1187119f58a5ec5ee49c59b59b286af6cee0f29977d70 Expose the decoded version, revision and per-root observations to compiler_complete.
         pub fn complete(&self) -> bool {
-            !self.version.is_empty()
-                && !self.revision.is_empty()
-                && !self.roots.is_empty()
-                && self
-                    .roots
-                    .iter()
-                    .all(|root| !root.operation.is_empty() && !root.sources.is_empty())
+            super::compiler_complete(
+                !self.version.is_empty(),
+                !self.revision.is_empty(),
+                self.roots.len(),
+                |index| {
+                    let root = &self.roots[index];
+                    (!root.operation.is_empty(), root.sources.len())
+                },
+            )
         }
     }
 
@@ -330,7 +405,11 @@ pub mod recipe {
                 .collect::<BTreeSet<_>>();
             let mut covered = BTreeSet::new();
             for item in closure["traversed"].as_array().ok_or("missing traversed")? {
-                if item["edge"]["kind"] == "test-execution" && item["edge"]["to"] == self.target {
+                if super::covers(
+                    item["edge"]["kind"].as_str(),
+                    item["edge"]["to"].as_str(),
+                    &self.target,
+                ) {
                     for seed in item["seeds"].as_array().ok_or("missing seeds")? {
                         covered.insert(seed.as_str().ok_or("invalid seed")?);
                     }
