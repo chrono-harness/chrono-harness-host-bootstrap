@@ -7,6 +7,276 @@ use crate::verified_bindings::native_policy;
 use vstd::prelude::*;
 
 verus! {
+#[derive(Debug,PartialEq,Eq)]
+pub enum Argument<T>{Help,Unexpected(T),Missing,Seconds}
+
+pub fn maintenance_argument<T,F:FnOnce()->bool>(help:bool,inline:Option<T>,tail:Option<T>,separator:bool,
+    option:bool,negative:F) -> (out:Argument<T>)
+    requires negative.requires(()),
+    ensures if help {out==match inline {Some(t)=>Argument::Unexpected(t),None=>Argument::Help}}
+        else if tail.is_some() {out==Argument::Unexpected(tail.unwrap())}
+        else if separator {out==Argument::Missing}
+        else if option { (out==Argument::Missing && negative.ensures((),false))
+            || (out==Argument::Seconds && negative.ensures((),true)) }
+        else {out==Argument::Seconds},
+{
+    if help { return match inline { Some(value)=>Argument::Unexpected(value),None=>Argument::Help }; }
+    if let Some(value)=tail {return Argument::Unexpected(value);}
+    if separator || (option && !negative()) {Argument::Missing} else {Argument::Seconds}
+}
+
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum Retention { Invalid, NonPositive, Sweep(Option<u64>) }
+
+pub fn limited_magnitude<F:FnOnce()->Option<u64>>(count:usize,limit:usize,parse:F) -> (value:Option<u64>)
+    requires parse.requires(()),
+    ensures if limit>0 && count>limit {value.is_none()} else {parse.ensures((),value)},
+{
+    if limit>0 && count>limit {None} else {parse()}
+}
+
+pub fn retention<F:FnOnce()->bool>(parsed:Option<u64>,negative:bool,count:usize,finite:F)
+    -> (out:Retention)
+    requires finite.requires(()),
+    ensures (out is Invalid)==parsed.is_none(),
+        (out is NonPositive)==(parsed.is_some() && (negative || parsed==Some(0u64))),
+        out is Sweep ==> parsed.is_some() && parsed.unwrap()>0 && !negative
+            && if count<309 {out->Sweep_0==parsed}
+            else {(out->Sweep_0==parsed && finite.ensures((),true))
+                || (out->Sweep_0.is_none() && finite.ensures((),false))},
+{
+    let Some(value)=parsed else {return Retention::Invalid;};
+    if negative || value==0 {return Retention::NonPositive;}
+    if count<309 || finite() {Retention::Sweep(Some(value))} else {Retention::Sweep(None)}
+}
+
+pub fn decimal_digit<F:Fn(u32)->bool>(ch:u32,decimal:F) -> (out:(Option<u8>,Ghost<u32>))
+    requires forall|c:u32| c<=ch ==> decimal.requires((c,)),
+    ensures out.0.is_none() ==> decimal.ensures((ch,),false),
+        out.0.is_some() ==> out.0.unwrap()<10 && out.1@<=ch
+            && out.0.unwrap() as int == (ch-out.1@)%10
+            && (out.1@==0 || decimal.ensures((((out.1@-1) as u32),),false))
+            && forall|i:u32| out.1@<=i<=ch ==> decimal.ensures((i,),true),
+{
+    if !decimal(ch) {return (None,Ghost(ch));}
+    let mut start=ch;
+    while start>0
+        invariant start<=ch,forall|c:u32| c<=ch ==> decimal.requires((c,)),
+            forall|i:u32| start<=i<=ch ==> decimal.ensures((i,),true),
+        decreases start,
+    {
+        if !decimal(start-1) {return (Some(((ch-start)%10) as u8),Ghost(start));}
+        start-=1;
+    }
+    (Some(((ch-start)%10) as u8),Ghost(start))
+}
+
+pub fn allow_maintenance<M,T,P,E,L,B,G>(seconds:Option<u64>,invalid:E,lock:L,business:B,git:G)
+    -> (out:Result<Option<(M,T,P)>,E>)
+    where L:FnOnce()->Result<M,E>,B:FnOnce()->Result<Option<T>,E>,G:FnOnce()->Result<P,E>,
+    requires lock.requires(()),business.requires(()),git.requires(()),
+    ensures if seconds==Some(0u64) {out==Err(invalid)}
+        else {match out {
+            Ok(Some((m,t,p)))=>lock.ensures((),Ok::<M,E>(m)) && business.ensures((),Ok::<Option<T>,E>(Some(t)))
+                && git.ensures((),Ok::<P,E>(p)),
+            Ok(None)=>(exists|m:M| #[trigger] lock.ensures((),Ok::<M,E>(m))) && business.ensures((),Ok::<Option<T>,E>(None)),
+            Err(e)=>lock.ensures((),Err::<M,E>(e)) ||
+                ((exists|m:M| #[trigger] lock.ensures((),Ok::<M,E>(m))) &&
+                (business.ensures((),Err::<Option<T>,E>(e)) ||
+                ((exists|t:T| #[trigger] business.ensures((),Ok::<Option<T>,E>(Some(t)))) && git.ensures((),Err::<P,E>(e))))),
+        }},
+{
+    if let Some(0)=seconds {return Err(invalid);}
+    let machine=lock()?;
+    let dir=business()?;
+    let Some(held)=dir else { return Ok(None); };
+    assert(business.ensures((),Ok::<Option<T>,E>(Some(held))));
+    Ok(Some((machine,held,git()?)))
+}
+
+pub fn descriptor(raw:Option<i32>) -> (fd:Option<i32>)
+    ensures fd==match raw {Some(n) if n>=3=>Some(n),_=>None},
+{
+    match raw {Some(n) if n>=3=>Some(n),_=>None}
+}
+
+#[verifier::prophetic]
+pub open spec fn unrelated<T,E,F:Fn(usize)->Result<Option<T>,E>>(inspect:F,i:usize) -> bool {
+    inspect.ensures((i,),Ok::<Option<T>,E>(None))
+}
+
+pub fn choose_lock<T,E,F,G>(count:usize,inspect:F,root:G) -> (out:(Result<T,E>,Ghost<usize>))
+    where F:Fn(usize)->Result<Option<T>,E>,G:FnOnce()->Result<T,E>,
+    requires forall|i:usize| i<count ==> inspect.requires((i,)), root.requires(()),
+    ensures out.1@<=count, forall|j:usize| j<out.1@ ==> unrelated(inspect,j),
+        if out.1@==count {root.ensures((),out.0)}
+        else { match out.0 {
+            Ok(file)=>inspect.ensures((out.1@,),Ok::<Option<T>,E>(Some(file))),
+            Err(e)=>inspect.ensures((out.1@,),Err::<Option<T>,E>(e)),
+        }},
+{
+    let mut i=0;
+    while i<count
+        invariant i<=count, forall|j:usize| j<count ==> inspect.requires((j,)),
+            forall|j:usize| j<i ==> unrelated(inspect,j),
+        decreases count-i,
+    {
+        match inspect(i) {
+            Err(e)=>return (Err(e),Ghost(i)),
+            Ok(Some(file))=>return (Ok(file),Ghost(i)),
+            Ok(None)=>(),
+        }
+        i+=1;
+    }
+    (root(),Ghost(i))
+}
+
+pub fn inherited_lock<T,E,L:FnOnce(&T)->Result<(),E>>(file:T,same:bool,lock:L) -> (out:Result<Option<T>,E>)
+    requires lock.requires((&file,)),
+    ensures if same {
+        match out {
+            Err(e)=>lock.ensures((&file,),Err::<(),E>(e)),
+            Ok(saved)=>saved==Some(file) && lock.ensures((&file,),Ok::<(),E>(())),
+        }
+    } else { out==Ok(None) },
+{
+    if !same { return Ok(None); }
+    lock(&file)?;
+    Ok(Some(file))
+}
+
+pub fn tracked_entry<T,E,F:FnOnce()->E>(name:Option<T>,invalid:F) -> (out:Result<T,E>)
+    requires invalid.requires(()),
+    ensures match name { Some(first)=>out==Ok(first),None=>out.is_err() && invalid.ensures((),out->Err_0) },
+{
+    match name {Some(first)=>Ok(first),None=>Err(invalid())}
+}
+
+pub fn sweep_result<E>(generated:bool,protected:bool,dispose:impl FnOnce()->Result<bool,E>)
+    -> (out:Result<bool,E>)
+    requires dispose.requires(()),
+    ensures if generated && !protected {dispose.ensures((),out)} else {out==Ok(false)},
+{
+    if native_policy::candidate(generated,protected) {dispose()} else {Ok(false)}
+}
+
+pub fn next_removed(removed:usize,success:bool) -> (out:Option<usize>)
+    ensures match out {
+        Some(n)=> n as int == removed as int + if success {1int} else {0int},
+        None=>success && removed==usize::MAX,
+    },
+{
+    if !success {Some(removed)} else {removed.checked_add(1)}
+}
+
+pub fn sweep_count<T,E,F:FnOnce()->E>(removed:T,failures:usize,report:F) -> (out:Result<T,E>)
+    requires report.requires(()),
+    ensures if failures==0 {out==Ok(removed)} else {out.is_err() && report.ensures((),out->Err_0)},
+{
+    if failures==0 {Ok(removed)} else {Err(report())}
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum Visit { Reject, Descend, Leaf }
+
+pub fn visit(same_device:bool,git:bool,directory:bool,file:bool,link:bool) -> (step:Visit)
+    ensures (step is Reject)==(!same_device || git || (!directory && !file && !link)),
+        (step is Descend)==(same_device && !git && directory),
+        (step is Leaf)==(same_device && !git && !directory && (file || link)),
+{
+    if !same_device || git { Visit::Reject }
+    else if directory { Visit::Descend }
+    else if file || link { Visit::Leaf } else { Visit::Reject }
+}
+
+pub fn entry_time<T,E,F:FnOnce()->Result<T,E>>(same:bool,git:bool,read:F) -> (out:Result<Option<T>,E>)
+    requires read.requires(()),
+    ensures match out {
+        Ok(None)=>!same || git,
+        Ok(Some(t))=>same && !git && read.ensures((),Ok::<T,E>(t)),
+        Err(e)=>same && !git && read.ensures((),Err::<T,E>(e)),
+    },
+{
+    if !same || git { return Ok(None); }
+    Ok(Some(read()?))
+}
+
+pub fn component_root<F:Fn(&'static str)->bool>(matches:F) -> (root:Option<&'static str>)
+    requires forall|name:&'static str| matches.requires((name,)),
+    ensures match root {
+        Some(path)=>matches.ensures((path,),true) && (path@==".chrono-harness/state/native-check"@
+            || (path@==".chrono-harness/native-check"@ && matches.ensures((".chrono-harness/state/native-check",),false))),
+        None=>matches.ensures((".chrono-harness/state/native-check",),false) &&
+            matches.ensures((".chrono-harness/native-check",),false),
+    },
+{
+    let state=".chrono-harness/state/native-check";
+    let private=".chrono-harness/native-check";
+    if matches(state) { Some(state) } else if matches(private) { Some(private) } else { None }
+}
+
+pub fn open_component<T,E,F:FnOnce()->Result<T,E>>(creation:Result<(),(bool,E)>,open:F)
+    -> (out:Result<T,E>)
+    requires open.requires(()),
+    ensures match creation { Err((false,e))=>out==Err(e),_=>open.ensures((),out) },
+{
+    if let Err((false,e))=creation { return Err(e); }
+    open()
+}
+
+pub fn remove_entry<E,D:FnOnce()->Result<(),E>,F:FnOnce()->Result<(),E>>(
+    directory:bool,tree:D,file:F) -> (out:Result<(),E>)
+    requires tree.requires(()),file.requires(()),
+    ensures directory ==> tree.ensures((),out), !directory ==> file.ensures((),out),
+{
+    if directory { tree() } else { file() }
+}
+
+/// Keep the lease alive until the owner marker and the empty directory are removed.
+pub fn dispose_owned<L,E,C,M,D>(lease:Result<Option<L>,E>,contents:C,marker:M,directory:D)
+    -> (out:Result<bool,E>)
+    where C:FnOnce()->Result<(),E>,M:FnOnce()->Result<(),E>,D:FnOnce()->Result<(),E>,
+    requires contents.requires(()),marker.requires(()),directory.requires(()),
+    ensures match lease {
+        Err(e)=>out==Err(e),
+        Ok(None)=>out==Ok(false),
+        Ok(Some(_))=> (out.is_err() && contents.ensures((),Err::<(),E>(out->Err_0)))
+            || (contents.ensures((),Ok::<(),E>(())) && (
+                (out.is_err() && marker.ensures((),Err::<(),E>(out->Err_0))) ||
+                (marker.ensures((),Ok::<(),E>(())) && match out {
+                    Err(e)=>directory.ensures((),Err::<(),E>(e)),
+                    Ok(removed)=>removed && directory.ensures((),Ok::<(),E>(())),
+                }))),
+    },
+{
+    let Some(_exclusive)=lease? else { return Ok(false); };
+    contents()?;
+    marker()?;
+    directory()?;
+    Ok(true)
+}
+
+pub fn prepare_owned<M,T,P,E,B,G,S>(lock:Result<M,E>,business:B,git:G,sweep:S) -> (out:Result<T,E>)
+    where B:FnOnce()->Result<T,E>,G:FnOnce()->Result<P,E>,S:FnOnce(&T,&P,u64)->Result<usize,E>,
+    requires business.requires(()),git.requires(()),forall|t:&T,p:&P| sweep.requires((t,p,86400u64)),
+    ensures match lock {
+        Err(e)=>out==Err(e),
+        Ok(_)=> (out.is_err() && business.ensures((),Err::<T,E>(out->Err_0))) ||
+            exists|held:T| #[trigger] business.ensures((),Ok::<T,E>(held)) &&
+                ((out.is_err() && git.ensures((),Err::<P,E>(out->Err_0))) ||
+                exists|protected:P,r:Result<usize,E>| git.ensures((),Ok::<P,E>(protected)) &&
+                    #[trigger] sweep.ensures((&held,&protected,86400u64),r) &&
+                    out==match r {Ok(_)=>Ok(held),Err(e)=>Err(e)}),
+    },
+{
+    let _machine=lock?;
+    let held=business()?;
+    let protected=git()?;
+    sweep(&held,&protected,86400)?;
+    Ok(held)
+}
+
 pub fn maintain_checked<T,E,D,S>(seconds: u64, invalid: E, directory: D, sweep: S)
     -> (out: Result<usize,E>)
     where D: FnOnce() -> Result<Option<T>,E>, S: FnOnce(T,u64) -> Result<usize,E>,
@@ -239,20 +509,26 @@ const OWNER: &str = ".chrono-native-owner";
 /// Use the caller's open file description for a serialized nested maintenance step.
 /// The carrier contains raw descriptor numbers, never a trusted "locked" flag.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 43cc1fddf7118573623b6e1cbaa570f11c93d43755a66acc8bdd09bd33bc439d Decode OS descriptor strings, duplicate validated handles and supply inode and try_lock observations to choose_lock and inherited_lock.
 fn maintenance_lock() -> io::Result<File> {
     use std::os::fd::FromRawFd;
     let root = File::open("/")?;
     let expected = identity(&root.metadata()?);
-    if let Some(carrier) = std::env::var_os("CHRONO_PROCESS_FDS") {
-        for value in carrier
-            .to_str()
-            .ok_or_else(|| io::Error::other("invalid process descriptors"))?
-            .split(',')
-        {
-            let fd = value
-                .parse::<i32>()
-                .ok()
-                .filter(|n| *n >= 3)
+    let carrier = std::env::var_os("CHRONO_PROCESS_FDS");
+    let descriptors = carrier
+        .as_deref()
+        .map(|text| {
+            text.to_str()
+                .ok_or_else(|| io::Error::other("invalid process descriptors"))
+        })
+        .transpose()?
+        .into_iter()
+        .flat_map(|text| text.split(','))
+        .collect::<Vec<_>>();
+    choose_lock(
+        descriptors.len(),
+        |index| {
+            let fd = descriptor(descriptors[index].parse().ok())
                 .ok_or_else(|| io::Error::other("invalid process descriptor"))?;
             // SAFETY: fcntl validates the raw descriptor and returns a new owned descriptor.
             let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
@@ -261,19 +537,23 @@ fn maintenance_lock() -> io::Result<File> {
             }
             // SAFETY: only this File owns the successful duplicate.
             let inherited = unsafe { File::from_raw_fd(duplicate) };
-            if identity(&inherited.metadata()?) == expected {
-                inherited.try_lock().map_err(io::Error::from)?;
-                return Ok(inherited);
-            }
-        }
-    }
-    root.lock()?;
-    Ok(root)
+            let same = identity(&inherited.metadata()?) == expected;
+            inherited_lock(inherited, same, |file| {
+                file.try_lock().map_err(io::Error::from)
+            })
+        },
+        || {
+            root.lock()?;
+            Ok(root)
+        },
+    )
+    .0
 }
 
 /// Caller holds the producer's exclusive lease. Keep one iterator per level,
 /// never follow links or take custody of a nested checkout or another volume.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1f95a30e2de481cc7cd760cb17d5b6d921ce268967bef234e79c69436cc4a9dd Feed Unix volume, .git name, entry metadata and filesystem timestamps to entry_time and visit while walking open directory iterators.
 fn idle_seconds(path: &Path) -> std::io::Result<Option<u64>> {
     use std::os::unix::fs::MetadataExt;
     let root = fs::symlink_metadata(path)?;
@@ -289,18 +569,19 @@ fn idle_seconds(path: &Path) -> std::io::Result<Option<u64>> {
         };
         let entry = entry?;
         let meta = entry.metadata()?;
-        if meta.dev() != root.dev()
-            || entry
+        let same = meta.dev() == root.dev();
+        let git = same
+            && entry
                 .file_name()
-                .eq_ignore_ascii_case(std::ffi::OsStr::new(".git"))
-        {
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(".git"));
+        let Some(modified) = entry_time(same, git, || meta.modified())? else {
             return Ok(None);
-        }
-        latest = latest.max(meta.modified()?);
-        if meta.is_dir() {
-            pending.push(fs::read_dir(entry.path())?);
-        } else if !meta.is_file() && !meta.is_symlink() {
-            return Ok(None);
+        };
+        latest = latest.max(modified);
+        match visit(same, git, meta.is_dir(), meta.is_file(), meta.is_symlink()) {
+            Visit::Reject => return Ok(None),
+            Visit::Descend => pending.push(fs::read_dir(entry.path())?),
+            Visit::Leaf => (),
         }
     }
     Ok(latest.elapsed().ok().map(|age| age.as_secs()))
@@ -316,17 +597,17 @@ fn physical_directory(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary da3e4d2d342e6b09569530c344b00a8b26966d2441e211bbbfd917e6eb9727c2 Create and open physical path components through open_component and take the directory lock.
 fn directory(root: &Path, business: &str, create: bool) -> io::Result<(PathBuf, File)> {
     let mut path = root.to_owned();
     for component in Path::new(business).components() {
         path.push(component);
-        if create {
-            match fs::create_dir(&path) {
-                Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
-                _ => {}
-            }
-        }
-        physical_directory(&path)?;
+        let creation = if create {
+            fs::create_dir(&path).map_err(|e| (e.kind() == ErrorKind::AlreadyExists, e))
+        } else {
+            Ok(())
+        };
+        open_component(creation, || physical_directory(&path))?;
     }
     let gate = physical_directory(&path)?;
     gate.lock()?;
@@ -340,6 +621,7 @@ fn identity(metadata: &fs::Metadata) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 909b1ebba68555a53625778491efd30c4891c50f4b14468af7a06f2ec3b18c2d Run git ls-files and supply its status and NUL-separated path components to tracked_entry before inserting protected names.
 fn tracked(root: &Path, git: &OsStr, business: &str) -> io::Result<HashSet<OsString>> {
     let out = Command::new(git)
         .current_dir(root)
@@ -352,21 +634,23 @@ fn tracked(root: &Path, git: &OsStr, business: &str) -> io::Result<HashSet<OsStr
             business,
         ])
         .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
+    let stdout = tracked_entry(out.status.success().then_some(out.stdout), || {
+        io::Error::other(format!(
             "git ls-files {}: {}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
-        )));
-    }
+        ))
+    })?;
     let mut protected = HashSet::new();
-    for entry in out.stdout.split(|c| *c == 0).filter(|s| !s.is_empty()) {
+    for entry in stdout.split(|c| *c == 0).filter(|s| !s.is_empty()) {
         let path = Path::new(OsStr::from_bytes(entry));
         let name = path
             .strip_prefix(business)
             .ok()
-            .and_then(|p| p.components().next())
-            .ok_or_else(|| io::Error::other("unexpected tracked path in native check directory"))?;
+            .and_then(|p| p.components().next());
+        let name = tracked_entry(name, || {
+            io::Error::other("unexpected tracked path in native check directory")
+        })?;
         protected.insert(name.as_os_str().to_owned());
     }
     Ok(protected)
@@ -374,6 +658,7 @@ fn tracked(root: &Path, git: &OsStr, business: &str) -> io::Result<HashSet<OsStr
 
 /// Parse the former runner's positional integer and its argparse diagnostics.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 54929ef1d3beb3ada774a7f6611fd8f8dfb10a625435a41429d8d3b51dde6dbe Decode OS arguments, Unicode decimal groups and the platform digit limit for maintenance_argument, limited_magnitude and retention; render the legacy diagnostics.
 pub fn legacy_cli(root: &Path, argument: &OsStr, git: &OsStr) -> io::Result<u8> {
     use crate::verified_bindings::development::quoted_arg;
     const USAGE: &str = "usage: native-check.py [-h] seconds";
@@ -389,45 +674,47 @@ pub fn legacy_cli(root: &Path, argument: &OsStr, git: &OsStr) -> io::Result<u8> 
     let (option, inline) = text
         .split_once('=')
         .map_or((text, None), |(key, value)| (key, Some(value)));
-    if help(option)
+    let wants_help = help(option)
         || text
             .strip_prefix('-')
-            .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c == 'h'))
-    {
-        if let Some(value) = inline {
+            .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c == 'h'));
+    let negative_number = || {
+        text.strip_prefix('-').is_some_and(|tail| {
+            let decimal = |part: &str| part.chars().all(|c| legacy_decimal(c).is_some());
+            !tail.is_empty()
+                && (decimal(tail)
+                    || tail.split_once('.').is_some_and(|(whole, fraction)| {
+                        !fraction.is_empty() && decimal(whole) && decimal(fraction)
+                    }))
+        })
+    };
+    match maintenance_argument(
+        wants_help,
+        inline,
+        text.strip_prefix("-h"),
+        text == "--",
+        text.len() > 1 && text.starts_with('-') && !text.contains(' '),
+        negative_number,
+    ) {
+        Argument::Unexpected(value) => {
             return error(&format!(
                 "argument -h/--help: ignored explicit argument {}",
                 quoted_arg(OsStr::new(value))
             ));
         }
-        let heading = if cfg!(target_os = "macos") {
-            "optional arguments"
-        } else {
-            "options"
-        };
-        println!(
-            "{USAGE}\n\nCollect native-check Cargo originals and maintain previously allocated check\ndirectories.\n\npositional arguments:\n  seconds\n\n{heading}:\n  -h, --help  show this help message and exit"
-        );
-        return Ok(0);
-    }
-    if let Some(tail) = text.strip_prefix("-h") {
-        return error(&format!(
-            "argument -h/--help: ignored explicit argument {}",
-            quoted_arg(OsStr::new(tail))
-        ));
-    }
-    let negative_number = text.strip_prefix('-').is_some_and(|tail| {
-        let decimal = |part: &str| part.chars().all(|c| legacy_decimal(c).is_some());
-        !tail.is_empty()
-            && (decimal(tail)
-                || tail.split_once('.').is_some_and(|(whole, fraction)| {
-                    !fraction.is_empty() && decimal(whole) && decimal(fraction)
-                }))
-    });
-    if text == "--"
-        || (text.len() > 1 && text.starts_with('-') && !text.contains(' ') && !negative_number)
-    {
-        return error("the following arguments are required: seconds");
+        Argument::Missing => return error("the following arguments are required: seconds"),
+        Argument::Seconds => (),
+        Argument::Help => {
+            let heading = if cfg!(target_os = "macos") {
+                "optional arguments"
+            } else {
+                "options"
+            };
+            println!(
+                "{USAGE}\n\nCollect native-check Cargo originals and maintain previously allocated check\ndirectories.\n\npositional arguments:\n  seconds\n\n{heading}:\n  -h, --help  show this help message and exit"
+            );
+            return Ok(0);
+        }
     }
     let digits = text.trim();
     let magnitude = digits.strip_prefix(['+', '-']).unwrap_or(digits);
@@ -448,31 +735,31 @@ pub fn legacy_cli(root: &Path, argument: &OsStr, git: &OsStr) -> io::Result<u8> 
         .and_then(|limit| limit.parse::<usize>().ok())
         .unwrap_or(if cfg!(target_os = "linux") { 4300 } else { 0 });
     let digits_in_input = normalized.iter().filter(|ch| ch.is_ascii_digit()).count();
-    let parsed = if digit_limit != 0 && digits_in_input > digit_limit {
-        None
-    } else {
-        native_policy::retention_magnitude(&normalized)
+    let seconds = match retention(
+        limited_magnitude(digits_in_input, digit_limit, || {
+            native_policy::retention_magnitude(&normalized)
+        }),
+        digits.starts_with('-'),
+        digits_in_input,
+        || {
+            let decimal: String = normalized
+                .iter()
+                .filter(|ch| ch.is_ascii_digit())
+                .map(|&ch| char::from(ch))
+                .collect();
+            decimal.parse::<f64>().is_ok_and(|n| n.is_finite())
+        },
+    ) {
+        Retention::Invalid => {
+            return error(&format!(
+                "argument seconds: invalid int value: {}",
+                quoted_arg(argument)
+            ));
+        }
+        Retention::NonPositive => return error("retention must be positive"),
+        Retention::Sweep(seconds) => seconds,
     };
-    let Some(value) = parsed else {
-        return error(&format!(
-            "argument seconds: invalid int value: {}",
-            quoted_arg(argument)
-        ));
-    };
-    if value == 0 || digits.starts_with('-') {
-        return error("retention must be positive");
-    }
-    let finite = if digits_in_input < 309 {
-        true
-    } else {
-        let decimal: String = normalized
-            .iter()
-            .filter(|ch| ch.is_ascii_digit())
-            .map(|&ch| char::from(ch))
-            .collect();
-        decimal.parse::<f64>().is_ok_and(|n| n.is_finite())
-    };
-    let completed = sweep_legacy(root, finite.then_some(value), git, &mut io::stdout().lock())?;
+    let completed = sweep_legacy(root, seconds, git, &mut io::stdout().lock())?;
     if !completed {
         let file = root.join(".chrono-harness/native-check.py");
         let file = file.display();
@@ -489,27 +776,22 @@ pub fn legacy_cli(root: &Path, argument: &OsStr, git: &OsStr) -> io::Result<u8> 
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a0005168282861bf8eb81a1c07521efa3c1e852af6e6823e0c1549bea9387f30 Supply Unicode general category observations to decimal_digit with the ASCII digit fast path.
 fn legacy_decimal(c: char) -> Option<u8> {
     use unicode_general_category::{GeneralCategory::DecimalNumber, get_general_category};
     if c.is_ascii_digit() {
         return Some(c as u8 - b'0');
     }
-    if get_general_category(c) != DecimalNumber {
-        return None;
-    }
-    // Unicode stores decimal digits as contiguous groups of ten. Several adjacent
-    // styles share one Nd range, so use the position modulo ten.
-    let mut start = c as u32;
-    while char::from_u32(start - 1)
-        .is_some_and(|prior| get_general_category(prior) == DecimalNumber)
-    {
-        start -= 1;
-    }
-    Some(((c as u32 - start) % 10) as u8)
+    // Adjacent Unicode Nd styles occupy groups of ten.
+    decimal_digit(c as u32, |code| {
+        char::from_u32(code).is_some_and(|c| get_general_category(c) == DecimalNumber)
+    })
+    .0
 }
 
 /// Sweep only the layout used by runner's former allocator, under its directory locks.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 81836006c47b21f652c2c74599b2e27259f2dca22ac429599358d61c6c363aa2 Pass the native root, Git executable, stream and finite seconds to sweep_legacy and discard its overflow flag.
 pub fn maintain_legacy(
     root: &Path,
     seconds: u64,
@@ -522,22 +804,27 @@ pub fn maintain_legacy(
 /// None denotes a positive Python integer too large to compute a float cutoff.
 /// The legacy entry reaches that conversion only after acquiring the gate and Git inputs.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3c2fcde0a4277a54944bd14a367717c9c448ea8949da4e32aa5dafbc84eb333c Bind filesystem, Git and lock observations to allow_maintenance, sweep_result and sweep_count and write removed paths to the caller.
 fn sweep_legacy(
     root: &Path,
     seconds: Option<u64>,
     git: &OsStr,
     output: &mut impl io::Write,
 ) -> io::Result<bool> {
-    if seconds == Some(0) {
-        return Err(io::Error::other("retention must be positive"));
-    }
-    let _machine = maintenance_lock()?;
-    let (business, _gate) = match directory(root, BUSINESS, false) {
-        Ok(value) => value,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
-        Err(e) => return Err(e),
+    let held = allow_maintenance(
+        seconds,
+        io::Error::other("retention must be positive"),
+        maintenance_lock,
+        || match directory(root, BUSINESS, false) {
+            Ok(value) => Ok(Some(value)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        },
+        || tracked(root, git, BUSINESS),
+    )?;
+    let Some((_machine, (business, _gate), protected)) = held else {
+        return Ok(true);
     };
-    let protected = tracked(root, git, BUSINESS)?;
     let Some(seconds) = seconds else {
         return Ok(false);
     };
@@ -547,9 +834,9 @@ fn sweep_legacy(
         let name = entry.file_name();
         let generated =
             crate::verified_bindings::artifact_identity::legacy_run_name(name.as_bytes());
-        if !native_policy::candidate(generated, protected.contains(&name))
-            || !entry.file_type()?.is_dir()
-        {
+        if !sweep_result(generated, protected.contains(&name), || {
+            entry.file_type().map(|file| file.is_dir())
+        })? {
             continue;
         }
         let path = entry.path();
@@ -564,10 +851,9 @@ fn sweep_legacy(
             }
         }
     }
-    if !failures.is_empty() {
-        return Err(io::Error::other(failures.join("; ")));
-    }
-    Ok(true)
+    sweep_count(true, failures.len(), || {
+        io::Error::other(failures.join("; "))
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -656,28 +942,33 @@ fn disposable(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 85f199bd52e0d0977f4ccb7781a64e88e88b485a50d65d77727c4f724d94043a Supply the exclusive lease and filesystem removals to dispose_owned and remove_entry, omitting the ownership marker from content enumeration.
 fn dispose(path: &Path, protected: &HashSet<OsString>, age: Option<Duration>) -> io::Result<bool> {
-    let Some(_exclusive) = disposable(path, protected, age)? else {
-        return Ok(false);
-    };
-    let marker = path.join(OWNER);
-    // Remove the ownership marker last so an interrupted sweep can resume.
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_name() == OWNER {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    if marker.exists() {
-        fs::remove_file(marker)?;
-    }
-    fs::remove_dir(path)?;
-    Ok(true)
+    dispose_owned(
+        disposable(path, protected, age),
+        || {
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                if entry.file_name() == OWNER {
+                    continue;
+                }
+                remove_entry(
+                    entry.file_type()?.is_dir(),
+                    || fs::remove_dir_all(entry.path()),
+                    || fs::remove_file(entry.path()),
+                )?;
+            }
+            Ok(())
+        },
+        || {
+            let marker = path.join(OWNER);
+            if marker.exists() {
+                fs::remove_file(marker)?;
+            }
+            Ok(())
+        },
+        || fs::remove_dir(path),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -690,14 +981,10 @@ pub(crate) struct ComponentScratch {
 
 #[cfg(not(verus_keep_ghost))]
 impl ComponentScratch {
+    // verus-boundary 240f8246d47df964eb8608a15be6b365af7d6f8d89a5b9bde1725f30120d195d Match the native relative path via component_root and open its existing physical directory prefix.
     pub(crate) fn location(root: &Path, relative: &Path) -> io::Result<&'static str> {
-        let business = [
-            ".chrono-harness/state/native-check",
-            ".chrono-harness/native-check",
-        ]
-        .into_iter()
-        .find(|s| relative.as_os_str() == OsStr::new(s))
-        .ok_or_else(|| io::Error::other("unexpected native directory root"))?;
+        let business = component_root(|name| relative.as_os_str() == OsStr::new(name))
+            .ok_or_else(|| io::Error::other("unexpected native directory root"))?;
         let mut path = root.to_owned();
         for part in relative {
             path.push(part);
@@ -710,11 +997,14 @@ impl ComponentScratch {
         Ok(business)
     }
 
+    // verus-boundary 7c85d0ba046fb2b002b32ed846b120abe77db40ce5bf8a650a931bf5a75953ab Bind the maintenance lock, business directory, Git inputs and marked sweep to prepare_owned.
     pub(crate) fn prepare(root: &Path, business: &str) -> io::Result<File> {
-        let _machine = maintenance_lock()?;
-        let (path, gate) = directory(root, business, false)?;
-        let protected = tracked(root, OsStr::new("git"), business)?;
-        sweep_marked(&path, &protected, 86400)?;
+        let (_, gate) = prepare_owned(
+            maintenance_lock(),
+            || directory(root, business, false),
+            || tracked(root, OsStr::new("git"), business),
+            |(path, _), protected, seconds| sweep_marked(path, protected, seconds),
+        )?;
         Ok(gate)
     }
 
@@ -872,25 +1162,27 @@ pub fn maintain(root: &Path, seconds: u64, git: &OsStr) -> io::Result<usize> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e6b815fa88f6d21bd3c70e6677002909e837821cb50ce3777b07d18e6cad76c6 Feed filesystem entries and Git protection to sweep_result and aggregate removal counts and native errors through next_removed and sweep_count.
 fn sweep_marked(business: &Path, tracked: &HashSet<OsString>, seconds: u64) -> io::Result<usize> {
     let mut removed = 0;
     let mut failures = Vec::new();
     for entry in fs::read_dir(business)? {
         let path = entry?.path();
-        if !generated_name(&path) {
-            continue;
-        }
-        match dispose(&path, tracked, Some(Duration::from_secs(seconds))) {
-            Ok(true) => removed += 1,
-            Ok(false) => (),
+        let protected = path.file_name().is_some_and(|name| tracked.contains(name));
+        match sweep_result(generated_name(&path), protected, || {
+            dispose(&path, tracked, Some(Duration::from_secs(seconds)))
+        }) {
+            Ok(done) => {
+                removed = next_removed(removed, done)
+                    .ok_or_else(|| io::Error::other("native scratch removal count overflow"))?
+            }
             Err(e) => failures.push(format!("{}: {e}", path.display())),
         }
     }
-    if !failures.is_empty() {
-        return Err(io::Error::other(format!(
+    sweep_count(removed, failures.len(), || {
+        io::Error::other(format!(
             "removed {removed}, preserved: {}",
             failures.join("; ")
-        )));
-    }
-    Ok(removed)
+        ))
+    })
 }

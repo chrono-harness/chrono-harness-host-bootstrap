@@ -406,3 +406,181 @@ fn huge_legacy_cutoff_requires_a_directory_and_successful_git_snapshot() {
             .ends_with("OverflowError: int too large to convert to float\n")
     );
 }
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scratch_disposal_requires_a_lease_and_keeps_the_marker_until_contents_are_gone() {
+    use chrono_host_bootstrap::native_scratch::*;
+    assert_eq!(
+        dispose_owned::<(), u8, _, _, _>(Ok(None), || panic!(), || panic!(), || panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        dispose_owned(Ok(Some(1)), || Err(7), || panic!(), || panic!()),
+        Err(7)
+    );
+    assert_eq!(
+        dispose_owned(Ok(Some(1)), || Ok(()), || Err(8), || panic!()),
+        Err(8)
+    );
+    assert_eq!(
+        dispose_owned(Ok(Some(1)), || Ok(()), || Ok(()), || Err(9)),
+        Err(9)
+    );
+    assert_eq!(
+        dispose_owned::<_, u8, _, _, _>(Ok(Some(1)), || Ok(()), || Ok(()), || Ok(())),
+        Ok(true)
+    );
+    assert_eq!(remove_entry(false, || panic!(), || Err(2)), Err(2));
+    assert_eq!(
+        entry_time::<u64, u8, _>(false, false, || panic!()),
+        Ok(None)
+    );
+    assert_eq!(entry_time::<u64, u8, _>(true, true, || panic!()), Ok(None));
+    assert_eq!(entry_time::<u64, u8, _>(true, false, || Err(6)), Err(6));
+    assert_eq!(
+        component_root(|s| s == ".chrono-harness/native-check"),
+        Some(".chrono-harness/native-check")
+    );
+    assert_eq!(component_root(|_| false), None);
+    assert_eq!(visit(false, false, true, false, false), Visit::Reject);
+    assert_eq!(visit(true, true, true, false, false), Visit::Reject);
+    assert_eq!(visit(true, false, false, false, true), Visit::Leaf);
+    assert_eq!(visit(true, false, true, false, false), Visit::Descend);
+    assert_eq!(visit(true, false, false, false, false), Visit::Reject);
+    assert_eq!(open_component(Err((true, 1)), || Ok(6)), Ok(6));
+    assert_eq!(
+        open_component::<u8, _, _>(Err((false, 2)), || panic!()),
+        Err(2)
+    );
+    assert_eq!(
+        prepare_owned(Ok(()), || Ok(2), || Err::<(), _>(8), |_, _, _| panic!()),
+        Err(8)
+    );
+    assert_eq!(
+        prepare_owned(
+            Ok(()),
+            || Ok(2),
+            || Ok(3),
+            |t, p, s| {
+                assert_eq!((*t, *p, s), (2, 3, 86400));
+                Err(19)
+            }
+        ),
+        Err(19)
+    );
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn maintenance_inheritance_does_not_mask_descriptor_and_lock_failures() {
+    use chrono_host_bootstrap::native_scratch::*;
+    assert_eq!(descriptor(None), None);
+    assert_eq!(descriptor(Some(2)), None);
+    assert_eq!(descriptor(Some(3)), Some(3));
+    assert_eq!(
+        choose_lock::<u8, u8, _, _>(
+            3,
+            |i| match i {
+                0 => Ok(None),
+                1 => Err(8),
+                _ => panic!(),
+            },
+            || panic!()
+        )
+        .0,
+        Err(8)
+    );
+    assert_eq!(
+        choose_lock::<_, u8, _, _>(
+            3,
+            |i| match i {
+                0 => Ok(None),
+                1 => Ok(Some(42)),
+                _ => panic!(),
+            },
+            || panic!()
+        )
+        .0,
+        Ok(42)
+    );
+    assert_eq!(
+        choose_lock::<_, u8, _, _>(2, |_| Ok(None), || Ok(14)).0,
+        Ok(14)
+    );
+    assert_eq!(inherited_lock::<_, u8, _>(1, false, |_| panic!()), Ok(None));
+    assert_eq!(inherited_lock(1, true, |_| Err(7)), Err(7));
+    assert_eq!(tracked_entry::<u8, _, _>(None, || 7), Err(7));
+    assert_eq!(next_removed(usize::MAX, true), None);
+    assert_eq!(next_removed(7, false), Some(7));
+    assert_eq!(sweep_count(3, 1, || "one preserved"), Err("one preserved"));
+    assert_eq!(sweep_result::<()>(true, true, || panic!()), Ok(false));
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn legacy_overflow_and_missing_directory_keep_maintenance_order() {
+    use chrono_host_bootstrap::native_scratch::*;
+    assert_eq!(limited_magnitude(310, 309, || panic!()), None);
+    assert_eq!(limited_magnitude(309, 309, || Some(9)), Some(9));
+    assert_eq!(decimal_digit(29, |c| c >= 10).0, Some(9));
+    assert_eq!(decimal_digit(7, |_| true).0, Some(7));
+    assert_eq!(decimal_digit(7, |_| false).0, None);
+    assert_eq!(
+        retention(Some(0), false, 1, || panic!()),
+        Retention::NonPositive
+    );
+    assert_eq!(
+        retention(Some(1), true, 1, || panic!()),
+        Retention::NonPositive
+    );
+    assert_eq!(retention(None, false, 310, || panic!()), Retention::Invalid);
+    assert_eq!(
+        retention(Some(1), false, 308, || panic!()),
+        Retention::Sweep(Some(1))
+    );
+    assert_eq!(
+        retention(Some(u64::MAX), false, 309, || false),
+        Retention::Sweep(None)
+    );
+    assert_eq!(
+        allow_maintenance::<(), (), (), _, _, _, _>(
+            Some(0),
+            7,
+            || panic!(),
+            || panic!(),
+            || panic!()
+        ),
+        Err(7)
+    );
+    assert_eq!(
+        allow_maintenance::<_, (), (), _, _, _, _>(None, 7, || Ok(1), || Ok(None), || panic!()),
+        Ok(None)
+    );
+    assert_eq!(
+        allow_maintenance::<_, _, (), _, _, _, _>(None, 7, || Ok(1), || Ok(Some(2)), || Err(3)),
+        Err(3)
+    );
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn maintenance_options_preserve_help_errors_and_negative_numbers() {
+    use chrono_host_bootstrap::native_scratch::{Argument::*, maintenance_argument as argument};
+    assert_eq!(
+        argument(true, Some("x"), Some("=x"), false, true, || panic!()),
+        Unexpected("x")
+    );
+    assert_eq!(
+        argument(true, None, None::<u8>, false, true, || panic!()),
+        Help
+    );
+    assert_eq!(
+        argument(false, None, None::<u8>, true, true, || panic!()),
+        Missing
+    );
+    assert_eq!(
+        argument(false, None, None::<u8>, false, true, || true),
+        Seconds
+    );
+    assert_eq!(
+        argument(false, None, None::<u8>, false, true, || false),
+        Missing
+    );
+}
