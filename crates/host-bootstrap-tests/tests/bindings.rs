@@ -824,18 +824,118 @@ fn fixed_stage_never_falls_back_to_live_inputs_when_identity_is_missing() {
     assert!(stage_digest(Some("a"), || "b".into()).is_err());
     let file = ("file", "hash", 7);
     assert!(retained_stage(file, file).is_ok());
+    assert!(selected_owner(file, file).is_ok());
     for other in [
         ("changed", "hash", 7),
         ("file", "changed", 7),
         ("file", "hash", 8),
     ] {
         assert!(retained_stage(file, other).is_err());
+        assert_eq!(
+            selected_owner(file, other),
+            Err("selected owner changed during construction")
+        );
     }
     assert!(staged_copy(false, ("a", 2), ("a", 2)).is_err());
     assert!(staged_copy(true, ("a", 2), ("b", 2)).is_err());
     assert!(staged_copy(true, ("a", 2), ("a", 3)).is_err());
     assert!(staged_copy(true, ("a", 2), ("a", 2)).is_ok());
 }
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn retained_slots_never_consume_an_unrelated_installation_report() {
+    use chrono_host_bootstrap::owner::*;
+    for (source, reference) in [
+        (StageSource::Retained, "slot"),
+        (StageSource::Slot, "stage"),
+    ] {
+        assert_eq!(
+            select_stage(Ok(source), "stage", "slot", "install", || panic!()),
+            Ok(("stage".into(), reference))
+        );
+    }
+    assert_eq!(
+        select_stage(Err("read".into()), "stage", "slot", "install", || panic!()),
+        Err("read".into())
+    );
+    assert_eq!(
+        select_stage(Ok(StageSource::Recover), "stage", "slot", "install", || Ok(
+            "found".into()
+        )),
+        Ok(("found".into(), "install"))
+    );
+    for (host, passed, commit) in [
+        (false, true, Some("a")),
+        (true, false, Some("a")),
+        (true, true, None),
+        (true, true, Some("b")),
+    ] {
+        assert!(recover_from_report(host, passed, commit, "a", || panic!()).is_err());
+    }
+    assert_eq!(
+        recover_from_report(true, true, Some("a"), "a", || Err("streams".into())),
+        Err("streams".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn stage_streams_must_have_a_single_valid_directory() {
+    use chrono_host_bootstrap::owner::{StageDirectory::*, *};
+    let wanted = Some(("stage", "sha"));
+    for source in [None, Some(("foreign", "sha")), Some(("stage", "other"))] {
+        assert_eq!(
+            recovery_streams(Missing, source, "stage", "sha", "o", "e", |_| panic!()),
+            Ok(Missing)
+        );
+    }
+    let trace = std::cell::RefCell::new(Vec::new());
+    let found = recovery_streams(Missing, wanted, "stage", "sha", "o", "e", |path| {
+        trace.borrow_mut().push(path);
+        Ok("one")
+    })
+    .unwrap();
+    assert_eq!(*trace.borrow(), ["o", "e"]);
+    assert_eq!(recovery_directory(found), Ok("one/report.json".into()));
+    let different = recovery_streams(Single("one"), wanted, "stage", "sha", "out", "err", |_| {
+        Ok("two")
+    })
+    .unwrap();
+    assert_eq!(different, Ambiguous);
+    assert!(recovery_directory(different).is_err());
+    let split = recovery_streams(Missing, wanted, "stage", "sha", "out", "err", Ok).unwrap();
+    assert_eq!(split, Ambiguous);
+    assert_eq!(
+        recovery_streams(split, wanted, "stage", "sha", "o", "e", |path| Err(
+            path.into()
+        )),
+        Err("o".into())
+    );
+    assert_eq!(
+        recovery_streams(Single("one"), wanted, "stage", "sha", "o", "e", |path| {
+            if path == "o" {
+                Ok("one")
+            } else {
+                Err("stderr".into())
+            }
+        }),
+        Err("stderr".into())
+    );
+    assert_eq!(
+        recovery_path(None, false, || panic!()),
+        Err("stage stream directory missing".into())
+    );
+    assert_eq!(
+        recovery_path(Some("dir"), false, || panic!()),
+        Err("invalid stage stream directory".into())
+    );
+    assert_eq!(
+        recovery_path(Some("dir"), true, || Err("prefix".into())),
+        Err("prefix".into())
+    );
+    assert_eq!(recovery_path(Some("dir"), true, || Ok(())), Ok("dir"));
+}
+
 #[test]
 #[cfg(not(verus_keep_ghost))]
 fn rotating_stage_recovery_and_qualification_recheck_all_observations() {

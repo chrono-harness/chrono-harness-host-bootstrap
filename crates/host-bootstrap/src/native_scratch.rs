@@ -233,6 +233,106 @@ pub fn remove_entry<E,D:FnOnce()->Result<(),E>,F:FnOnce()->Result<(),E>>(
     if directory { tree() } else { file() }
 }
 
+/// The marker must survive every payload deletion, even when an entry fails.
+pub fn remove_member<E, K, D, F>(
+    name: Option<&str>, marker: &str, kind: K, tree: D, file: F,
+) -> (out: Result<(), E>)
+    where K: FnOnce() -> Result<bool,E>, D: FnOnce() -> Result<(),E>, F: FnOnce() -> Result<(),E>,
+    requires kind.requires(()), tree.requires(()), file.requires(()),
+    ensures if name.is_some() && name->Some_0@ == marker@ {
+        out == Ok(())
+    } else {
+        (out.is_err() && kind.ensures((),Err::<bool,E>(out->Err_0))) ||
+        (kind.ensures((),Ok::<bool,E>(true)) && tree.ensures((),out)) ||
+        (kind.ensures((),Ok::<bool,E>(false)) && file.ensures((),out))
+    },
+{
+    if let Some(text) = name {
+        if text == marker { return Ok(()); }
+    }
+    remove_entry(kind()?, tree, file)
+}
+
+pub fn remove_marker<E, F: FnOnce() -> Result<(),E>>(present: bool, remove: F)
+    -> (out: Result<(),E>)
+    requires remove.requires(()),
+    ensures if present { remove.ensures((),out) } else { out == Ok(()) },
+{
+    if present { remove() } else { Ok(()) }
+}
+
+/// An unreadable or protected subtree must never contribute an idle timestamp.
+pub fn inspect_member<T, D, E, M, A, R>(
+    pending: &mut Vec<D>, latest: T, same: bool, git: bool, directory: bool,
+    file: bool, link: bool, modified: M, later: A, open: R,
+) -> (out: Result<Option<T>,E>)
+    where M: FnOnce() -> Result<T,E>, A: FnOnce(&T,&T) -> bool, R: FnOnce() -> Result<D,E>,
+    requires modified.requires(()), open.requires(()),
+        forall|a:&T,b:&T| later.requires((a,b)),
+    ensures ({
+        let before = old(pending)@;
+        let after = final(pending)@;
+        if !same || git {
+            after == before && out == Ok(None)
+        } else {
+            (after == before && out.is_err() && modified.ensures((),Err::<T,E>(out->Err_0))) ||
+            (exists|t:T| #[trigger] modified.ensures((),Ok::<T,E>(t)) && (
+                if !directory && !file && !link { after == before && out == Ok(None) }
+                else if directory && out.is_err() {
+                    after == before && open.ensures((),Err::<D,E>(out->Err_0))
+                } else {
+                    ((later.ensures((&latest,&t),true) && out == Ok(Some(t))) ||
+                     (later.ensures((&latest,&t),false) && out == Ok(Some(latest)))) &&
+                    if directory {
+                        after == before.push(after.last()) && open.ensures((),Ok::<D,E>(after.last()))
+                    } else { after == before }
+                }
+            ))
+        }
+    }),
+{
+    let Some(time) = entry_time(same, git, modified)? else { return Ok(None); };
+    let newest = if later(&latest, &time) { time } else { latest };
+    match visit(same, git, directory, file, link) {
+        Visit::Reject => return Ok(None),
+        Visit::Descend => {
+            let child = open()?;
+            pending.push(child);
+        }
+        Visit::Leaf => (),
+    }
+    Ok(Some(newest))
+}
+
+/// Keep successful removals and diagnostic order even when a sibling fails.
+pub fn record_removal<E, F, O>(
+    removed: usize, failures: &mut Vec<String>, outcome: Result<bool,E>, describe: F, overflow: O,
+) -> (out: Result<usize,E>)
+    where F: FnOnce(E) -> String, O: FnOnce() -> E,
+    requires forall|e:E| describe.requires((e,)), overflow.requires(()),
+    ensures match outcome {
+        Err(e) => out == Ok(removed) && final(failures)@ == old(failures)@.push(final(failures)@.last())
+            && describe.ensures((e,),final(failures)@.last()),
+        Ok(done) => final(failures)@ == old(failures)@ &&
+            if done && removed == usize::MAX {
+                out.is_err() && overflow.ensures((),out->Err_0)
+            } else {
+                out.is_ok() && out->Ok_0 as int == removed as int + if done {1int} else {0int}
+            },
+    },
+{
+    match outcome {
+        Err(error) => {
+            failures.push(describe(error));
+            Ok(removed)
+        }
+        Ok(done) => match next_removed(removed, done) {
+            Some(count) => Ok(count),
+            None => Err(overflow()),
+        }
+    }
+}
+
 /// Keep the lease alive until the owner marker and the empty directory are removed.
 pub fn dispose_owned<L,E,C,M,D>(lease:Result<Option<L>,E>,contents:C,marker:M,directory:D)
     -> (out:Result<bool,E>)
@@ -412,6 +512,44 @@ pub fn exclusive<T,E,F>(generated: bool, protected: bool, directory: F, lock: im
     lock()
 }
 
+/// Return the original exclusive lease only after the final path observation.
+pub fn admitted_lease<L, E, M, I, P>(
+    lease: L, keep: Option<u64>, elapsed: Option<u64>, marker: M, idle: I, same: P,
+) -> (out: Result<Option<L>,E>)
+    where M: FnOnce() -> Result<bool,E>, I: FnOnce() -> Result<Option<u64>,E>,
+        P: FnOnce() -> Result<bool,E>,
+    requires marker.requires(()), idle.requires(()), same.requires(()),
+    ensures ({
+        let ready = keep.is_none() || (keep->Some_0 > 0 && elapsed.is_some() && elapsed->Some_0 >= keep->Some_0);
+        if !ready { out == Ok(None) }
+        else {
+            (out.is_err() && marker.ensures((),Err::<bool,E>(out->Err_0))) ||
+            (exists|owns:bool| #[trigger] marker.ensures((),Ok::<bool,E>(owns)) && (
+                if keep.is_none() {
+                    (out.is_err() && same.ensures((),Err::<bool,E>(out->Err_0))) ||
+                    (exists|matches:bool| #[trigger] same.ensures((),Ok::<bool,E>(matches))
+                        && out == Ok(if owns && matches { Some(lease) } else { None }))
+                } else if !owns { out == Ok(None) }
+                else {
+                    (out.is_err() && idle.ensures((),Err::<Option<u64>,E>(out->Err_0))) ||
+                    (exists|age:Option<u64>| #[trigger] idle.ensures((),Ok::<Option<u64>,E>(age)) &&
+                        if age.is_some() && age->Some_0 >= keep->Some_0 && age->Some_0 >= 21600 {
+                            match out {
+                                Err(e) => same.ensures((),Err::<bool,E>(e)),
+                                Ok(None) => same.ensures((),Ok::<bool,E>(false)),
+                                Ok(Some(l)) => l == lease && same.ensures((),Ok::<bool,E>(true)),
+                            }
+                        } else { out == Ok(None) })
+                }
+            ))
+        }
+    }),
+{
+    if !native_policy::time_ready(keep, elapsed) { return Ok(None); }
+    let owns = marker()?;
+    if confirm_disposal(keep, owns, idle, same)? { Ok(Some(lease)) } else { Ok(None) }
+}
+
 /// A replaced allocation must never be removed using an earlier lease.
 pub fn release_checked<E,F: FnOnce() -> u8>(same: Result<Option<bool>,E>, changed: E, remove: F)
     -> (out: Result<u8,E>)
@@ -553,7 +691,7 @@ fn maintenance_lock() -> io::Result<File> {
 /// Caller holds the producer's exclusive lease. Keep one iterator per level,
 /// never follow links or take custody of a nested checkout or another volume.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1f95a30e2de481cc7cd760cb17d5b6d921ce268967bef234e79c69436cc4a9dd Feed Unix volume, .git name, entry metadata and filesystem timestamps to entry_time and visit while walking open directory iterators.
+// verus-boundary ae84fbe5ad06e427c6bb43ff347bd0a14a819110102fafc0bcb18e13327b3b6e Enumerate native directory entries and pass device, Git, type, time and child handle observations to inspect_member.
 fn idle_seconds(path: &Path) -> std::io::Result<Option<u64>> {
     use std::os::unix::fs::MetadataExt;
     let root = fs::symlink_metadata(path)?;
@@ -574,15 +712,22 @@ fn idle_seconds(path: &Path) -> std::io::Result<Option<u64>> {
             && entry
                 .file_name()
                 .eq_ignore_ascii_case(std::ffi::OsStr::new(".git"));
-        let Some(modified) = entry_time(same, git, || meta.modified())? else {
+        let Some(newest) = inspect_member(
+            &mut pending,
+            latest,
+            same,
+            git,
+            meta.is_dir(),
+            meta.is_file(),
+            meta.is_symlink(),
+            || meta.modified(),
+            |old, next| next > old,
+            || fs::read_dir(entry.path()),
+        )?
+        else {
             return Ok(None);
         };
-        latest = latest.max(modified);
-        match visit(same, git, meta.is_dir(), meta.is_file(), meta.is_symlink()) {
-            Visit::Reject => return Ok(None),
-            Visit::Descend => pending.push(fs::read_dir(entry.path())?),
-            Visit::Leaf => (),
-        }
+        latest = newest;
     }
     Ok(latest.elapsed().ok().map(|age| age.as_secs()))
 }
@@ -866,7 +1011,7 @@ fn generated_name(path: &Path) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 242fbe68bb334b6549ff0746e135e99a8b32086f2117e0c849d711d83eb7dcce Supply Git membership, exclusive locks, age, marker_check, signature and final inode observations to the disposal decisions.
+// verus-boundary 81f9c0bcdf8617174f5af5f985bffea8c9ca734baa29813a9d2cd34224194c1b Bind Git membership, exclusive locks, marker bytes, elapsed time and final inode observations to exclusive, admitted_lease, marker_check and signature.
 fn disposable(
     path: &Path,
     protected: &HashSet<OsString>,
@@ -897,75 +1042,69 @@ fn disposable(
         .and_then(|_| stat.modified().ok())
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .map(|d| d.as_secs());
-    if !native_policy::time_ready(keep, elapsed) {
-        return Ok(None);
-    }
-    let marker = path.join(OWNER);
-    let observed = match marker.symlink_metadata() {
-        Ok(meta) => Ok(Some((meta.is_file(), meta.len()))),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    };
-    let owns = marker_check(
-        observed,
+    admitted_lease(
+        lease,
+        keep,
+        elapsed,
         || {
-            let content = fs::read(&marker)?;
-            let expected = identity(&stat);
-            signature(
-                age.is_none(),
-                content == expected.as_bytes(),
-                expected.as_bytes().starts_with(&content),
+            let marker = path.join(OWNER);
+            let observed = match marker.symlink_metadata() {
+                Ok(meta) => Ok(Some((meta.is_file(), meta.len()))),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            };
+            marker_check(
+                observed,
                 || {
-                    Ok::<_, io::Error>(
-                        fs::read_dir(path)?
-                            .take(2)
-                            .collect::<io::Result<Vec<_>>>()?
-                            .len()
-                            == 1,
+                    let content = fs::read(&marker)?;
+                    let expected = identity(&stat);
+                    signature(
+                        age.is_none(),
+                        content == expected.as_bytes(),
+                        expected.as_bytes().starts_with(&content),
+                        || {
+                            Ok::<_, io::Error>(
+                                fs::read_dir(path)?
+                                    .take(2)
+                                    .collect::<io::Result<Vec<_>>>()?
+                                    .len()
+                                    == 1,
+                            )
+                        },
                     )
+                },
+                || {
+                    missing_marker(age.is_none(), || {
+                        Ok::<_, io::Error>(fs::read_dir(path)?.next().is_none())
+                    })
                 },
             )
         },
-        || {
-            missing_marker(age.is_none(), || {
-                Ok::<_, io::Error>(fs::read_dir(path)?.next().is_none())
-            })
-        },
-    )?;
-    let remove = confirm_disposal(
-        keep,
-        owns,
         || idle_seconds(path),
         || Ok(identity(&path.symlink_metadata()?) == identity(&stat)),
-    )?;
-    Ok(remove.then_some(lease))
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 85f199bd52e0d0977f4ccb7781a64e88e88b485a50d65d77727c4f724d94043a Supply the exclusive lease and filesystem removals to dispose_owned and remove_entry, omitting the ownership marker from content enumeration.
+// verus-boundary fb14c1aa65335e54d21b8b4a1beb8bf70580cf5f8a5ffd057b3c378aee03c3ae Supply directory iteration, file type and native removal calls to dispose_owned, remove_member and remove_marker.
 fn dispose(path: &Path, protected: &HashSet<OsString>, age: Option<Duration>) -> io::Result<bool> {
     dispose_owned(
         disposable(path, protected, age),
         || {
-            for entry in fs::read_dir(path)? {
+            fs::read_dir(path)?.try_for_each(|entry| {
                 let entry = entry?;
-                if entry.file_name() == OWNER {
-                    continue;
-                }
-                remove_entry(
-                    entry.file_type()?.is_dir(),
+                remove_member(
+                    entry.file_name().to_str(),
+                    OWNER,
+                    || entry.file_type().map(|kind| kind.is_dir()),
                     || fs::remove_dir_all(entry.path()),
                     || fs::remove_file(entry.path()),
-                )?;
-            }
-            Ok(())
+                )
+            })
         },
         || {
             let marker = path.join(OWNER);
-            if marker.exists() {
-                fs::remove_file(marker)?;
-            }
-            Ok(())
+            remove_marker(marker.exists(), || fs::remove_file(&marker))
         },
         || fs::remove_dir(path),
     )
@@ -1162,22 +1301,23 @@ pub fn maintain(root: &Path, seconds: u64, git: &OsStr) -> io::Result<usize> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e6b815fa88f6d21bd3c70e6677002909e837821cb50ce3777b07d18e6cad76c6 Feed filesystem entries and Git protection to sweep_result and aggregate removal counts and native errors through next_removed and sweep_count.
+// verus-boundary 4b4cb0ff6205034a71adad3d442df46047a1097bb4c144ffece67e39f45a01a7 Enumerate the filesystem, supplying Git membership and disposal outcomes to sweep_result, record_removal and sweep_count.
 fn sweep_marked(business: &Path, tracked: &HashSet<OsString>, seconds: u64) -> io::Result<usize> {
     let mut removed = 0;
     let mut failures = Vec::new();
     for entry in fs::read_dir(business)? {
         let path = entry?.path();
         let protected = path.file_name().is_some_and(|name| tracked.contains(name));
-        match sweep_result(generated_name(&path), protected, || {
+        let outcome = sweep_result(generated_name(&path), protected, || {
             dispose(&path, tracked, Some(Duration::from_secs(seconds)))
-        }) {
-            Ok(done) => {
-                removed = next_removed(removed, done)
-                    .ok_or_else(|| io::Error::other("native scratch removal count overflow"))?
-            }
-            Err(e) => failures.push(format!("{}: {e}", path.display())),
-        }
+        });
+        removed = record_removal(
+            removed,
+            &mut failures,
+            outcome,
+            |e| format!("{}: {e}", path.display()),
+            || io::Error::other("native scratch removal count overflow"),
+        )?;
     }
     sweep_count(removed, failures.len(), || {
         io::Error::other(format!(
