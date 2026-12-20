@@ -2344,3 +2344,144 @@ fn foreground_wait_preserves_launch_errors_and_cleanup_signal_policy() {
     assert_eq!(signal_label(9, 15, 1, 9), Some("Killed"));
     assert_eq!(signal_label(2, 15, 1, 9), None);
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn retained_responses_require_a_complete_line_and_the_selected_lease() {
+    use policy::retention::{read_lease, reply, session};
+    assert_eq!(session(Some(42), || panic!()), Ok::<_, u8>(42));
+    assert_eq!(session(None, || Err(7)), Err::<u8, _>(7));
+    assert_eq!(
+        reply(b"", || "closed".into(), |_| panic!()),
+        Err::<u8, _>("closed".into())
+    );
+    assert!(
+        reply::<u8, _, _>(b"{}", || panic!(), |_| panic!())
+            .unwrap_err()
+            .contains("incomplete")
+    );
+    assert_eq!(
+        reply(b"{}\n", || panic!(), |line| Ok(line.to_vec())),
+        Ok(b"{}\n".to_vec())
+    );
+    assert_eq!(
+        reply(b"bad\n", || panic!(), |_| Err("parse".into())),
+        Err::<(), _>("parse".into())
+    );
+    assert_eq!(
+        read_lease(
+            Some("current"),
+            |s| {
+                assert_eq!(s, "current");
+                Ok(Some(4))
+            },
+            || panic!()
+        ),
+        Ok::<_, u8>(Some(4))
+    );
+    assert_eq!(
+        read_lease(Some("missing"), |_| Ok(None), || panic!()),
+        Ok::<Option<u8>, u8>(None)
+    );
+    assert_eq!(
+        read_lease(Some("slot"), |_| Err(8), || panic!()),
+        Err::<Option<u8>, _>(8)
+    );
+    assert_eq!(
+        read_lease(None, |_| panic!(), || Err(9)),
+        Err::<Option<u8>, _>(9)
+    );
+    assert_eq!(
+        read_lease(None, |_| panic!(), || Ok(())),
+        Ok::<Option<u8>, u8>(None)
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn retained_descriptor_requests_end_on_short_batch_or_first_error() {
+    use policy::retention::{descriptor_batch, descriptor_pages, transfer};
+    use std::cell::RefCell;
+    assert!(transfer(1, 1, false));
+    assert!(!transfer(0, 1, false));
+    assert!(!transfer(1, 2, false));
+    assert!(!transfer(1, 1, true));
+    assert_eq!(descriptor_batch(0, || panic!()), Ok(false));
+    assert!(descriptor_batch(33, || panic!()).is_err());
+    assert!(descriptor_batch(2, || Ok(1)).is_err());
+    assert!(descriptor_batch(2, || Ok(3)).is_err());
+    assert_eq!(
+        descriptor_batch(1, || Err("recv".into())),
+        Err("recv".into())
+    );
+    for last in [Ok(3), Err(String::from("lost"))] {
+        let requests = RefCell::new(Vec::new());
+        let result = descriptor_pages(|offset| {
+            requests.borrow_mut().push(offset);
+            match offset {
+                0 | 32 => descriptor_batch(32, || Ok(32)),
+                64 => descriptor_batch(3, || last.clone()),
+                _ => panic!(),
+            }
+        });
+        assert_eq!(requests.into_inner(), vec![0, 32, 64]);
+        assert_eq!(result, last.map(|_| ()));
+    }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn publication_refuses_changed_target_and_disarms_close_even_on_failed_completion() {
+    use policy::retention::{acquired, complete_once, filename, reserved_write};
+    assert_eq!(acquired(false, || panic!()), None::<u8>);
+    assert_eq!(acquired(true, || 42), Some(42));
+    assert!(filename(None, Some("report")).is_err());
+    assert!(filename(Some(false), Some("report")).is_err());
+    assert!(filename(Some(true), None).is_err());
+    assert_eq!(filename(Some(true), Some("report")), Ok("report"));
+    assert!(
+        reserved_write::<(), _, _, _>(false, b"x", || panic!(), |_, _| panic!(), |_| panic!())
+            .is_err()
+    );
+    assert_eq!(
+        reserved_write(
+            true,
+            b"x",
+            || Err::<(), _>("open".into()),
+            |_, _| panic!(),
+            |_| panic!()
+        ),
+        Err("open".into())
+    );
+    assert_eq!(
+        reserved_write(
+            true,
+            b"x",
+            || Ok(()),
+            |_, _| Err("write".into()),
+            |_| panic!()
+        ),
+        Err("write".into())
+    );
+    assert_eq!(
+        reserved_write(
+            true,
+            b"raw",
+            || Ok(Vec::new()),
+            |mut file, bytes| {
+                file.extend_from_slice(bytes);
+                Ok(file)
+            },
+            |file| {
+                assert_eq!(file, b"raw");
+                Err("sync".into())
+            }
+        ),
+        Err("sync".into())
+    );
+    for result in [Ok(()), Err("completion")] {
+        let mut active = true;
+        assert_eq!(complete_once(&mut active, || result), result);
+        assert!(!active);
+    }
+}

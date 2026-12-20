@@ -40,6 +40,14 @@ pub mod shared;
 #[path = "retention.rs"]
 pub mod retention;
 
+#[cfg(not(verus_keep_ghost))]
+pub mod retention {
+    pub use crate::retention::{
+        acquired, complete_once, descriptor_batch, descriptor_pages, filename, read_lease, reply,
+        reserved_write, session, transfer,
+    };
+}
+
 #[path = "native_policy.rs"]
 pub mod native_policy;
 pub use native_policy::process_exit;
