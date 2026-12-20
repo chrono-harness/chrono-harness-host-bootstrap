@@ -2485,3 +2485,110 @@ fn publication_refuses_changed_target_and_disarms_close_even_on_failed_completio
         assert!(!active);
     }
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn scratch_protection_precedes_locking_and_final_identity_must_match() {
+    use chrono_host_bootstrap::native_scratch::*;
+    assert!(allocation_suffix(b"1aB3456789abcdef"));
+    assert!(!allocation_suffix(b"1aB3456789abcde."));
+    assert!(!allocation_suffix(b"1aB3456789abcde"));
+    assert_eq!(
+        exclusive(true, true, || panic!(), || panic!()),
+        Ok::<Option<()>, u8>(None)
+    );
+    assert_eq!(
+        exclusive(true, false, || Ok(true), || Err(7)),
+        Err::<Option<()>, _>(7)
+    );
+    assert_eq!(
+        exclusive(true, false, || Ok(true), || Ok(None)),
+        Ok::<Option<()>, u8>(None)
+    );
+    assert_eq!(release_checked(Ok(None), 8, || panic!()), Ok(0));
+    assert_eq!(release_checked(Ok(Some(false)), 8, || panic!()), Err(8));
+    assert_eq!(release_checked(Ok(Some(true)), 8, || 17), Ok(17));
+    assert_eq!(
+        marker_check(Ok(Some((true, 64))), || Ok(true), || panic!()),
+        Ok::<_, u8>(true)
+    );
+    assert_eq!(
+        marker_check(Ok(Some((true, 65))), || panic!(), || panic!()),
+        Ok::<_, u8>(false)
+    );
+    assert_eq!(
+        marker_check(Ok(Some((false, 0))), || panic!(), || panic!()),
+        Ok::<_, u8>(false)
+    );
+    assert_eq!(marker_check(Err(7), || panic!(), || panic!()), Err(7));
+    assert_eq!(
+        signature(false, false, true, || panic!()),
+        Ok::<_, u8>(false)
+    );
+    assert_eq!(signature(true, false, true, || Ok(true)), Ok::<_, u8>(true));
+    assert_eq!(missing_marker(false, || panic!()), Ok::<_, u8>(false));
+    assert_eq!(missing_marker(true, || Ok(false)), Ok::<_, u8>(false));
+    assert_eq!(
+        confirm_disposal(Some(10), false, || panic!(), || panic!()),
+        Ok::<_, u8>(false)
+    );
+    assert_eq!(
+        confirm_disposal(Some(10), true, || Ok(Some(21599)), || panic!()),
+        Ok::<_, u8>(false)
+    );
+    assert_eq!(
+        confirm_disposal(Some(10), true, || Ok(Some(21600)), || Ok(true)),
+        Ok::<_, u8>(true)
+    );
+    assert_eq!(
+        confirm_disposal(None, true, || panic!(), || Ok(false)),
+        Ok::<_, u8>(false)
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn scratch_exit_and_maintenance_do_not_erase_an_error() {
+    use chrono_host_bootstrap::native_scratch::*;
+    assert_eq!(
+        maintain_checked(0, 1, || panic!(), |_: (), _| panic!()),
+        Err(1)
+    );
+    assert_eq!(
+        maintain_checked(1, 1, || Ok(None), |_: (), _| panic!()),
+        Ok(0)
+    );
+    assert_eq!(
+        maintain_checked(1, 1, || Err(3), |_: (), _| panic!()),
+        Err(3)
+    );
+    assert_eq!(
+        maintain_checked(
+            8,
+            1,
+            || Ok(Some(4)),
+            |gate, seconds| Ok(gate + seconds as usize)
+        ),
+        Ok(12)
+    );
+    assert_eq!(allow_claim(true, false, || panic!(), 1, 2), Err::<(), _>(1));
+    assert_eq!(allow_claim(true, true, || Ok(None), 1, 2), Err::<(), _>(2));
+    assert_eq!(allow_claim(true, true, || Ok(Some(9)), 1, 2), Ok(9));
+    assert_eq!(
+        after_child(Some(0), None, (), |_, _| panic!(), |_| Err(9)),
+        Err(9)
+    );
+    assert_eq!(
+        after_child(
+            None,
+            Some(15),
+            4,
+            |lease, n| assert_eq!((lease, n), (4, 143)),
+            |_| panic!()
+        ),
+        Ok::<_, u8>(143)
+    );
+    let observed = std::cell::Cell::new(None);
+    assert_eq!(reported_exit(8, Err(12), |e| observed.set(Some(e))), 8);
+    assert_eq!(observed.get(), Some(12));
+}
