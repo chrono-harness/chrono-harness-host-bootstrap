@@ -1616,6 +1616,43 @@ fn development_check_observes_only_the_selected_git_revisions() {
             Ok(Some(("parent", "head"))),
         ),
         (
+            Some("bad"),
+            vec![
+                (status.clone(), Ok("")),
+                (head.clone(), Ok("head")),
+                (
+                    vec!["rev-parse", "--verify", "--end-of-options", "bad^{commit}"],
+                    Err("bad configured ref"),
+                ),
+            ],
+            Err("bad configured ref"),
+        ),
+        (
+            None,
+            vec![
+                (status.clone(), Ok("")),
+                (head.clone(), Ok("head")),
+                (
+                    vec!["merge-base", "refs/remotes/origin/dev", "head"],
+                    Err("no ancestor"),
+                ),
+            ],
+            Err("no ancestor"),
+        ),
+        (
+            None,
+            vec![
+                (status.clone(), Ok("")),
+                (head.clone(), Ok("head")),
+                (
+                    vec!["merge-base", "refs/remotes/origin/dev", "head"],
+                    Ok("head"),
+                ),
+                (vec!["rev-parse", "--verify", "head^1"], Err("no parent")),
+            ],
+            Err("no parent"),
+        ),
+        (
             None,
             vec![(status.clone(), Err("git status failed"))],
             Err("git status failed"),
@@ -1946,4 +1983,68 @@ fn managed_compiler_requires_every_root_and_an_unmixed_recipe() {
     assert!(covers(Some("test-execution"), Some("test:a"), "test:a"));
     assert!(!covers(Some("runtime-input"), Some("test:a"), "test:a"));
     assert!(!covers(Some("test-execution"), Some("test:b"), "test:a"));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn source_observation_stops_at_failure_and_keeps_the_completed_prefix() {
+    use chrono_host_bootstrap::source::observe_source;
+    let initial = observe_source(
+        Err("no root".into()),
+        |_| panic!(),
+        || panic!(),
+        || panic!(),
+    );
+    assert!(initial.commit.is_none() && initial.tree.is_none() && initial.dirty.is_none());
+    assert_eq!(initial.error.as_deref(), Some("no root"));
+    let failed = observe_source(
+        Ok("c".into()),
+        |c| {
+            assert_eq!(c, "c");
+            Err("no tree".into())
+        },
+        || panic!(),
+        || panic!(),
+    );
+    assert_eq!(failed.commit.as_deref(), Some("c"));
+    assert!(failed.tree.is_none() && failed.dirty.is_none());
+    assert_eq!(failed.error.as_deref(), Some("no tree"));
+    let status = observe_source(
+        Ok("c".into()),
+        |_| Ok("t".into()),
+        || Err("no status".into()),
+        || panic!(),
+    );
+    assert_eq!(status.tree.as_deref(), Some("t"));
+    assert!(status.dirty.is_none());
+    assert_eq!(status.error.as_deref(), Some("no status"));
+    for (last, expected) in [
+        (Ok("c".into()), None),
+        (Err("reference".into()), Some("reference")),
+        (
+            Ok("moved".into()),
+            Some("source HEAD changed during observation"),
+        ),
+    ] {
+        let observed = observe_source(Ok("c".into()), |_| Ok("t".into()), || Ok(true), || last);
+        assert_eq!(observed.dirty, Some(true));
+        assert_eq!(observed.error.as_deref(), expected);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn immutable_git_reply_is_one_exact_tree_with_one_lf() {
+    use chrono_host_bootstrap::source::exact_tree;
+    assert!(exact_tree(b"abc\n", b"abc"));
+    for line in [
+        b"abc" as &[u8],
+        b"abc\r\n",
+        b"abc\n\n",
+        b"abd\n",
+        b"",
+        b"abc\0",
+    ] {
+        assert!(!exact_tree(line, b"abc"));
+    }
 }
