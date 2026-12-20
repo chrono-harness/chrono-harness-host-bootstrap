@@ -800,3 +800,76 @@ fn original_header_source_and_registered_bytes_are_all_required() {
     assert!(admit_original(true, true, true, true, false).is_err());
     assert_eq!(admit_original(true, true, true, true, true), Ok(()));
 }
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn fixed_stage_never_falls_back_to_live_inputs_when_identity_is_missing() {
+    use chrono_host_bootstrap::owner::*;
+    assert!(stage_origin(false, None, None).is_err());
+    assert_eq!(stage_origin(true, None, None), Ok(None));
+    let source = Some((Some("commit"), Some("tree")));
+    assert_eq!(
+        stage_origin(true, Some("commit"), source),
+        Ok(Some(("commit", "tree")))
+    );
+    assert!(stage_origin(true, Some("commit"), None).is_err());
+    assert!(stage_origin(true, Some("commit"), Some((None, Some("tree")))).is_err());
+    assert!(stage_origin(true, Some("commit"), Some((Some("commit"), None))).is_err());
+    assert_eq!(
+        stage_origin(true, Some("other"), Some((Some("commit"), None))),
+        Err("selected owner stage producer differs")
+    );
+    assert!(owner_revision(Some((None, Some("tree")))).is_err());
+    assert_eq!(stage_digest(None, || panic!()), Ok(()));
+    assert!(stage_digest(Some("a"), || "b".into()).is_err());
+    let file = ("file", "hash", 7);
+    assert!(retained_stage(file, file).is_ok());
+    for other in [
+        ("changed", "hash", 7),
+        ("file", "changed", 7),
+        ("file", "hash", 8),
+    ] {
+        assert!(retained_stage(file, other).is_err());
+    }
+    assert!(staged_copy(false, ("a", 2), ("a", 2)).is_err());
+    assert!(staged_copy(true, ("a", 2), ("b", 2)).is_err());
+    assert!(staged_copy(true, ("a", 2), ("a", 3)).is_err());
+    assert!(staged_copy(true, ("a", 2), ("a", 2)).is_ok());
+}
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn rotating_stage_recovery_and_qualification_recheck_all_observations() {
+    use chrono_host_bootstrap::owner::*;
+    assert!(recovered_report(0, None).is_err());
+    assert!(recovered_report(2, Some("one")).is_err());
+    assert_eq!(
+        recovered_report(1, Some("one")),
+        Ok("one/report.json".into())
+    );
+    assert!(adopted_slot("slot", "slot", None).is_ok());
+    assert!(adopted_slot("other", "slot", None).is_err());
+    assert!(adopted_slot("other", "slot", Some("slot")).is_ok());
+    assert!(publication_record("x", "x", true, true).is_ok());
+    assert!(publication_record("x", "y", true, true).is_err());
+    assert!(publication_record("x", "x", false, true).is_err());
+    assert!(publication_record("x", "x", true, false).is_err());
+    assert!(selected_destination(Some("a"), "a", 2).is_err());
+    assert!(selected_destination(None, "a", 1).is_err());
+    assert!(selected_destination(Some("a"), "a", 1).is_ok());
+    assert!(recheck_selected(b"a", b"b", || panic!()).is_err());
+    assert!(recheck_selected(b"a", b"a", || Ok(false)).is_err());
+    assert_eq!(
+        recheck_selected(b"a", b"a", || Err("read".into())),
+        Err("read".into())
+    );
+    assert!(recheck_selected(b"a", b"a", || Ok(true)).is_ok());
+    assert_eq!(
+        first_difference(&["a", "b", "c"], |key| match key {
+            "a" => true,
+            "b" => false,
+            _ => panic!(),
+        }),
+        Some("b")
+    );
+    assert_eq!(first_difference(&["a", "b"], |_| true), None);
+}

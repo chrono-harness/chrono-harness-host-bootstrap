@@ -9,6 +9,169 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn recovered_report(count:usize,directory:Option<&str>)->(out:Result<String,&'static str>)
+    ensures if count==1 && directory.is_some() {
+        out.is_ok() && out->Ok_0@==directory.unwrap()@+"/report.json"@
+    } else {out==Err("installed stage stream directory missing or ambiguous")},
+{
+    if count==1 {
+        if let Some(root)=directory {
+            let mut path=root.to_string();
+            path.push_str("/report.json");
+            return Ok(path);
+        }
+    }
+    Err("installed stage stream directory missing or ambiguous")
+}
+
+pub fn adopted_slot(reference:&str,adopted:&str,declared:Option<&str>) -> (out:Result<(),&'static str>)
+    ensures out==if reference@==adopted@ || (declared.is_some() && declared.unwrap()@==adopted@) {Ok(())}
+        else {Err("adopted slot differs from the original stage profile")},
+{
+    if stage_identifiers::equal_text(reference,adopted) {return Ok(());}
+    if let Some(slot)=declared {
+        if stage_identifiers::equal_text(slot,adopted) {return Ok(());}
+    }
+    Err("adopted slot differs from the original stage profile")
+}
+
+pub fn publication_record(record:&str,selected:&str,installed:bool,stage:bool)->(out:Result<(),&'static str>)
+    ensures out==if record@==selected@ && installed && stage {Ok(())}
+        else {Err("selected owner publication originals differ")},
+{
+    if !stage_identifiers::equal_text(record,selected) || !installed || !stage {
+        return Err("selected owner publication originals differ");
+    }
+    Ok(())
+}
+
+pub fn selected_destination(slot:Option<&str>,reference:&str,count:usize)->(out:Result<(),&'static str>)
+    ensures out==if count==1 && slot.is_some() && slot.unwrap()@==reference@ {Ok(())}
+        else {Err("selected owner original producer destination differs")},
+{
+    if let Some(path)=slot {
+        if count==1 && stage_identifiers::equal_text(path,reference) {return Ok(());}
+    }
+    Err("selected owner original producer destination differs")
+}
+
+pub fn recheck_selected<F:FnOnce()->Result<bool,String>>(before:&[u8],after:&[u8],read:F)
+    -> (out:Result<(),String>)
+    requires read.requires(()),
+    ensures if before@!=after@ {
+        out.is_err() && out->Err_0@=="selected owner or its original changed during qualification"@
+    } else {
+        (read.ensures((),Ok::<bool,String>(true)) && out==Ok(())) ||
+        (out.is_err() && (read.ensures((),Err::<bool,String>(out->Err_0)) ||
+            (read.ensures((),Ok::<bool,String>(false)) && out->Err_0@=="selected owner or its original changed during qualification"@)))
+    },
+{
+    if !stage_identifiers::equal_bytes(before,after) || !read()? {
+        return Err("selected owner or its original changed during qualification".to_string());
+    }
+    Ok(())
+}
+
+pub fn first_difference<'a,F:Fn(&'a str)->bool>(fields:&[&'a str],same:F) -> (out:Option<&'a str>)
+    requires forall|i:int| 0<=i<fields.len() ==> same.requires((fields@[i],)),
+    ensures match out {
+        None=>forall|i:int| 0<=i<fields.len() ==> same.ensures((fields@[i],),true),
+        Some(key)=> exists|j:int| 0<=j<fields.len() && fields@[j]==key && same.ensures((key,),false)
+            && forall|i:int| 0<=i<j ==> same.ensures((fields@[i],),true),
+    },
+{
+    let mut i=0;
+    while i<fields.len()
+        invariant i<=fields.len(),
+            forall|j:int| 0<=j<fields.len() ==> same.requires((fields@[j],)),
+            forall|j:int| 0<=j<i ==> same.ensures((fields@[j],),true),
+        decreases fields.len()-i,
+    {
+        let field=fields[i];
+        if !same(field) {
+            assert(fields@[i as int]==field);
+            return Some(field);
+        }
+        i+=1;
+    }
+    None
+}
+
+
+pub fn stage_origin<'a>(host:bool,expected:Option<&str>,source:Option<(Option<&'a str>,Option<&'a str>)>)
+    -> (out:Result<Option<(&'a str,&'a str)>,&'static str>)
+    ensures if !host {out==Err("owner stage producer belongs to another host")} else {match expected {
+        None=>out==Ok(None),
+        Some(id)=>match source {
+            None=>out==Err("owner stage source is missing"),
+            Some((None,_))=>out==Err("owner stage commit is missing"),
+            Some((Some(commit),tree))=>if commit@!=id@ {out==Err("selected owner stage producer differs")}
+                else {match tree {None=>out==Err("owner stage tree is missing"),Some(t)=>out==Ok(Some((commit,t)))}},
+        },
+    }},
+{
+    if !host {return Err("owner stage producer belongs to another host");}
+    let Some(id)=expected else {return Ok(None);};
+    let Some((commit,tree))=source else {return Err("owner stage source is missing");};
+    let Some(commit)=commit else {return Err("owner stage commit is missing");};
+    if !stage_identifiers::equal_text(commit,id) {return Err("selected owner stage producer differs");}
+    let Some(tree)=tree else {return Err("owner stage tree is missing");};
+    Ok(Some((commit,tree)))
+}
+
+pub fn owner_revision<'a>(source:Option<(Option<&'a str>,Option<&'a str>)>)
+    -> (out:Result<(&'a str,&'a str),&'static str>)
+    ensures out==match source {
+        None=>Err("owner producer source is missing"),
+        Some((None,_))=>Err("owner producer commit is missing"),
+        Some((_,None))=>Err("owner producer tree is missing"),
+        Some((Some(c),Some(t)))=>Ok((c,t)),
+    },
+{
+    let Some((commit,tree))=source else {return Err("owner producer source is missing");};
+    let Some(commit)=commit else {return Err("owner producer commit is missing");};
+    let Some(tree)=tree else {return Err("owner producer tree is missing");};
+    Ok((commit,tree))
+}
+
+pub fn retained_stage(actual:(&str,&str,u64),expected:(&str,&str,u64)) -> (out:Result<(),&'static str>)
+    ensures out==if actual.0@==expected.0@ && actual.1@==expected.1@ && actual.2==expected.2 {Ok(())}
+        else {Err("retained owner stage changed")},
+{
+    if !stage_identifiers::equal_text(actual.0,expected.0)
+        || !stage_identifiers::equal_text(actual.1,expected.1) || actual.2!=expected.2 {
+        return Err("retained owner stage changed");
+    }
+    Ok(())
+}
+
+pub fn staged_copy(source_stable:bool, built:(&str,u64), copied:(&str,u64)) -> (out:Result<(),&'static str>)
+    ensures out==if source_stable && built.0@==copied.0@ && built.1==copied.1 {Ok(())}
+        else {Err("built owner changed during staging")},
+{
+    if !source_stable || !stage_identifiers::equal_text(copied.0,built.0) || copied.1!=built.1 {
+        return Err("built owner changed during staging");
+    }
+    Ok(())
+}
+
+pub fn stage_digest<F:FnOnce()->String>(expected:Option<&str>,hash:F)-> (out:Result<(),&'static str>)
+    requires hash.requires(()),
+    ensures match expected {
+        None=>out==Ok(()),
+        Some(id)=>exists|h:String| #[trigger] hash.ensures((),h)
+            && out==if h@==id@ {Ok(())} else {Err("owner stage original report differs")},
+    },
+{
+    if let Some(id)=expected {
+        let digest=hash();
+        assert(hash.ensures((),digest));
+        if !stage_identifiers::equal_text(digest.as_str(),id) {return Err("owner stage original report differs");}
+    }
+    Ok(())
+}
+
+
 /// A linked checkout may replace a private executable. A missing coordinator
 /// observation is an error even when the local target is absent.
 pub fn shared_target<F,S>(main: bool, current: Option<(&str,&str)>, coordinator: F, source: S)
@@ -326,6 +489,7 @@ pub struct Reuse {
 
 /// 原操作只沿用当前 adoption 指向的原始构建，保留 PID、退出和两流，不伪造第二次执行。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a1a167a35fb82b91a502cfbb68d1dede11d0ed2a7e0d5f11f50d82df253a3dd6 Read adopted JSON and operation maps, pass coordinator and adoption to reuse_candidate and field comparisons to first_difference.
 pub fn reuse_construction(
     root: &Path,
     environment: &Environment,
@@ -382,31 +546,33 @@ pub fn reuse_construction(
     )?;
     let previous = serde_json::to_value(&qualified.profile).map_err(|error| error.to_string())?;
     let candidate = serde_json::to_value(profile).map_err(|error| error.to_string())?;
-    for field in [
-        "projects",
-        "rust_toolchain",
-        "rust_incremental",
-        "require_tool_bindings",
-        "tool_bindings_registry",
-        "host_environment",
-        "environment",
-    ] {
-        if previous.get(field) != candidate.get(field) {
-            return Err(format!("owner construction selection differs: {field}"));
-        }
+    if let Some(field) = first_difference(
+        &[
+            "projects",
+            "rust_toolchain",
+            "rust_incremental",
+            "require_tool_bindings",
+            "tool_bindings_registry",
+            "host_environment",
+            "environment",
+        ],
+        |field| previous.get(field) == candidate.get(field),
+    ) {
+        return Err(format!("owner construction selection differs: {field}"));
     }
     let original = serde_json::to_value(&qualified.report).map_err(|error| error.to_string())?;
     let actual = serde_json::to_value(result).map_err(|error| error.to_string())?;
-    for field in [
-        "environment",
-        "executables",
-        "selection",
-        "versions",
-        "host_environment",
-    ] {
-        if original.get(field) != actual.get(field) {
-            return Err(format!("owner construction observation differs: {field}"));
-        }
+    if let Some(field) = first_difference(
+        &[
+            "environment",
+            "executables",
+            "selection",
+            "versions",
+            "host_environment",
+        ],
+        |field| original.get(field) == actual.get(field),
+    ) {
+        return Err(format!("owner construction observation differs: {field}"));
     }
     let mut rows: BTreeMap<_, _> = qualified
         .report
@@ -586,6 +752,7 @@ pub fn require_capabilities(root: &Path, environment: &Environment) -> Result<()
 
 /// 只构造独立 stage，不改选中 owner；独占发布仍由原 Rust 生命周期入口执行。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 90655e7057b53aafbd6b3ef08adcb699b2c389532a07f1632317ab4c6e21e289 Supply the publication and filesystem copy to write_destination and compare observed source and staged identities with staged_copy.
 pub fn stage(
     root: &Path,
     environment: &Environment,
@@ -619,27 +786,30 @@ pub fn stage(
         .map_err(|e| e.to_string())?
         .to_str()
         .ok_or("non UTF-8 owner stage")?;
-    if publication.is_some() {
+    crate::construction::apply_if(Ok(publication.is_some()), || {
         scope.diagnostic(relative)?;
         // The live construction report owns this stage before any writer can
         // release it. Current/adopted report references later own its lifetime.
-        scope.dependencies(report_directory, &[relative.into()])?;
-    }
+        scope.dependencies(report_directory, &[relative.into()])
+    })?;
     let target = directory.join("chrono-worktree");
-    if let Some(publication) = &publication {
-        publication.copy_file(&source, &target)?;
-    } else {
-        fs::copy(&source, &target).map_err(|e| e.to_string())?;
-    }
+    crate::lifecycle::write_destination(
+        publication.as_ref(),
+        |publication| publication.copy_file(&source, &target),
+        || {
+            fs::copy(&source, &target)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
+    )?;
     fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
         .map_err(|error| error.to_string())?;
     let staged = file_binding(&target)?;
-    if file_binding(&source)? != before
-        || staged.sha256 != before.sha256
-        || staged.size != before.size
-    {
-        return Err("built owner changed during staging".into());
-    }
+    staged_copy(
+        file_binding(&source)? == before,
+        (&before.sha256, before.size),
+        (&staged.sha256, staged.size),
+    )?;
     Ok(Stage {
         selected: declaration.selected.clone(),
         previous: previous.clone(),
@@ -658,6 +828,7 @@ pub fn stage(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 869a1bac6736fca68b7dfe9358cb3a55289c244396a3fc870b7264071b81d049 Read retained JSON, Git or local inputs and the staged file using stage_digest, stage_origin and retained_stage.
 pub fn stage_report(
     root: &Path,
     environment: &Environment,
@@ -673,45 +844,25 @@ pub fn stage_report(
         b".chrono-harness/state/bootstrap-",
         report_slot,
     )?;
-    if let Some(expected) = expected_sha {
-        if !crate::verified_bindings::artifact_identity::equal_text(&sha256(&raw), expected) {
-            return Err("owner stage original report differs".into());
-        }
-    }
+    stage_digest(expected_sha, || sha256(&raw))?;
     let decoded: Report = decode(&raw)?;
-    if Path::new(&decoded.host_root) != root {
-        return Err("owner stage producer belongs to another host".into());
-    }
-    let fixed;
-    let current;
-    let input: Box<dyn Fn(&str) -> Result<Vec<u8>, String> + '_>;
-    let observed;
-    if let Some(expected) = producer_commit {
-        let identity = decoded
+    let origin = stage_origin(
+        Path::new(&decoded.host_root) == root,
+        producer_commit,
+        decoded
             .source
             .as_ref()
-            .ok_or("owner stage source is missing")?;
-        let commit = identity
-            .commit
-            .as_deref()
-            .ok_or("owner stage commit is missing")?;
-        if commit != expected {
-            return Err("selected owner stage producer differs".into());
-        }
-        fixed = source::Committed::new(
-            root,
-            environment,
-            commit,
-            identity
-                .tree
-                .as_deref()
-                .ok_or("owner stage tree is missing")?,
-        )?;
+            .map(|s| (s.commit.as_deref(), s.tree.as_deref())),
+    )?;
+    let fixed;
+    let input: Box<dyn Fn(&str) -> Result<Vec<u8>, String> + '_>;
+    let observed;
+    if let Some((commit, tree)) = origin {
+        fixed = source::Committed::new(root, environment, commit, tree)?;
         observed = fixed.observation();
         input = Box::new(|path| fixed.read(path));
     } else {
-        current = source::observe(root, environment);
-        observed = current;
+        observed = source::observe(root, environment);
         input = Box::new(|path| profile::read(root, path, b".chrono-harness/"));
     }
     let producer = crate::original::Producer::read(&decoded.config, native, &input)?;
@@ -737,12 +888,14 @@ pub fn stage_report(
     }
     let staged = profile::path(root, &stage.staged.path, STAGES.as_bytes())?;
     let actual = file_binding(&staged)?;
-    if actual.identity != stage.staged.identity
-        || actual.sha256 != stage.staged.sha256
-        || actual.size != stage.staged.size
-    {
-        return Err("retained owner stage changed".into());
-    }
+    retained_stage(
+        (&actual.identity, &actual.sha256, actual.size),
+        (
+            &stage.staged.identity,
+            &stage.staged.sha256,
+            stage.staged.size,
+        ),
+    )?;
     Ok(QualifiedStage {
         report,
         profile: producer.profile,
@@ -752,6 +905,7 @@ pub fn stage_report(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 531606dea76c3d90ba991ef61c7c00e17ea666bf15c9bd4e758018293571cd6f Pass optional source identifiers to owner_revision and encode the hash and selected binding.
 fn qualification(
     reference: &str,
     raw: &[u8],
@@ -759,25 +913,19 @@ fn qualification(
     selected: Binding,
     report_slot: Option<&str>,
 ) -> Result<Qualification, String> {
-    let identity = report
-        .source
-        .as_ref()
-        .ok_or("owner producer source is missing")?;
+    let (commit, tree) = owner_revision(
+        report
+            .source
+            .as_ref()
+            .map(|s| (s.commit.as_deref(), s.tree.as_deref())),
+    )?;
     Ok(Qualification {
         schema: "chrono-bootstrap-selected-original/v1",
         path: reference.into(),
         sha256: sha256(raw),
         source: ProducerSource {
-            commit: identity
-                .commit
-                .as_ref()
-                .ok_or("owner producer commit is missing")?
-                .clone(),
-            tree: identity
-                .tree
-                .as_ref()
-                .ok_or("owner producer tree is missing")?
-                .clone(),
+            commit: commit.into(),
+            tree: tree.into(),
         },
         selected,
         report_slot: report_slot.map(str::to_owned),
@@ -787,6 +935,7 @@ fn qualification(
 // Older adoptions could name a rotating slot. The installed report's reused
 // operations record the original stream paths and the exact stage digest.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a6a1473c8242a8baedc8e1857b025546f500537bd4675f4eef2bce87b0c985ee Supply slot existence, JSON, file digests and path components to stage_source, recovery_report, stage_reuse_matches and recovered_report.
 fn adopted_stage_source<'a>(
     root: &Path,
     adoption: &'a Adoption,
@@ -857,16 +1006,14 @@ fn adopted_stage_source<'a>(
             }
         }
     }
-    if directories.len() != 1 {
-        return Err("installed stage stream directory missing or ambiguous".into());
-    }
     Ok((
-        format!("{}/report.json", directories.first().unwrap()),
+        recovered_report(directories.len(), directories.first().copied())?,
         installation_report,
     ))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8058f38fdf10209a4e0050a9c4af56c1d9e4b841ab367a87f842d5b0e22e29e5 Compare native installation and stage records with adopted_slot and publication_record.
 pub(crate) fn qualified_publication(
     root: &Path,
     environment: &Environment,
@@ -885,17 +1032,20 @@ pub(crate) fn qualified_publication(
         Some(&adoption.source_commit),
         Some(report_slot),
     )?;
-    if reference != adoption.stage_result
-        && qualified.profile.report_path.as_deref() != Some(adoption.stage_result.as_str())
-    {
-        return Err("adopted slot differs from the original stage profile".into());
-    }
+    adopted_slot(
+        &reference,
+        &adoption.stage_result,
+        qualified.profile.report_path.as_deref(),
+    )?;
     let record = &qualified.stage;
     let selected_path = profile::path(root, selected, b".chrono-harness/bin/")?;
     let installed = file_binding(&selected_path)?;
-    if record.selected != selected || installed != adoption.installed || *record != adoption.stage {
-        return Err("selected owner publication originals differ".into());
-    }
+    publication_record(
+        &record.selected,
+        selected,
+        installed == adoption.installed,
+        *record == adoption.stage,
+    )?;
     qualification(
         &reference,
         &qualified.raw,
@@ -906,6 +1056,7 @@ pub(crate) fn qualified_publication(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a84312d88da9a1142f5e4cc5a3d2ddfc4135af9e551e7e4de7ec84995753ff04 Provide the adoption query, fixed profile, native file bindings and reread bytes to qualify_original, selected_destination and recheck_selected.
 pub fn qualified_selected_original(
     root: &Path,
     environment: &Environment,
@@ -939,17 +1090,15 @@ pub fn qualified_selected_original(
                     .ok_or("selected owner tree is missing")?,
             )?;
             let config = Profile::parse(&fixed.read(&report.config)?)?;
-            if config.report_path.as_deref() != Some(reference)
-                || !policy::unique_method(
-                    config
-                        .install
-                        .iter()
-                        .filter(|item| item.destination == selected)
-                        .count(),
-                )
-            {
-                return Err("selected owner original producer destination differs".into());
-            }
+            selected_destination(
+                config.report_path.as_deref(),
+                reference,
+                config
+                    .install
+                    .iter()
+                    .filter(|item| item.destination == selected)
+                    .count(),
+            )?;
             let expected_paths = config
                 .install
                 .iter()
@@ -973,11 +1122,11 @@ pub fn qualified_selected_original(
                     return Err("selected owner original installed bytes differ".into());
                 }
             }
-            if profile::read(root, reference, b".chrono-harness/state/")? != raw
-                || file_binding(&selected_path)? != before
-            {
-                return Err("selected owner or its original changed during qualification".into());
-            }
+            recheck_selected(
+                &raw,
+                &profile::read(root, reference, b".chrono-harness/state/")?,
+                || Ok(file_binding(&selected_path)? == before),
+            )?;
             qualification(reference, &raw, &report, before, None)
         },
     )
