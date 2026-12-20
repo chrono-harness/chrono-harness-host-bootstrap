@@ -2856,3 +2856,32 @@ fn registration_pipeline_needs_real_evidence_and_keeps_child_failures() {
     );
     assert_eq!(closure_reply::<(), _>(0, 0, Ok(()), 8, || None), Ok(()));
 }
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn registration_seeds_match_only_local_paths_and_preserve_missing_positions() {
+    use chrono_host_bootstrap::verified_bindings::managed_check::{
+        Coverage::*, local_seed, report_byte, seed_coverage,
+    };
+    assert_eq!(local_seed(false, None, b"/src/"), Ok(None));
+    assert_eq!(
+        local_seed(true, None, b"/src/"),
+        Err("missing manifest path")
+    );
+    assert_eq!(
+        local_seed(true, Some(b"/src/one"), b"/src/"),
+        Ok(Some(&b"one"[..]))
+    );
+    assert_eq!(
+        local_seed(true, Some(b"/src2/one"), b"/src/"),
+        Ok(Some(&b"/src2/one"[..]))
+    );
+    assert_eq!(seed_coverage(0, |_| panic!()), (Empty, vec![]));
+    assert_eq!(
+        seed_coverage(3, |i| i != 1),
+        (Missing, vec![true, false, true])
+    );
+    assert_eq!(seed_coverage(1, |_| true), (Complete, vec![true]));
+    assert_eq!(report_byte(126), Some(126));
+    assert_eq!(report_byte(127), None);
+    assert_eq!(report_byte(0xd800), None);
+}

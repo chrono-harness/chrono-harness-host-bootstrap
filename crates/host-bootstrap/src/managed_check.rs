@@ -1,6 +1,55 @@
 //! Phase selection and compiler receipts for supervisor-owned native directories.
 use vstd::prelude::*;
 verus! {
+pub fn local_seed<'a>(local:bool,path:Option<&'a [u8]>,root:&[u8])
+    -> (out:Result<Option<&'a [u8]>,&'static str>)
+    ensures match out {
+        Ok(None)=>!local,
+        Err(e)=>local && path.is_none() && e@=="missing manifest path"@,
+        Ok(Some(id))=>local && path.is_some() && ({
+            let p=path.unwrap()@;
+            id@ == if root.len()<=p.len() && (forall|i:int| 0<=i<root.len() ==> p[i]==root@[i]) {
+                p.skip(root.len() as int)
+            } else { p }
+        }),
+    },
+{
+    if !local { return Ok(None); }
+    let Some(path)=path else {return Err("missing manifest path");};
+    if super::byte_prefix(path,root) {
+        Ok(Some(path.split_at(root.len()).1))
+    } else { Ok(Some(path)) }
+}
+
+pub fn seed_coverage<F:Fn(usize)->bool>(count:usize,member:F) -> (out:(Coverage,Vec<bool>))
+    requires forall|i:usize| i<count ==> member.requires((i,)),
+    ensures out.1.len()==count,
+        forall|i:usize| i<count ==> member.ensures((i,),out.1@[i as int]),
+        (out.0 is Empty)==(count==0),
+        (out.0 is Complete)==(count>0 && forall|i:int| 0<=i<count ==> out.1@[i]),
+        (out.0 is Missing)==(exists|i:int| 0<=i<count && !out.1@[i]),
+{
+    let mut flags=Vec::new();
+    let mut i=0;
+    while i<count
+        invariant i<=count, flags.len()==i,
+            forall|j:usize| j<count ==> member.requires((j,)),
+            forall|j:usize| j<i ==> member.ensures((j,),flags@[j as int]),
+        decreases count-i,
+    {
+        let hit=member(i);
+        flags.push(hit);
+        i+=1;
+    }
+    (registration_coverage(&flags),flags)
+}
+
+pub fn report_byte(unit:u16) -> (byte:Option<u8>)
+    ensures byte.is_some() == (unit<127), byte.is_some() ==> byte.unwrap()==unit,
+{
+    if unit<127 { Some(unit as u8) } else { None }
+}
+
 #[verifier::prophetic]
 pub open spec fn complete_at<F: Fn(usize) -> (bool,usize)>(inspect: F, i: usize) -> bool {
     exists|n: usize| n > 0 && #[trigger] inspect.ensures((i,), (true,n))
@@ -288,14 +337,15 @@ pub mod recipe {
                 writer.write_all(b", ")
             }
         }
+        // verus-boundary b01ad1329cf23a80f713e2068a2f1e42b07630fe2598b7ead89327368349cf92 Write native UTF-16 units in the JSON formatter using report_byte for the literal or escaped form.
         fn write_string_fragment<W: ?Sized + Write>(
             &mut self,
             writer: &mut W,
             fragment: &str,
         ) -> io::Result<()> {
             for unit in fragment.encode_utf16() {
-                if unit < 0x7f {
-                    writer.write_all(&[unit as u8])?;
+                if let Some(byte) = super::report_byte(unit) {
+                    writer.write_all(&[byte])?;
                 } else {
                     write!(writer, "\\u{unit:04x}")?;
                 }
@@ -405,6 +455,7 @@ pub mod recipe {
     }
 
     impl Registration {
+        // verus-boundary de8a11a9855c06cd4dfae3efdae3d53f0b4ebfb5c46f82df110e48a6f8b76ade Decode Cargo and FILEMAP JSON, attach file origins and serialize local_seed observations with the project edges.
         pub fn request(&self, metadata: &[u8]) -> Result<Vec<u8>, String> {
             use serde_json::{Value, json};
             let cargo: Value = serde_json::from_slice(metadata).map_err(|e| e.to_string())?;
@@ -436,11 +487,12 @@ pub mod recipe {
             );
             let mut seeds = Vec::new();
             for package in cargo["packages"].as_array().ok_or("missing packages")? {
-                if package["source"].is_null() {
-                    let path = package["manifest_path"]
-                        .as_str()
-                        .ok_or("missing manifest path")?;
-                    let id = path.strip_prefix(&root).unwrap_or(path);
+                if let Some(bytes) = super::local_seed(
+                    package["source"].is_null(),
+                    package["manifest_path"].as_str().map(str::as_bytes),
+                    root.as_bytes(),
+                )? {
+                    let id = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
                     seeds.push(json!({"id":id,"node":format!("file:{id}"),"reference":id,"reason":"local Cargo package"}));
                 }
             }
@@ -452,8 +504,9 @@ pub mod recipe {
             Ok(bytes)
         }
 
+        // verus-boundary ed2575e55e70565595494564c3dd9b7c41592a7d330cd0f92b73aef352f2c384 Decode the judge closure, index the seeds of covers edges and supply ordered membership observations to seed_coverage.
         pub fn assess(&self, data: &[u8]) -> Result<(), String> {
-            use super::{Coverage, registration_coverage};
+            use super::{Coverage, seed_coverage};
             use std::collections::BTreeSet;
             let reply: serde_json::Value =
                 serde_json::from_slice(data).map_err(|e| e.to_string())?;
@@ -475,11 +528,10 @@ pub mod recipe {
                     }
                 }
             }
-            let flags = names
-                .iter()
-                .map(|name| covered.contains(name.as_str()))
-                .collect::<Vec<_>>();
-            match registration_coverage(&flags) {
+            let names = names.into_iter().collect::<Vec<_>>();
+            let (coverage, flags) =
+                seed_coverage(names.len(), |i| covered.contains(names[i].as_str()));
+            match coverage {
                 Coverage::Complete => Ok(()),
                 Coverage::Empty => Err("Cargo reported no local manifests".into()),
                 Coverage::Missing => {
