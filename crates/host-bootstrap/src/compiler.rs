@@ -58,11 +58,13 @@ pub fn query<T: DeserializeOwned>(operation: &str, input: &impl Serialize) -> Re
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0eb8e6773832c2ab7ee933753972962d0ef89b130530ced4c99d1e5d3abce3ee Transport the typed compiler-output-v1 request.
 pub fn compiler<T: DeserializeOwned>(input: Value) -> Result<T, String> {
     query("compiler-output-v1", &input)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d1ab60e05f30fa213b5a6d26afe67fc42fe946b34e2ab8bb7f8ad5130ab7deff Decode Cargo JSON from disk and report the verified select_native_library and native_dep_info_stem results.
 pub fn native_cargo_library(manifest: &str, original: &Path) -> Result<Vec<u8>, String> {
     use crate::verified_cargo::{NativeLibrary, native_dep_info_stem, select_native_library};
 
@@ -90,6 +92,7 @@ pub struct OutputContract {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9dab8dd64d3891c96d3a604afe2f5e6e95ff5ca6fdb3aa40f868e70fdbe0d180 Supply the compiler wire request and pass its replies to checked_proof_rows.
 pub fn proof_rows(contract: &OutputContract, rows: &[&str]) -> Result<Vec<Option<bool>>, String> {
     let result: Vec<Option<bool>> =
         compiler(json!({"operation":"proof-rows","contract":contract,"rows":rows}))?;

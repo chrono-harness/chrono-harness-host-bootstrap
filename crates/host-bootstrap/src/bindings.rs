@@ -1,14 +1,12 @@
 //! 工具绑定的 JSON 和原生 IO 适配；身份与选择判断复用同源证明内核。
 #[cfg(not(verus_keep_ghost))]
-use crate::codec::json;
+use crate::codec::{json, typed};
 #[cfg(not(verus_keep_ghost))]
 use crate::files::{file_identity, resolve_program};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::{self as policy, ConfiguredAction, DeclarationSource, Executable};
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
-#[cfg(not(verus_keep_ghost))]
-use serde_json::Value;
 #[cfg(not(verus_keep_ghost))]
 use std::{
     collections::BTreeMap,
@@ -57,11 +55,6 @@ pub struct Tools<T> {
 pub struct Declarations {
     pub tools: Tools<Binding>,
     registry: bool,
-}
-
-#[cfg(not(verus_keep_ghost))]
-fn typed<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
-    serde_json::from_value(value.clone()).map_err(|error| error.to_string())
 }
 
 #[cfg(not(verus_keep_ghost))]

@@ -1725,3 +1725,56 @@ fn copying_stops_on_write_failure_and_counts_each_short_write_once() {
         (sha256(b""), 0)
     );
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retained_process_and_owner_report_must_agree_with_the_invocation() {
+    use chrono_host_bootstrap::lifecycle::{
+        owner_original, process_outcome, supported_encoding, write_destination,
+    };
+    assert!(!supported_encoding(None));
+    assert!(supported_encoding(Some("chrono-retained-process/v1")));
+    assert!(supported_encoding(Some("chrono-retained-process/v2")));
+    assert!(!supported_encoding(Some("chrono-retained-process/v20")));
+    let original = |count, consumer, path| {
+        owner_original(
+            Some("chrono-retention-consumer/v1"),
+            Some(consumer),
+            "bootstrap-owner:1:stage",
+            Some("report"),
+            count,
+            path,
+        )
+    };
+    assert!(original(1, "bootstrap-owner:1:stage", Some("report")));
+    assert!(!original(2, "bootstrap-owner:1:stage", Some("report")));
+    assert!(!original(1, "bootstrap-owner:1:stage", None));
+    assert!(!original(1, "bootstrap-owner:2:stage", Some("report")));
+    assert!(!original(1, "bootstrap-owner:1:stage", Some("other")));
+    assert!(process_outcome(false, 0, || panic!("success has no failure")).is_ok());
+    for (failed, code) in [(true, 0), (true, -9), (false, 7)] {
+        let error = process_outcome(failed, code, || "observed".into()).unwrap_err();
+        assert_eq!(error.exit_code, Some(code));
+        assert_eq!(error.message, "observed");
+    }
+    assert_eq!(
+        write_destination(Some(7), Err, || panic!("unexpected direct write")),
+        Err(7)
+    );
+    assert_eq!(
+        write_destination(None::<u8>, |_| panic!("no publication"), || Err(11)),
+        Err(11)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn forwarding_keeps_the_first_failed_write() {
+    use chrono_host_bootstrap::execution::write_pair;
+    assert_eq!(
+        write_pair(Err(3), || panic!("forward after failure")),
+        Err(3)
+    );
+    assert_eq!(write_pair(Ok(()), || Err(4)), Err(4));
+    assert_eq!(write_pair(Ok::<(), u8>(()), || Ok(())), Ok(()));
+}

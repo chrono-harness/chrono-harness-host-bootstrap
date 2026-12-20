@@ -30,6 +30,7 @@ pub fn duplicate_member<'a>(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 217cb6502d2b35c7f0897ef78c636c6244d43b193cf37b2dcc59e79c40be7045 Decode with serde and litrs, then use duplicate_member for the duplicate-key diagnostic.
 pub fn json(bytes: &[u8]) -> Result<Value, String> {
     let value: serde_yaml_ng::Value =
         serde_json::from_slice(bytes).map_err(|error: serde_json::Error| {
@@ -53,11 +54,19 @@ pub fn json(bytes: &[u8]) -> Result<Value, String> {
 use serde::Deserialize;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d8cc272b5cae490c11007a0330265806e3ce2f1855d56aa46ab7d76229ebdddf Deserialize a borrowed serde_json value into a caller-selected native type.
+pub(crate) fn typed<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
+    serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 07e84e8af8a192d4d1a18cf88b8da235243cdbd3c171297d4a66008963552655 Deserialize the duplicate-checked JSON value into the requested Rust type.
 pub fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     serde_json::from_value(json(bytes)?).map_err(|e| e.to_string())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 14f04dfb1251e849451f3f32a63f34783c98581ebbf6038be24e82f89cabca0c Serialize native values using JCS and encode their sha2 digest.
 pub fn digest<T: serde::Serialize>(value: &T) -> Result<String, String> {
     Ok(crate::files::sha256(
         &serde_jcs::to_vec(value).map_err(|e| e.to_string())?,
@@ -72,6 +81,7 @@ pub struct ProcessResult {
     pub exit_code: i32,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d572455f3db10618821e02139bdfdf0436397d1215571ca0c5b142d4daf6426d Serialize the runner expand-process request and decode its nested result.
 pub fn expanded_process(value: &Value) -> Result<ProcessResult, String> {
     crate::compiler::query::<Result<_, String>>(
         "judge-evidence-v1",
