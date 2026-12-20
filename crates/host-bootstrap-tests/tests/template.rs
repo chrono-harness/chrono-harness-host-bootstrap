@@ -2885,3 +2885,35 @@ fn registration_seeds_match_only_local_paths_and_preserve_missing_positions() {
     assert_eq!(report_byte(127), None);
     assert_eq!(report_byte(0xd800), None);
 }
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn phases_and_cache_links_respect_installation_and_failure_order() {
+    use chrono_host_bootstrap::verified_bindings::managed_check::{
+        Installer::*, Phase, PhaseStep::*, install_source, internal_phase, link_owner, phase_name,
+        phase_steps,
+    };
+    assert!(internal_phase(2, b"--native-in-directory"));
+    assert!(!internal_phase(1, b"--native-in-directory"));
+    assert_eq!(phase_name(b"--native"), Some(Phase::Native));
+    assert_eq!(phase_name(b"verify"), Some(Phase::Verify));
+    assert_eq!(phase_name(b"build "), None);
+    assert_eq!(
+        phase_steps(Phase::Build),
+        [Mkdir, Physical, Product, Tests, Build, Prepare]
+    );
+    assert_eq!(
+        phase_steps(Phase::Verify),
+        [Mkdir, Physical, Build, Test, Library, Sources, Receipts]
+    );
+    assert_eq!(
+        phase_steps(Phase::Native),
+        [
+            Mkdir, Physical, Product, Tests, Build, Prepare, Test, Library, Sources
+        ]
+    );
+    assert_eq!(link_owner(b"same", b"same", || panic!()), 0);
+    assert_eq!(link_owner(b"old", b"new", || 33), 33);
+    assert_eq!(install_source(true, true, || panic!()), Hosted);
+    assert_eq!(install_source(false, true, || false), Missing);
+    assert_eq!(install_source(true, false, || true), Mise);
+}

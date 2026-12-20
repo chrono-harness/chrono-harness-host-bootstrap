@@ -1,6 +1,73 @@
 //! Phase selection and compiler receipts for supervisor-owned native directories.
 use vstd::prelude::*;
 verus! {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhaseStep { Mkdir, Physical, Product, Tests, Build, Prepare, Test, Library, Sources, Receipts }
+
+pub fn phase_steps(phase:Phase) -> (steps:Vec<PhaseStep>)
+    ensures steps@ == match phase {
+        Phase::Build=>seq![PhaseStep::Mkdir,PhaseStep::Physical,PhaseStep::Product,
+            PhaseStep::Tests,PhaseStep::Build,PhaseStep::Prepare],
+        Phase::Verify=>seq![PhaseStep::Mkdir,PhaseStep::Physical,PhaseStep::Build,
+            PhaseStep::Test,PhaseStep::Library,PhaseStep::Sources,PhaseStep::Receipts],
+        Phase::Native=>seq![PhaseStep::Mkdir,PhaseStep::Physical,PhaseStep::Product,
+            PhaseStep::Tests,PhaseStep::Build,PhaseStep::Prepare,PhaseStep::Test,PhaseStep::Library,PhaseStep::Sources],
+    },
+{
+    use self::PhaseStep::*;
+    let (prepare,test,verify)=cache_steps(phase);
+    let mut steps=Vec::new();
+    steps.push(Mkdir);
+    steps.push(Physical);
+    if prepare {
+        steps.push(Product);
+        steps.push(Tests);
+    }
+    steps.push(Build);
+    if prepare { steps.push(Prepare); }
+    if test {
+        steps.push(Test);
+        steps.push(Library);
+        steps.push(Sources);
+    }
+    if verify { steps.push(Receipts); }
+    steps
+}
+
+pub fn phase_name(name:&[u8]) -> (phase:Option<Phase>)
+    ensures phase == if name@==b"--native"@ { Some(Phase::Native) }
+        else if name@==b"build"@ { Some(Phase::Build) }
+        else if name@==b"verify"@ { Some(Phase::Verify) } else { None },
+{
+    use super::artifact_identity::equal_bytes;
+    if equal_bytes(name,b"--native") { Some(Phase::Native) }
+    else if equal_bytes(name,b"build") { Some(Phase::Build) }
+    else if equal_bytes(name,b"verify") { Some(Phase::Verify) } else { None }
+}
+
+pub fn internal_phase(count:usize,first:&[u8]) -> (internal:bool)
+    ensures internal == (count==2 && first@==b"--native-in-directory"@),
+{ count==2 && super::artifact_identity::equal_bytes(first,b"--native-in-directory") }
+
+pub fn link_owner<F:FnOnce()->u8>(current:&[u8],owner:&[u8],link:F) -> (code:u8)
+    requires link.requires(()),
+    ensures current@==owner@ ==> code==0,
+        current@!=owner@ ==> link.ensures((),code),
+{
+    if super::artifact_identity::equal_bytes(current,owner) { 0 } else { link() }
+}
+
+pub fn install_source<F:FnOnce()->bool>(actions:bool,configured:bool,lookup:F) -> (out:Installer)
+    requires lookup.requires(()),
+    ensures (out is Hosted)==(actions && configured),
+        (out is Mise) ==> !(actions && configured) && lookup.ensures((),true),
+        (out is Missing) ==> !(actions && configured) && lookup.ensures((),false),
+{
+    installer(actions,configured,!(actions && configured) && lookup())
+}
+
+
+
 pub fn local_seed<'a>(local:bool,path:Option<&'a [u8]>,root:&[u8])
     -> (out:Result<Option<&'a [u8]>,&'static str>)
     ensures match out {

@@ -1863,16 +1863,13 @@ pub mod command {
             recipe::{self, Bootstrap, Compiler, Split},
         };
 
+        // verus-boundary 30828c370807ecd3b4f0c52d147b343b5e73cd7fae65eed3ccde15fe27f4ac37 Adapt environment and executable lookup to install_source and pass decoded arguments to check_request for command launch.
         pub(super) fn install(site: Site<'_>, plan: &Bootstrap) -> u8 {
             let explicit = nonempty("CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE");
             let actions = env::var_os("GITHUB_ACTIONS").as_deref() == Some(OsStr::new("true"));
             let mise =
                 || crate::verified_bindings::development::executable(OsStr::new("mise")).is_some();
-            let mut program = match policy::installer(
-                actions,
-                explicit.is_some(),
-                !(actions && explicit.is_some()) && mise(),
-            ) {
+            let mut program = match policy::install_source(actions, explicit.is_some(), mise) {
                 Installer::Hosted => Command::new(explicit.unwrap()),
                 Installer::Mise => {
                     let mut command = Command::new("mise");
@@ -1884,10 +1881,10 @@ pub mod command {
                     return 1;
                 }
             };
-            match recipe::declaration() {
-                Ok(arguments) => site.run(program.args(arguments)),
-                Err(status) => status,
-            }
+            crate::verified_bindings::hosted_setup::check_request(
+                recipe::declaration(),
+                |arguments| site.run(program.args(arguments)),
+            )
         }
 
         fn capture(site: Site<'_>, command: &mut Command) -> Result<OsString, u8> {
@@ -1948,6 +1945,7 @@ pub mod command {
             mode: ProofMode,
         }
 
+        // verus-boundary 7d0d7b8c775f95f987cad986f33640a4e2b2e6ee90a2ba641d1e6ca42e03f7dd Decode OS arguments using internal_phase and phase_name, then execute the cache_dispatch choice with the registered environment.
         pub(super) fn split(
             recipe: &Recipe,
             plan: &Split,
@@ -1955,14 +1953,10 @@ pub mod command {
             bash_major: &OsStr,
             args: &[OsString],
         ) -> u8 {
-            let internal = args.len() == 2 && args[0] == "--native-in-directory";
+            let internal =
+                policy::internal_phase(args.len(), args.first().map_or(&[][..], |s| s.as_bytes()));
             let params = if internal { &args[1..] } else { args };
-            let phase = match params.first().map(|s| s.as_bytes()) {
-                Some(b"--native") => Some(Phase::Native),
-                Some(b"build") => Some(Phase::Build),
-                Some(b"verify") => Some(Phase::Verify),
-                _ => None,
-            };
+            let phase = policy::phase_name(params.first().map_or(&[][..], |s| s.as_bytes()));
             let scratch = nonempty("CHRONO_NATIVE_SCRATCH");
             let target = nonempty("CARGO_TARGET_DIR");
             match policy::cache_dispatch(
@@ -2016,51 +2010,88 @@ pub mod command {
             }
         }
 
-        impl Native<'_> {
-            fn split_steps(&mut self, plan: &Split, phase: Phase) -> u8 {
-                let (prepare, test, verify) = policy::cache_steps(phase);
-                let status = Site(self.entry, plan.mkdir)
-                    .run(self.child("mkdir").arg("-p").arg(&self.target));
-                if status != 0 {
-                    return status;
-                }
-                self.target = match fs::canonicalize(&self.target) {
-                    Ok(path) if path.is_dir() => path.into_os_string(),
-                    result => {
-                        let error = result
-                            .err()
-                            .unwrap_or_else(|| io::Error::from_raw_os_error(libc::ENOTDIR));
-                        let detail = error.to_string();
-                        let reason = detail.split(" (os error ").next().unwrap_or(&detail);
-                        return Site(self.entry, plan.physical).builtin(
-                            1,
-                            format_args!("cd: {}: {reason}", self.target.to_string_lossy()),
-                        );
+        struct PhaseRun<'a, 'b> {
+            native: &'a mut Native<'b>,
+            plan: &'a Split,
+        }
+
+        impl Operations<policy::PhaseStep> for PhaseRun<'_, '_> {
+            // verus-boundary c14c34a6ec12be9599e1cea32624f1f5af02fc3ea6de2806eeffa4455bb1d07a Supply native directory, Cargo and compiler receipt effects to execute for the phase_steps plan.
+            fn apply(&mut self, step: policy::PhaseStep) -> u8 {
+                use policy::PhaseStep::*;
+                let native = &mut *self.native;
+                let plan = self.plan;
+                match step {
+                    Mkdir => Site(native.entry, plan.mkdir)
+                        .run(native.child("mkdir").arg("-p").arg(&native.target)),
+                    Physical => {
+                        native.target = match fs::canonicalize(&native.target) {
+                            Ok(path) if path.is_dir() => path.into_os_string(),
+                            result => {
+                                let error = result
+                                    .err()
+                                    .unwrap_or_else(|| io::Error::from_raw_os_error(libc::ENOTDIR));
+                                let detail = error.to_string();
+                                let reason = detail.split(" (os error ").next().unwrap_or(&detail);
+                                return Site(native.entry, plan.physical).builtin(
+                                    1,
+                                    format_args!(
+                                        "cd: {}: {reason}",
+                                        native.target.to_string_lossy()
+                                    ),
+                                );
+                            }
+                        };
+
+                        0
                     }
-                };
-                if prepare {
-                    let code = execute(&[Step::FormatProduct, Step::FormatTests], self);
-                    if code != 0 {
-                        return code;
+                    Product => native.apply(Step::FormatProduct),
+                    Tests => native.apply(Step::FormatTests),
+                    Build => native.build(),
+                    Prepare => execute(
+                        &crate::verified_bindings::hosted_setup::check_steps(plan.links.len()),
+                        self,
+                    ),
+                    Test => {
+                        let mut path = Path::new(&native.target).join("debug").into_os_string();
+                        path.push(":");
+                        path.push(env::var_os("PATH").unwrap_or_default());
+                        Site(native.entry, native.recipe.lines.test).run(
+                            native
+                                .child("cargo")
+                                .args(["test", "--locked", "--manifest-path"])
+                                .arg(&native.recipe.tests)
+                                .args(["--", "--test-threads=2"])
+                                .env("PATH", path),
+                        )
                     }
+                    Library => native.apply(Step::SelectLibrary),
+                    Sources => native.apply(Step::CheckSources),
+                    Receipts => native.compiler_receipts(&plan.compiler, 0, false),
                 }
-                let code = self.build();
-                if code != 0 {
-                    return code;
-                }
-                let debug = Path::new(&self.target).join("debug");
-                if prepare {
-                    let code = Site(self.entry, plan.no_run).run(
-                        self.child("cargo")
-                            .args(["test", "--no-run", "--locked", "--manifest-path"])
-                            .arg(&self.recipe.tests),
-                    );
-                    if code != 0 {
-                        return code;
-                    }
-                    for program in &plan.links {
-                        let link = debug.join(program);
-                        let mut current = match self
+            }
+        }
+
+        impl Operations<usize> for PhaseRun<'_, '_> {
+            // verus-boundary 8cc32a222071426a84b86ba5ecf7507d0f2dd259340d4199861a0f64953cb7db Run Cargo test compilation and readlink or ln with check_step and link_owner for each registered link.
+            fn apply(&mut self, index: usize) -> u8 {
+                let native = &*self.native;
+                let plan = self.plan;
+                crate::verified_bindings::hosted_setup::check_step(
+                    index,
+                    || {
+                        Site(native.entry, plan.no_run).run(
+                            native
+                                .child("cargo")
+                                .args(["test", "--no-run", "--locked", "--manifest-path"])
+                                .arg(&native.recipe.tests),
+                        )
+                    },
+                    |position| {
+                        let link = Path::new(&native.target)
+                            .join("debug")
+                            .join(&plan.links[position]);
+                        let mut current = match native
                             .child("readlink")
                             .arg(&link)
                             .stdin(Stdio::inherit())
@@ -2069,45 +2100,29 @@ pub mod command {
                         {
                             Ok(out) => out.stdout,
                             Err(error) => {
-                                Site(self.entry, plan.readlink)
+                                Site(native.entry, plan.readlink)
                                     .launch_error(OsStr::new("readlink"), error);
                                 Vec::new()
                             }
                         };
                         current.truncate(crate::template::command_path_end(&current));
-                        if current != plan.owner.as_bytes() {
-                            let code = Site(self.entry, plan.link)
-                                .run(self.child("ln").arg("-s").arg(&plan.owner).arg(link));
-                            if code != 0 {
-                                return code;
-                            }
-                        }
-                    }
-                }
-                if test {
-                    let mut path = debug.into_os_string();
-                    path.push(":");
-                    path.push(env::var_os("PATH").unwrap_or_default());
-                    let code = Site(self.entry, self.recipe.lines.test).run(
-                        self.child("cargo")
-                            .args(["test", "--locked", "--manifest-path"])
-                            .arg(&self.recipe.tests)
-                            .args(["--", "--test-threads=2"])
-                            .env("PATH", path),
-                    );
-                    if code != 0 {
-                        return code;
-                    }
-                    let code = execute(&[Step::SelectLibrary, Step::CheckSources], self);
-                    if code != 0 {
-                        return code;
-                    }
-                }
-                if verify {
-                    self.compiler_receipts(&plan.compiler, 0, false)
-                } else {
-                    0
-                }
+
+                        policy::link_owner(&current, plan.owner.as_bytes(), || {
+                            Site(native.entry, plan.link)
+                                .run(native.child("ln").arg("-s").arg(&plan.owner).arg(link))
+                        })
+                    },
+                )
+            }
+        }
+
+        impl Native<'_> {
+            // verus-boundary e4f5ebc2df12c6e8589f3f4f5b600f67b18962e6e50aa99d2e70a82d1ac0962f Bind the native runner and split recipe to execute with the phase_steps trace.
+            fn split_steps(&mut self, plan: &Split, phase: Phase) -> u8 {
+                execute(
+                    &policy::phase_steps(phase),
+                    &mut PhaseRun { native: self, plan },
+                )
             }
 
             // The second pass is admitted only if the first pass succeeded for every root.
