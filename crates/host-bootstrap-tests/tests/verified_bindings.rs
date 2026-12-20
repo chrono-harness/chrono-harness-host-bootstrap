@@ -3120,3 +3120,42 @@ fn cargo_publication_requires_identical_digest_and_size() {
     );
     assert_eq!(nonempty(("a".into(), 1), || panic!()), Ok(("a".into(), 1)));
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn pinned_report_errors_never_fall_back_to_checkout() {
+    use chrono_host_bootstrap::report_query::{retained_producer, retained_report};
+    let revision = Some(("c", "t"));
+    for (commit, tree) in [
+        (None, Some("t")),
+        (Some("c"), None),
+        (Some("c"), Some("other")),
+    ] {
+        assert!(
+            retained_producer::<(), _, _>(commit, tree, revision, |_, _| panic!(), || panic!())
+                .is_err()
+        );
+    }
+    assert_eq!(
+        retained_producer::<(), _, _>(
+            Some("c"),
+            Some("t"),
+            revision,
+            |c, t| {
+                assert_eq!((c, t), ("c", "t"));
+                Err("git".into())
+            },
+            || panic!()
+        ),
+        Err("git".into())
+    );
+    assert_eq!(
+        retained_producer(None, None, None, |_, _| panic!(), || Ok(2)),
+        Ok(2)
+    );
+    assert!(retained_report::<(), _>(false, || panic!()).is_err());
+    assert_eq!(
+        retained_report::<(), _>(true, || Err("stream".into())),
+        Err("stream".into())
+    );
+}
