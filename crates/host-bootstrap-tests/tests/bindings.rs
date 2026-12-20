@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
 use sha2::{Digest, Sha256};
 #[cfg(not(verus_keep_ghost))]
-use std::{collections::BTreeMap, fs, path::PathBuf, process::Command};
+use std::fs;
 
 #[cfg(not(verus_keep_ghost))]
 fn native() -> NativePlatform {
@@ -34,7 +34,7 @@ fn bytes(value: &Value) -> Vec<u8> {
 
 #[cfg(not(verus_keep_ghost))]
 fn direct() -> Value {
-    let binding = json!({"path":"old/tool", "sha256":"0".repeat(64), "version":"fixture", "allow_relocation":true});
+    let binding = json!("rustup");
     json!({"require_tool_bindings":true,
         "native_platform":{"system":"fixture-system", "machine":"fixture-machine"},
         "tool_bindings":{"cargo":binding, "rustc":binding}})
@@ -65,19 +65,13 @@ fn current_json_boundary_preserves_required_bindings_and_rejects_ambiguity() {
             "accepted {config}"
         );
     }
-    for (pointer, value) in [
-        ("/native_platform/machine", json!("another-machine")),
-        ("/tool_bindings/cargo/sha256", json!("A".repeat(64))),
-        ("/tool_bindings/rustc/sha256", json!("0".repeat(63))),
-        ("/tool_bindings/cargo/allow_relocation", json!("true")),
-        ("/tool_bindings/rustc/path", Value::Null),
-    ] {
+    let mut wrong = direct();
+    wrong["native_platform"]["machine"] = json!("another-machine");
+    assert!(Declarations::parse(&bytes(&wrong), &native(), None).is_err());
+    for key in ["sha256", "version", "path", "allow_relocation", "length"] {
         let mut config = direct();
-        *config.pointer_mut(pointer).unwrap() = value;
-        assert!(
-            Declarations::parse(&bytes(&config), &native(), None).is_err(),
-            "accepted {config}"
-        );
+        config["tool_bindings"]["cargo"] = json!({(key):"0".repeat(64)});
+        assert!(Declarations::parse(&bytes(&config), &native(), None).is_err());
     }
     assert!(
         Declarations::parse(
@@ -93,154 +87,91 @@ fn current_json_boundary_preserves_required_bindings_and_rejects_ambiguity() {
 #[cfg(not(verus_keep_ghost))]
 fn registry_reads_only_the_explicit_platform_and_keeps_exact_tool_keys() {
     let config = bytes(&json!({"rust_toolchain":"1.95.0", "tool_bindings_registry":"registered"}));
-    let tool = json!({"sha256":"0".repeat(64), "version":"fixture", "component":{"url":"unused-source-data"}});
-    let original = json!({"schema":"chrono-bootstrap-toolchains/v1", "rust_toolchain":"1.95.0",
-        "platforms":{"unselected":null, "fixture-system/fixture-machine":{"tools":{"cargo":tool, "rustc":tool}}}});
-    let declarations = Declarations::parse(&config, &native(), Some(&bytes(&original)))
-        .unwrap()
-        .unwrap();
-    assert!(declarations.tools.cargo.allow_relocation);
-    assert!(declarations.tools.cargo.path.is_none());
+    let original = json!({"schema":"chrono-bootstrap-toolchains/v2",
+        "platforms":{"fixture-system/fixture-machine":{"tools":{"cargo":"rustup","rustc":"rustup"}}}});
+    assert!(
+        Declarations::parse(&config, &native(), Some(&bytes(&original)))
+            .unwrap()
+            .is_some()
+    );
     for (pointer, value) in [
-        ("/schema", json!("another-schema")),
-        ("/rust_toolchain", json!("another-toolchain")),
+        ("/schema", json!("chrono-bootstrap-toolchains/v1")),
         (
             "/platforms/fixture-system~1fixture-machine/tools",
-            json!({"cargo":tool}),
+            json!({"cargo":"rustup"}),
         ),
         (
             "/platforms/fixture-system~1fixture-machine/tools",
-            json!({"cargo":tool, "rustc":tool, "extra":tool}),
+            json!({"cargo":"rustup","rustc":"rustup","extra":"rustup"}),
+        ),
+        (
+            "/platforms/fixture-system~1fixture-machine/tools/rustc",
+            json!({"version":"1.95.0"}),
         ),
     ] {
         let mut registry = original.clone();
         *registry.pointer_mut(pointer).unwrap() = value;
         assert!(Declarations::parse(&config, &native(), Some(&bytes(&registry))).is_err());
     }
+    let mut invalid = original;
+    invalid["platforms"]["other"] =
+        json!({"tools":{"cargo":"rustup","rustc":"rustup"},"sha256":"0".repeat(64)});
+    assert!(Declarations::parse(&config, &native(), Some(&bytes(&invalid))).is_err());
     assert!(Declarations::parse(&config, &native(), None).is_err());
-}
-
-#[cfg(not(verus_keep_ghost))]
-fn selected(rustup: &PathBuf, name: &str) -> PathBuf {
-    let result = Command::new(rustup)
-        .args(["which", "--toolchain", "1.95.0", name])
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    PathBuf::from(String::from_utf8(result.stdout).unwrap().trim())
-}
-
-#[cfg(not(verus_keep_ghost))]
-fn real_binding(path: &PathBuf) -> Value {
-    let version = Command::new(path)
-        .arg("--version")
-        .env("RUSTUP_TOOLCHAIN", "1.95.0")
-        .output()
-        .unwrap();
-    assert!(version.status.success());
-    json!({"path":path, "sha256":hex::encode(Sha256::digest(fs::read(path).unwrap())),
-        "version":String::from_utf8(version.stdout).unwrap().trim()})
 }
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
-fn actual_rustup_tools_keep_identity_relocation_and_inherited_compiler_constraints() {
+fn rustup_selection_accepts_compatible_builds_and_checks_execution_and_redirects() {
     let directory = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(directory.path()).unwrap();
+    let fixture = env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool");
     for name in ["rustup", "cargo", "rustc"] {
-        fs::copy(
-            env!("CARGO_BIN_EXE_chrono-test-bootstrap-tool"),
-            root.join(name),
-        )
-        .unwrap();
+        fs::copy(fixture, root.join(name)).unwrap();
     }
     let rustup = root.join("rustup");
-    let cargo = selected(&rustup, "cargo");
-    let rustc = selected(&rustup, "rustc");
-    let mut config = direct();
-    config["tool_bindings"]["cargo"] = real_binding(&cargo);
-    config["tool_bindings"]["rustc"] = real_binding(&rustc);
-    let configured = BTreeMap::from([
-        ("cargo".into(), cargo.to_str().unwrap().into()),
-        ("rustc".into(), rustc.to_str().unwrap().into()),
-    ]);
-    let mut environment: Environment = std::env::vars_os().collect();
+    let cargo = root.join("cargo");
+    let rustc = root.join("rustc");
+    let mut environment = Environment::new();
     environment.insert("RUSTUP_TOOLCHAIN".into(), "1.95.0".into());
     environment.insert("RUSTC".into(), rustc.as_os_str().to_owned());
-    environment.insert("RUSTC_WRAPPER".into(), "".into());
-    environment.insert("RUSTC_WORKSPACE_WRAPPER".into(), "".into());
-    let declarations = Declarations::parse(&bytes(&config), &native(), None)
+    let declarations = Declarations::parse(&bytes(&direct()), &native(), None)
         .unwrap()
         .unwrap();
-    let result = declarations
-        .select(&root, &rustup, "1.95.0", &configured, &environment)
-        .unwrap();
+    let select = |env: &Environment| declarations.select(&root, &rustup, "1.95.0", env);
+    let result = select(&environment).unwrap();
     assert_eq!(result.cargo.path, cargo.to_str().unwrap());
     assert_eq!(
         result.rustc.sha256,
-        config["tool_bindings"]["rustc"]["sha256"]
+        hex::encode(Sha256::digest(fs::read(&rustc).unwrap()))
     );
+    environment.insert("TEST_VERSION".into(), "1.96.0 (vendor)".into());
+    let next = select(&environment).unwrap();
+    assert_eq!(next.rustc.version, "rustc 1.96.0 (vendor)");
+    assert_eq!(next.cargo.version, "cargo 1.96.0 (vendor)");
 
     for key in ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"] {
         let mut wrapped = environment.clone();
         wrapped.insert(key.into(), "must-not-run".into());
-        assert!(
-            declarations
-                .select(&root, &rustup, "1.95.0", &configured, &wrapped)
-                .unwrap_err()
-                .contains("wrapper")
-        );
+        assert!(select(&wrapped).unwrap_err().contains("wrapper"));
     }
-    let mut wrong_compiler = environment.clone();
-    wrong_compiler.insert("RUSTC".into(), cargo.as_os_str().to_owned());
+    let mut wrong = environment.clone();
+    wrong.insert("RUSTC".into(), cargo.into_os_string());
+    assert!(select(&wrong).unwrap_err().contains("compiler"));
+    let mut failed = environment.clone();
+    failed.insert("TEST_FAIL".into(), "1".into());
+    let error = select(&failed).unwrap_err();
     assert!(
-        declarations
-            .select(&root, &rustup, "1.95.0", &configured, &wrong_compiler)
-            .unwrap_err()
-            .contains("compiler")
+        error.contains("17") && error.contains("probe unavailable"),
+        "{error}"
     );
-
-    let mut mismatch = config.clone();
-    mismatch["tool_bindings"]["cargo"]["sha256"] = json!("0".repeat(64));
-    let bad = Declarations::parse(&bytes(&mismatch), &native(), None)
-        .unwrap()
-        .unwrap();
+    let replacement = root.join("replacement");
+    fs::write(&replacement, b"replacement").unwrap();
+    environment.insert("TEST_REPLACE".into(), replacement.into_os_string());
     assert!(
-        bad.select(&root, &rustup, "1.95.0", &configured, &environment)
+        select(&environment)
             .unwrap_err()
-            .contains("identity mismatch")
-    );
-
-    config["tool_bindings"]["cargo"]["path"] = json!("retired/cargo");
-    config["tool_bindings"]["rustc"]["path"] = json!("retired/rustc");
-    for name in ["cargo", "rustc"] {
-        config["tool_bindings"][name]["allow_relocation"] = json!(true);
-    }
-    let retired = BTreeMap::from([
-        ("cargo".into(), "retired/cargo".into()),
-        ("rustc".into(), "retired/rustc".into()),
-    ]);
-    let relocatable = Declarations::parse(&bytes(&config), &native(), None)
-        .unwrap()
-        .unwrap();
-    assert!(
-        relocatable
-            .select(&root, &rustup, "1.95.0", &retired, &environment)
-            .is_ok()
-    );
-    config["tool_bindings"]["cargo"]["allow_relocation"] = json!(false);
-    let fixed = Declarations::parse(&bytes(&config), &native(), None)
-        .unwrap()
-        .unwrap();
-    assert!(
-        fixed
-            .select(&root, &rustup, "1.95.0", &retired, &environment)
-            .unwrap_err()
-            .contains("relocation")
+            .contains("changed during version probe")
     );
 }
 

@@ -159,7 +159,6 @@ pub fn validate_fixed_execution(
 pub struct Producer {
     pub profile: Profile,
     config: String,
-    declarations: Declarations,
     registrations: BTreeMap<String, String>,
     methods: BTreeMap<String, Method>,
 }
@@ -177,7 +176,7 @@ impl Producer {
         declared(&profile.projects, b".chrono-harness/")?;
         declared(&profile.tool_bindings_registry, b".chrono-harness/ci/")?;
         let registry = input(&profile.tool_bindings_registry)?;
-        let declarations = Declarations::parse(&raw, native, Some(&registry))?
+        Declarations::parse(&raw, native, Some(&registry))?
             .ok_or("original producer requires executable bindings")?;
         let projects = input(&profile.projects)?;
         let mut registered = methods(&projects)?;
@@ -214,7 +213,6 @@ impl Producer {
         Ok(Self {
             profile,
             config: config.into(),
-            declarations,
             registrations,
             methods: selected,
         })
@@ -257,7 +255,6 @@ impl Producer {
         if report.registrations != self.registrations {
             return Err("original producer registrations differ".into());
         }
-        let bindings = &self.declarations.tools;
         let executables: Vec<Executable> = serde_json::from_value(
             report
                 .executables
@@ -270,29 +267,14 @@ impl Producer {
         }
         let mut selected = BTreeMap::new();
         let mut versions = BTreeMap::new();
-        for ((name, binding), actual) in [("cargo", &bindings.cargo), ("rustc", &bindings.rustc)]
-            .into_iter()
-            .zip(&executables)
-        {
-            let expected = Executable {
-                path: binding
-                    .path
-                    .as_ref()
-                    .map(|path| root.join(path))
-                    .unwrap_or_default()
-                    .to_str()
-                    .ok_or("non UTF-8 declared producer executable")?
-                    .into(),
-                sha256: binding.sha256.clone(),
-                version: binding.version.clone(),
-            };
+        for (name, actual) in ["cargo", "rustc"].into_iter().zip(&executables) {
             if !Path::new(&actual.path).is_absolute()
-                || !policy::selected_matches(actual, &expected, binding.allow_relocation)
+                || !policy::valid_sha256(actual.sha256.as_bytes())
             {
                 return Err(format!("original producer {name} binding differs"));
             }
             selected.insert(name, actual);
-            versions.insert(name.to_owned(), binding.version.clone());
+            versions.insert(name.to_owned(), actual.version.clone());
         }
         let selection = report
             .selection

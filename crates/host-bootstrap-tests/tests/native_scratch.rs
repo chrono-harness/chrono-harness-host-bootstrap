@@ -314,8 +314,10 @@ fn nested_maintenance_uses_the_parent_lock_and_rejects_a_missing_descriptor() {
             Ok(())
         });
     }
-    let output = child.output().unwrap();
-    assert!(output.status.success(), "{:?}", output.stderr);
+    // A concurrent child waiting for this lock can inherit a pipe writer
+    // during spawn. Wait for our child's exit without waiting for pipe EOF.
+    let status = child.status().unwrap();
+    assert!(status.success(), "{status}");
     assert!(matches!(
         File::open("/").unwrap().try_lock(),
         Err(std::fs::TryLockError::WouldBlock)
