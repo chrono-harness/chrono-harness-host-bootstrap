@@ -1793,3 +1793,66 @@ fn query_writer_panic_and_failed_child_preserve_protocol_priority() {
     assert_eq!(output_bytes(false, vec![1], vec![0xff]), Err(vec![0xff]));
     assert_eq!(output_bytes(true, vec![1], vec![0xff]), Ok(vec![1]));
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn shared_originals_never_overwrite_a_conflict_or_a_read_error() {
+    use chrono_host_bootstrap::shared::{Checkout, checkout, observed_original, retain_original};
+    let missing = observed_original::<&[u8], _>(Err((true, 2)));
+    assert_eq!(retain_original(missing, b"new", || Err(17)), Err(17));
+    let denied = observed_original::<&[u8], _>(Err((false, 13)));
+    assert_eq!(retain_original(denied, b"new", || panic!()), Err(13));
+    for (bytes, same) in [(&b"old"[..], false), (&b"new"[..], true)] {
+        assert_eq!(
+            retain_original::<u8, _>(Ok(Some(bytes)), b"new", || panic!()),
+            Ok(same)
+        );
+    }
+    assert!(matches!(
+        checkout::<u8, _>(false, || panic!()),
+        Checkout::Linked
+    ));
+    for (dirty, error) in [(None, false), (Some(true), false), (Some(false), true)] {
+        assert!(matches!(
+            checkout(true, || (7, dirty, error)),
+            Checkout::Unclean(7, _, _)
+        ));
+    }
+    assert!(matches!(
+        checkout(true, || (9, Some(false), false)),
+        Checkout::Clean(9)
+    ));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn owner_inputs_keep_original_precedence_and_only_guard_state_or_named_reads() {
+    use chrono_host_bootstrap::profile::{
+        RegisteredBytes, guarded_input, inputs, registered_bytes,
+    };
+    assert_eq!(
+        inputs("c", "p", "s", "r", Some("u")),
+        ["c", "p", "s", "r", "u"]
+    );
+    assert_eq!(inputs("c", "p", "s", "r", None), ["c", "p", "s", "r"]);
+    assert!(matches!(
+        registered_bytes("c", "c", "c", "c"),
+        RegisteredBytes::Config
+    ));
+    assert!(matches!(
+        registered_bytes("p", "c", "p", "p"),
+        RegisteredBytes::Projects
+    ));
+    assert!(matches!(
+        registered_bytes("r", "c", "p", "r"),
+        RegisteredBytes::Registry
+    ));
+    assert!(matches!(
+        registered_bytes("s", "c", "p", "r"),
+        RegisteredBytes::Read
+    ));
+    assert!(!guarded_input(false, false));
+    assert!(guarded_input(false, true));
+    assert!(guarded_input(true, false));
+    assert!(guarded_input(true, true));
+}
