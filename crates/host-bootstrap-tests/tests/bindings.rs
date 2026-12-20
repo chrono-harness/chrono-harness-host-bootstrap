@@ -873,3 +873,139 @@ fn rotating_stage_recovery_and_qualification_recheck_all_observations() {
     );
     assert_eq!(first_difference(&["a", "b"], |_| true), None);
 }
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn upgrade_keeps_the_first_failure_and_requires_current_adoption() {
+    use chrono_host_bootstrap::lifecycle::*;
+    assert!(upgrade_ready(None, false).is_err());
+    assert!(upgrade_ready(Some(false), true).is_err());
+    assert!(upgrade_ready(Some(false), false).is_ok());
+    assert_eq!(
+        upgrade_path(Err::<Option<u8>, _>(1), |_| panic!(), || panic!()),
+        Err(1)
+    );
+    assert_eq!(upgrade_path(Ok(Some(2)), |n| Err(n), || panic!()), Err(2));
+    assert_eq!(
+        upgrade_path(Ok(None::<u8>), |_| panic!(), || Err(3)),
+        Err(3)
+    );
+    assert_eq!(current_report(true, false, || panic!()), Ok::<_, u8>(false));
+    assert_eq!(current_report(true, true, || Err(4)), Err(4));
+    assert_eq!(
+        owner_transaction(|| Err(1), || panic!(), |_: u8| panic!(), || panic!()),
+        Err(1)
+    );
+    assert_eq!(
+        owner_transaction(|| Ok(()), || Err(2), |_: u8| panic!(), || panic!()),
+        Err(2)
+    );
+    assert_eq!(
+        owner_transaction(|| Ok(()), || Ok(3), |stage| Err(stage), || panic!()),
+        Err(3)
+    );
+    assert_eq!(
+        owner_transaction(|| Ok(()), || Ok(3), |_| Ok(()), || Err(4)),
+        Err(4)
+    );
+    let calls = std::cell::RefCell::new(Vec::new());
+    owner_transaction(
+        || {
+            calls.borrow_mut().push(1);
+            Ok(())
+        },
+        || {
+            calls.borrow_mut().push(2);
+            Ok(3)
+        },
+        |stage| {
+            calls.borrow_mut().push(stage);
+            Ok(())
+        },
+        || {
+            calls.borrow_mut().push(4);
+            Ok::<_, u8>(())
+        },
+    )
+    .unwrap();
+    assert_eq!(calls.into_inner(), [1, 2, 3, 4]);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn existing_owner_and_diagnostics_preserve_failure_status() {
+    use chrono_host_bootstrap::{construction::BuildFailure, lifecycle::*};
+    assert_eq!(
+        gate_marker(Some(false), false, false, || panic!(), || 1),
+        Err(1)
+    );
+    assert_eq!(
+        gate_marker(Some(true), false, true, || Err(2), || panic!()),
+        Err(2)
+    );
+    assert_eq!(
+        gate_marker(Some(true), false, false, || panic!(), || 1),
+        Ok(false)
+    );
+    assert_eq!(gate_marker(None, true, true, || panic!(), || 1), Ok(true));
+    assert!(!launch_owner(true, || true, || false, true, || panic!()).unwrap());
+    assert!(launch_owner(false, || panic!(), || panic!(), true, || panic!()).unwrap());
+    let fail = || BuildFailure {
+        message: "first".into(),
+        exit_code: Some(52),
+    };
+    assert_eq!(
+        launch_owner(true, || false, || panic!(), true, || Err(fail()))
+            .unwrap_err()
+            .exit_code,
+        Some(52)
+    );
+    assert_eq!(
+        wrapper_outcome(Err::<(), _>(fail()), false, Some(1), || panic!())
+            .unwrap_err()
+            .exit_code,
+        Some(52)
+    );
+    assert_eq!(
+        wrapper_outcome(Ok(()), false, Some(2), || "wrapper".into())
+            .unwrap_err()
+            .exit_code,
+        Some(2)
+    );
+    finish_attempt(Ok(()), Ok(()), || panic!()).unwrap();
+    assert_eq!(
+        finish_attempt(Err(fail()), Ok(()), || None)
+            .unwrap_err()
+            .message,
+        "first"
+    );
+    let both = finish_attempt(Err(fail()), Err("finish".into()), || {
+        Some("diagnostic".into())
+    })
+    .unwrap_err();
+    assert_eq!(both.message, "first; owner attempt retention: finish");
+    assert_eq!(both.exit_code, Some(52));
+    assert_eq!(
+        finish_attempt(Err(fail()), Ok(()), || Some("diagnostic".into()))
+            .unwrap_err()
+            .message,
+        "first; owner attempt retention: diagnostic"
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn deployment_needs_adoption_and_preserves_query_errors() {
+    use chrono_host_bootstrap::lifecycle::*;
+    assert!(current_adoption(Ok(Some(1))).is_ok());
+    assert!(current_adoption(Ok(None::<u8>)).is_err());
+    assert_eq!(
+        current_adoption::<u8>(Err("query".into())),
+        Err("query".into())
+    );
+    assert_eq!(
+        lifecycle_status(false, false, || "not used".into()),
+        Err("not used".into())
+    );
+    assert!(lifecycle_status(false, true, || panic!()).is_ok());
+    assert!(lifecycle_status(true, false, || panic!()).is_ok());
+}

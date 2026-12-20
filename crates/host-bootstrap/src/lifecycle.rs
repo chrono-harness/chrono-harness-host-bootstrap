@@ -10,6 +10,175 @@ use super::{artifact_identity::equal_text, construction::BuildFailure};
 use crate::verified_bindings::artifact_identity::equal_text;
 
 verus! {
+pub fn lifecycle_status<F:FnOnce()->String>(used:bool,failed:bool,describe:F) -> (out:Result<(),String>)
+    requires describe.requires(()),
+    ensures if used || failed {out==Ok(())} else {out.is_err() && describe.ensures((),out->Err_0)},
+{
+    if !used && !failed {return Err(describe());}
+    Ok(())
+}
+
+pub fn current_adoption<T>(observed:Result<Option<T>,String>) -> (out:Result<(),String>)
+    ensures match observed {
+        Err(e)=>out==Err(e),Ok(Some(_))=>out==Ok(()),
+        Ok(None)=>out.is_err() && out->Err_0@=="owner deployment did not publish current adoption"@,
+    },
+{
+    match observed? {
+        Some(_)=>Ok(()),
+        None=>Err("owner deployment did not publish current adoption".to_string()),
+    }
+}
+
+
+pub fn wrapper_outcome<T,F:FnOnce()->String>(process:Result<T,BuildFailure>,success:bool,exit:Option<i32>,message:F)
+    -> (out:Result<T,BuildFailure>)
+    requires message.requires(()),
+    ensures if process.is_err() || success {out==process}
+        else {out.is_err() && out->Err_0.exit_code==exit && message.ensures((),out->Err_0.message)},
+{
+    let value=process?;
+    if !success {return Err(BuildFailure{message:message(),exit_code:exit});}
+    Ok(value)
+}
+
+pub fn launch_owner<F:FnOnce()->bool,G:FnOnce()->bool,U:FnOnce()->Result<(),BuildFailure>>(
+    coordinator:bool,git_directory:F,program_exists:G,upgrade:bool,run:U)
+    -> (out:Result<bool,BuildFailure>)
+    requires git_directory.requires(()),program_exists.requires(()),run.requires(()),
+    ensures if !coordinator {out==Ok(true)} else {
+        (git_directory.ensures((),true) && program_exists.ensures((),false) && out==Ok(false))
+        || ((git_directory.ensures((),false) || program_exists.ensures((),true)) && (
+            if !upgrade {out==Ok(true)} else {match out {
+                Ok(launch)=>launch && run.ensures((),Ok::<(),BuildFailure>(())),
+                Err(e)=>run.ensures((),Err::<(),BuildFailure>(e)),
+            }}
+        ))
+    },
+{
+    if coordinator {
+        if git_directory() && !program_exists() {return Ok(false);}
+        if upgrade {run()?;}
+    }
+    Ok(true)
+}
+
+pub fn finish_attempt<D:FnOnce()->Option<String>>(outcome:Result<(),BuildFailure>,completion:Result<(),String>,diagnostic:D)
+    -> (out:Result<(),BuildFailure>)
+    requires diagnostic.requires(()),
+    ensures completion.is_ok() && outcome.is_ok() ==> out==outcome,
+        (completion.is_err() || outcome.is_err()) ==> out.is_err() && match outcome {
+            Ok(())=>out->Err_0.exit_code.is_none() && out->Err_0.message==completion->Err_0,
+            Err(primary)=>out->Err_0.exit_code==primary.exit_code &&
+                if completion.is_err() {out->Err_0.message@==primary.message@+"; owner attempt retention: "@+completion->Err_0@}
+                else {(diagnostic.ensures((),None::<String>) && out==outcome) ||
+                    exists|e:String| #[trigger] diagnostic.ensures((),Some(e)) &&
+                        out->Err_0.message@==primary.message@+"; owner attempt retention: "@+e@},
+        },
+{
+    if outcome.is_ok() && completion.is_ok() {return outcome;}
+    let diag=diagnostic();
+    let error=match completion {
+        Err(e)=>e,
+        Ok(())=>match diag {None=>return outcome,Some(e)=>{
+            assert(diagnostic.ensures((),Some(e)));
+            e
+        }},
+    };
+    match outcome {
+        Ok(())=>Err(BuildFailure{exit_code:None,message:error}),
+        Err(mut primary)=>{
+            primary.message.push_str("; owner attempt retention: ");
+            primary.message.push_str(error.as_str());
+            Err(primary)
+        },
+    }
+}
+
+
+pub fn upgrade_path<A,E,P,C>(adopted:Result<Option<A>,E>,published:P,current:C)
+    -> (out:Result<bool,E>)
+    where P:FnOnce(A)->Result<(),E>, C:FnOnce()->Result<bool,E>,
+    requires forall|a:A| published.requires((a,)),current.requires(()),
+    ensures match adopted {
+        Err(e)=>out==Err(e),
+        Ok(None)=>current.ensures((),out),
+        Ok(Some(a))=>match out {
+            Err(e)=>published.ensures((a,),Err::<(),E>(e)),
+            Ok(reuse)=>reuse && published.ensures((a,),Ok::<(),E>(())),
+        },
+    },
+{
+    match adopted? {
+        Some(a)=>{published(a)?;Ok(true)},
+        None=>current(),
+    }
+}
+
+pub fn current_report<E,V:FnOnce()->Result<(),E>>(same_commit:bool,same_tree:bool,validate:V)
+    -> (out:Result<bool,E>)
+    requires validate.requires(()),
+    ensures if !same_commit || !same_tree {out==Ok(false)} else {match out {
+        Err(e)=>validate.ensures((),Err::<(),E>(e)),
+        Ok(reuse)=>reuse && validate.ensures((),Ok::<(),E>(())),
+    }},
+{
+    if !same_commit || !same_tree {return Ok(false);}
+    validate()?;
+    Ok(true)
+}
+
+pub fn owner_transaction<T,E,M,C,D,A>(migrate:M,construct:C,deploy:D,adopt:A)
+    -> (out:Result<(),E>)
+    where M:FnOnce()->Result<(),E>,C:FnOnce()->Result<T,E>,D:FnOnce(T)->Result<(),E>,A:FnOnce()->Result<(),E>,
+    requires migrate.requires(()),construct.requires(()),forall|t:T| deploy.requires((t,)),adopt.requires(()),
+    ensures (out.is_err() && migrate.ensures((),out))
+        || (migrate.ensures((),Ok::<(),E>(())) && (
+            (out.is_err() && construct.ensures((),Err::<T,E>(out->Err_0))) ||
+            exists|stage:T| #[trigger] construct.ensures((),Ok::<T,E>(stage)) && (
+                (out.is_err() && deploy.ensures((stage,),out)) ||
+                (deploy.ensures((stage,),Ok::<(),E>(())) && adopt.ensures((),out))
+            )
+        )),
+{
+    migrate()?;
+    let stage=construct()?;
+    assert(construct.ensures((),Ok::<T,E>(stage)));
+    deploy(stage)?;
+    adopt()
+}
+
+pub fn upgrade_ready(dirty:Option<bool>,error:bool) -> (out:Result<(),&'static str>)
+    ensures out==if dirty==Some(false) && !error {Ok(())}
+        else {Err("owner upgrade requires clean committed candidate source")},
+{
+    if dirty!=Some(false) || error {return Err("owner upgrade requires clean committed candidate source");}
+    Ok(())
+}
+
+pub fn gate_marker<E,C:FnOnce()->Result<(),E>,F:FnOnce()->E>(marker:Option<bool>,upgrade:bool,stage:bool,capabilities:C,mismatch:F)
+    -> (out:Result<bool,E>)
+    requires capabilities.requires(()),mismatch.requires(()),
+    ensures match marker {
+        None=>out==Ok(true),
+        Some(false)=>out.is_err() && mismatch.ensures((),out->Err_0),
+        Some(true)=>if upgrade || stage {match out {
+            Ok(launch)=> !launch && capabilities.ensures((),Ok::<(),E>(())),
+            Err(e)=>capabilities.ensures((),Err::<(),E>(e)),
+        }} else {out==Ok(false)},
+    },
+{
+    match marker {
+        None=>Ok(true),
+        Some(false)=>Err(mismatch()),
+        Some(true)=>{
+            if upgrade || stage {capabilities()?;}
+            Ok(false)
+        },
+    }
+}
+
+
 pub fn supported_encoding(encoding: Option<&str>) -> (allowed: bool)
     ensures allowed == match encoding {
         Some(s) => s@ == "chrono-retained-process/v1"@ || s@ == "chrono-retained-process/v2"@,
@@ -143,6 +312,7 @@ fn forward(process: &ProcessResult) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2cad32a58aaa93dc70e2acbd7daf875a0e3d726078320f34d17a920c2110759d Read the owner command status, retained streams and consumer JSON, supplying owner_original, process_outcome and wrapper_outcome.
 pub fn run_owner(
     root: &Path,
     environment: &Environment,
@@ -218,19 +388,18 @@ pub fn run_owner(
     if let Some(publication) = publication {
         publication.accept_consumer(declaration)?;
     }
-    if let Some(value) = report.get("managed_process") {
+    let process = if let Some(value) = report.get("managed_process") {
         let process = retained_process(value)?;
         forward(&process)?;
         process_outcome(process.failure.is_some(), process.exit_code, || {
             format!("bootstrap process failed: {:?}", process.failure)
-        })?;
-    }
-    if !output.status.success() {
-        return Err(BuildFailure {
-            message: format!("owner phase failed: {}", output.status),
-            exit_code: exit,
-        });
-    }
+        })
+    } else {
+        Ok(())
+    };
+    wrapper_outcome(process, output.status.success(), exit, || {
+        format!("owner phase failed: {}", output.status)
+    })?;
     Ok(report)
 }
 
@@ -244,6 +413,7 @@ struct Upgrade {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 150cf04692b41b3486d493e7e6ab6ad70b0eb05ae78f8384c94fb840e358422c Adapt Git and file observations, retention and the migrate, bootstrap and deploy-owner commands to upgrade_path, owner_transaction, current_adoption and finish_attempt.
 pub fn upgrade(
     root: &Path,
     config: &str,
@@ -269,46 +439,57 @@ pub fn upgrade(
     )?;
     profile::path(root, &declaration.stage_config, b".chrono-harness/ci/")?;
     let observed = source::observe(root, environment);
-    if observed.dirty != Some(false) || observed.error.is_some() {
-        return Err("owner upgrade requires clean committed candidate source".into());
-    }
+    upgrade_ready(observed.dirty, observed.error.is_some())?;
     let selected = profile::path(
         root,
         &profile.participation.program,
         b".chrono-harness/bin/",
     )?;
-    if let Some(adoption) = owner::adopted_owner(
-        root,
-        environment,
-        &profile.participation.program,
-        true,
-        observed.commit.as_deref(),
-    )? {
-        owner::qualified_publication(
+    if upgrade_path(
+        owner::adopted_owner(
             root,
             environment,
-            native,
-            &adoption,
             &profile.participation.program,
-            &declaration.selected_original,
-        )?;
+            true,
+            observed.commit.as_deref(),
+        ),
+        |adoption| {
+            owner::qualified_publication(
+                root,
+                environment,
+                native,
+                &adoption,
+                &profile.participation.program,
+                &declaration.selected_original,
+            )
+            .map(|_| ())
+        },
+        || {
+            let original = profile.report_destination(root)?;
+            if !original.exists() {
+                return Ok(false);
+            }
+            let raw = fs::read(original).map_err(|error| error.to_string())?;
+            let report: crate::construction::Report = decode(&raw)?;
+            let Some(identity) = report.source.as_ref() else {
+                return Ok(false);
+            };
+            current_report(
+                identity.commit == observed.commit,
+                identity.tree == observed.tree,
+                || {
+                    original::Producer::read(config, native, &|path| {
+                        profile::read(root, path, b".chrono-harness/")
+                    })?
+                    .validate(&raw, &observed, &|path| {
+                        profile::read(root, path, b".chrono-harness/state/")
+                    })
+                    .map(|_| ())
+                },
+            )
+        },
+    )? {
         return Ok(());
-    }
-    let original = profile.report_destination(root)?;
-    if original.exists() {
-        let raw = fs::read(original).map_err(|error| error.to_string())?;
-        let report: crate::construction::Report = decode(&raw)?;
-        if report.source.as_ref().is_some_and(|identity| {
-            identity.commit == observed.commit && identity.tree == observed.tree
-        }) {
-            original::Producer::read(config, native, &|path| {
-                profile::read(root, path, b".chrono-harness/")
-            })?
-            .validate(&raw, &observed, &|path| {
-                profile::read(root, path, b".chrono-harness/state/")
-            })?;
-            return Ok(());
-        }
     }
     let qualification = owner::qualified_selected_original(
         root,
@@ -391,88 +572,98 @@ pub fn upgrade(
             "--config",
             profile.participation.config.as_str(),
         ];
-        run_owner(
-            root,
-            environment,
-            &carrier,
-            &[
-                "migrate", common[0], common[1], common[2], common[3], "--path", host,
-            ],
-            &directory,
-            "migration",
-            publication.as_ref(),
-        )?;
-        let built = run_owner(
-            root,
-            environment,
-            &carrier,
-            &[
-                "bootstrap",
-                common[0],
-                common[1],
-                common[2],
-                common[3],
-                "--bootstrap-config",
-                &declaration.stage_config,
-            ],
-            &directory,
-            "construction",
-            publication.as_ref(),
-        )?;
-        let process = retained_process(&built["managed_process"])?;
-        let last = process
-            .stdout_bytes
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .next_back()
-            .ok_or("construction lacks its original stage result")?;
-        let descriptor: owner::Reference = decode(
-            last.strip_prefix(b"chrono-owner-stage-result ")
-                .ok_or("construction lacks its original stage result")?,
-        )?;
-        let qualified = owner::stage_report(
-            root,
-            environment,
-            native,
-            &descriptor.path,
-            Some(&descriptor.sha256),
-            None,
-            None,
-        )?;
-        let staged = profile::path(root, &qualified.stage.staged.path, owner::STAGES.as_bytes())?;
-        run_owner(
-            root,
-            environment,
-            &staged,
-            &[
-                "deploy-owner",
-                common[0],
-                common[1],
-                common[2],
-                common[3],
-                "--bootstrap-config",
-                &declaration.stage_config,
-                "--stage-result",
-                &descriptor.path,
-                "--stage-sha256",
-                &descriptor.sha256,
-            ],
-            &directory,
-            "deployment",
-            publication.as_ref(),
-        )?;
-        if owner::adopted_owner(
-            root,
-            environment,
-            &profile.participation.program,
-            true,
-            observed.commit.as_deref(),
-        )?
-        .is_none()
-        {
-            return Err("owner deployment did not publish current adoption".into());
-        }
-        Ok(())
+        owner_transaction(
+            || {
+                run_owner(
+                    root,
+                    environment,
+                    &carrier,
+                    &[
+                        "migrate", common[0], common[1], common[2], common[3], "--path", host,
+                    ],
+                    &directory,
+                    "migration",
+                    publication.as_ref(),
+                )
+                .map(|_| ())
+            },
+            || {
+                let built = run_owner(
+                    root,
+                    environment,
+                    &carrier,
+                    &[
+                        "bootstrap",
+                        common[0],
+                        common[1],
+                        common[2],
+                        common[3],
+                        "--bootstrap-config",
+                        &declaration.stage_config,
+                    ],
+                    &directory,
+                    "construction",
+                    publication.as_ref(),
+                )?;
+                let process = retained_process(&built["managed_process"])?;
+                let last = process
+                    .stdout_bytes
+                    .split(|byte| *byte == b'\n')
+                    .filter(|line| !line.is_empty())
+                    .next_back()
+                    .ok_or("construction lacks its original stage result")?;
+                let descriptor: owner::Reference = decode(
+                    last.strip_prefix(b"chrono-owner-stage-result ")
+                        .ok_or("construction lacks its original stage result")?,
+                )?;
+                let qualified = owner::stage_report(
+                    root,
+                    environment,
+                    native,
+                    &descriptor.path,
+                    Some(&descriptor.sha256),
+                    None,
+                    None,
+                )?;
+                let staged =
+                    profile::path(root, &qualified.stage.staged.path, owner::STAGES.as_bytes())?;
+                Ok((staged, descriptor))
+            },
+            |(staged, descriptor)| {
+                run_owner(
+                    root,
+                    environment,
+                    &staged,
+                    &[
+                        "deploy-owner",
+                        common[0],
+                        common[1],
+                        common[2],
+                        common[3],
+                        "--bootstrap-config",
+                        &declaration.stage_config,
+                        "--stage-result",
+                        &descriptor.path,
+                        "--stage-sha256",
+                        &descriptor.sha256,
+                    ],
+                    &directory,
+                    "deployment",
+                    publication.as_ref(),
+                )
+                .map(|_| ())
+            },
+            || {
+                current_adoption(owner::adopted_owner(
+                    root,
+                    environment,
+                    &profile.participation.program,
+                    true,
+                    observed.commit.as_deref(),
+                ))?;
+                Ok(())
+            },
+        )
     })();
     if let Some(publication) = publication {
         let completion = publication.complete(serde_json::json!({
@@ -480,28 +671,14 @@ pub fn upgrade(
             "error":outcome.as_ref().err().map(|error| &error.message),
             "exit_code":outcome.as_ref().err().and_then(|error| error.exit_code),
         }));
-        let diagnostic = if outcome.is_err() || completion.is_err() {
-            scope.diagnostic(relative)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = completion.and(diagnostic) {
-            return Err(BuildFailure {
-                message: match &outcome {
-                    Ok(()) => error,
-                    Err(primary) => {
-                        format!("{}; owner attempt retention: {error}", primary.message)
-                    }
-                },
-                exit_code: outcome.as_ref().err().and_then(|error| error.exit_code),
-            });
-        }
+        return finish_attempt(outcome, completion, || scope.diagnostic(relative).err());
     }
     outcome
 }
 
 /// 返回 true 表示实际生命周期子进程已经完成本次 bootstrap。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fc3e57ae06f34be54dc694ae4f170beca645f74589258b8f87926d2b150b86e5 Read native markers, coordinator and program paths, dispatch the owner with gate_marker and launch_owner and pass wrapper and process observations to lifecycle_status and wrapper_outcome.
 pub fn participate(
     root: &Path,
     config: &str,
@@ -509,13 +686,15 @@ pub fn participate(
     native: &NativePlatform,
     environment: &Environment,
 ) -> Result<bool, BuildFailure> {
-    if let Some(marker) = environment.get(OsStr::new("CHRONO_WORKTREE_BOOTSTRAP")) {
-        if Path::new(marker) != root {
-            return Err("bootstrap participation root mismatch".into());
-        }
-        if profile.owner_upgrade.is_some() || profile.owner_stage.is_some() {
-            owner::require_capabilities(root, environment)?;
-        }
+    if !gate_marker(
+        environment
+            .get(OsStr::new("CHRONO_WORKTREE_BOOTSTRAP"))
+            .map(|marker| Path::new(marker) == root),
+        profile.owner_upgrade.is_some(),
+        profile.owner_stage.is_some(),
+        || owner::require_capabilities(root, environment),
+        || "bootstrap participation root mismatch".to_string(),
+    )? {
         return Ok(false);
     }
     let anchor = owner::coordinator_root(root, profile, environment)?;
@@ -539,11 +718,14 @@ pub fn participate(
                 b".chrono-harness/bin/",
             )?
         };
-    if anchor == root && root.join(".git").is_dir() && !program.exists() {
+    if !launch_owner(
+        anchor == root,
+        || root.join(".git").is_dir(),
+        || program.exists(),
+        profile.owner_upgrade.is_some(),
+        || upgrade(root, config, profile, native, environment),
+    )? {
         return Ok(false);
-    }
-    if anchor == root && profile.owner_upgrade.is_some() {
-        upgrade(root, config, profile, native, environment)?;
     }
     let output = bindings::command(
         root,
@@ -583,14 +765,18 @@ pub fn participate(
             )
             .display()
     );
-    if report["status"] != "used" && report["managed_command_failed"] != true {
-        return Err(format!("bootstrap lifecycle failed: {}", report["error"]).into());
-    }
-    process_outcome(process.failure.is_some(), process.exit_code, || {
-        format!("bootstrap process failed: {:?}", process.failure)
-    })?;
-    if !output.status.success() {
-        return Err("bootstrap lifecycle wrapper failed".into());
-    }
+    lifecycle_status(
+        report["status"] == "used",
+        report["managed_command_failed"] == true,
+        || format!("bootstrap lifecycle failed: {}", report["error"]),
+    )?;
+    wrapper_outcome(
+        process_outcome(process.failure.is_some(), process.exit_code, || {
+            format!("bootstrap process failed: {:?}", process.failure)
+        }),
+        output.status.success(),
+        None,
+        || "bootstrap lifecycle wrapper failed".to_string(),
+    )?;
     Ok(true)
 }
