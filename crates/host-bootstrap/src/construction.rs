@@ -18,6 +18,7 @@ pub struct BuildFailure {
     pub message: String,
     pub exit_code: Option<i32>,
 }
+#[cfg(verus_keep_ghost)]
 impl vstd::std_specs::convert::FromSpecImpl<String> for BuildFailure {
     open spec fn obeys_from_spec() -> bool { true }
     open spec fn from_spec(message: String) -> Self {
