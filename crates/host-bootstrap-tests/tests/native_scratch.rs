@@ -406,3 +406,66 @@ fn huge_legacy_cutoff_requires_a_directory_and_successful_git_snapshot() {
             .ends_with("OverflowError: int too large to convert to float\n")
     );
 }
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scratch_disposal_requires_a_lease_and_keeps_the_marker_until_contents_are_gone() {
+    use chrono_host_bootstrap::native_scratch::*;
+    assert_eq!(
+        dispose_owned::<(), u8, _, _, _>(Ok(None), || panic!(), || panic!(), || panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        dispose_owned(Ok(Some(1)), || Err(7), || panic!(), || panic!()),
+        Err(7)
+    );
+    assert_eq!(
+        dispose_owned(Ok(Some(1)), || Ok(()), || Err(8), || panic!()),
+        Err(8)
+    );
+    assert_eq!(
+        dispose_owned(Ok(Some(1)), || Ok(()), || Ok(()), || Err(9)),
+        Err(9)
+    );
+    assert_eq!(
+        dispose_owned::<_, u8, _, _, _>(Ok(Some(1)), || Ok(()), || Ok(()), || Ok(())),
+        Ok(true)
+    );
+    assert_eq!(remove_entry(false, || panic!(), || Err(2)), Err(2));
+    assert_eq!(
+        entry_time::<u64, u8, _>(false, false, || panic!()),
+        Ok(None)
+    );
+    assert_eq!(entry_time::<u64, u8, _>(true, true, || panic!()), Ok(None));
+    assert_eq!(entry_time::<u64, u8, _>(true, false, || Err(6)), Err(6));
+    assert_eq!(
+        component_root(|s| s == ".chrono-harness/native-check"),
+        Some(".chrono-harness/native-check")
+    );
+    assert_eq!(component_root(|_| false), None);
+    assert_eq!(visit(false, false, true, false, false), Visit::Reject);
+    assert_eq!(visit(true, true, true, false, false), Visit::Reject);
+    assert_eq!(visit(true, false, false, false, true), Visit::Leaf);
+    assert_eq!(visit(true, false, true, false, false), Visit::Descend);
+    assert_eq!(visit(true, false, false, false, false), Visit::Reject);
+    assert_eq!(open_component(Err((true, 1)), || Ok(6)), Ok(6));
+    assert_eq!(
+        open_component::<u8, _, _>(Err((false, 2)), || panic!()),
+        Err(2)
+    );
+    assert_eq!(
+        prepare_owned(Ok(()), || Ok(2), || Err::<(), _>(8), |_, _, _| panic!()),
+        Err(8)
+    );
+    assert_eq!(
+        prepare_owned(
+            Ok(()),
+            || Ok(2),
+            || Ok(3),
+            |t, p, s| {
+                assert_eq!((*t, *p, s), (2, 3, 86400));
+                Err(19)
+            }
+        ),
+        Err(19)
+    );
+}

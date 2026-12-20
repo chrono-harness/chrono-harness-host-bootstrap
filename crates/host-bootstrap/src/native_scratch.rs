@@ -7,6 +7,106 @@ use crate::verified_bindings::native_policy;
 use vstd::prelude::*;
 
 verus! {
+#[derive(Debug,PartialEq,Eq)]
+pub enum Visit { Reject, Descend, Leaf }
+
+pub fn visit(same_device:bool,git:bool,directory:bool,file:bool,link:bool) -> (step:Visit)
+    ensures (step is Reject)==(!same_device || git || (!directory && !file && !link)),
+        (step is Descend)==(same_device && !git && directory),
+        (step is Leaf)==(same_device && !git && !directory && (file || link)),
+{
+    if !same_device || git { Visit::Reject }
+    else if directory { Visit::Descend }
+    else if file || link { Visit::Leaf } else { Visit::Reject }
+}
+
+pub fn entry_time<T,E,F:FnOnce()->Result<T,E>>(same:bool,git:bool,read:F) -> (out:Result<Option<T>,E>)
+    requires read.requires(()),
+    ensures match out {
+        Ok(None)=>!same || git,
+        Ok(Some(t))=>same && !git && read.ensures((),Ok::<T,E>(t)),
+        Err(e)=>same && !git && read.ensures((),Err::<T,E>(e)),
+    },
+{
+    if !same || git { return Ok(None); }
+    Ok(Some(read()?))
+}
+
+pub fn component_root<F:Fn(&'static str)->bool>(matches:F) -> (root:Option<&'static str>)
+    requires forall|name:&'static str| matches.requires((name,)),
+    ensures match root {
+        Some(path)=>matches.ensures((path,),true) && (path@==".chrono-harness/state/native-check"@
+            || (path@==".chrono-harness/native-check"@ && matches.ensures((".chrono-harness/state/native-check",),false))),
+        None=>matches.ensures((".chrono-harness/state/native-check",),false) &&
+            matches.ensures((".chrono-harness/native-check",),false),
+    },
+{
+    let state=".chrono-harness/state/native-check";
+    let private=".chrono-harness/native-check";
+    if matches(state) { Some(state) } else if matches(private) { Some(private) } else { None }
+}
+
+pub fn open_component<T,E,F:FnOnce()->Result<T,E>>(creation:Result<(),(bool,E)>,open:F)
+    -> (out:Result<T,E>)
+    requires open.requires(()),
+    ensures match creation { Err((false,e))=>out==Err(e),_=>open.ensures((),out) },
+{
+    if let Err((false,e))=creation { return Err(e); }
+    open()
+}
+
+pub fn remove_entry<E,D:FnOnce()->Result<(),E>,F:FnOnce()->Result<(),E>>(
+    directory:bool,tree:D,file:F) -> (out:Result<(),E>)
+    requires tree.requires(()),file.requires(()),
+    ensures directory ==> tree.ensures((),out), !directory ==> file.ensures((),out),
+{
+    if directory { tree() } else { file() }
+}
+
+/// Keep the lease alive until the owner marker and the empty directory are removed.
+pub fn dispose_owned<L,E,C,M,D>(lease:Result<Option<L>,E>,contents:C,marker:M,directory:D)
+    -> (out:Result<bool,E>)
+    where C:FnOnce()->Result<(),E>,M:FnOnce()->Result<(),E>,D:FnOnce()->Result<(),E>,
+    requires contents.requires(()),marker.requires(()),directory.requires(()),
+    ensures match lease {
+        Err(e)=>out==Err(e),
+        Ok(None)=>out==Ok(false),
+        Ok(Some(_))=> (out.is_err() && contents.ensures((),Err::<(),E>(out->Err_0)))
+            || (contents.ensures((),Ok::<(),E>(())) && (
+                (out.is_err() && marker.ensures((),Err::<(),E>(out->Err_0))) ||
+                (marker.ensures((),Ok::<(),E>(())) && match out {
+                    Err(e)=>directory.ensures((),Err::<(),E>(e)),
+                    Ok(removed)=>removed && directory.ensures((),Ok::<(),E>(())),
+                }))),
+    },
+{
+    let Some(_exclusive)=lease? else { return Ok(false); };
+    contents()?;
+    marker()?;
+    directory()?;
+    Ok(true)
+}
+
+pub fn prepare_owned<M,T,P,E,B,G,S>(lock:Result<M,E>,business:B,git:G,sweep:S) -> (out:Result<T,E>)
+    where B:FnOnce()->Result<T,E>,G:FnOnce()->Result<P,E>,S:FnOnce(&T,&P,u64)->Result<usize,E>,
+    requires business.requires(()),git.requires(()),forall|t:&T,p:&P| sweep.requires((t,p,86400u64)),
+    ensures match lock {
+        Err(e)=>out==Err(e),
+        Ok(_)=> (out.is_err() && business.ensures((),Err::<T,E>(out->Err_0))) ||
+            exists|held:T| #[trigger] business.ensures((),Ok::<T,E>(held)) &&
+                ((out.is_err() && git.ensures((),Err::<P,E>(out->Err_0))) ||
+                exists|protected:P,r:Result<usize,E>| git.ensures((),Ok::<P,E>(protected)) &&
+                    #[trigger] sweep.ensures((&held,&protected,86400u64),r) &&
+                    out==match r {Ok(_)=>Ok(held),Err(e)=>Err(e)}),
+    },
+{
+    let _machine=lock?;
+    let held=business()?;
+    let protected=git()?;
+    sweep(&held,&protected,86400)?;
+    Ok(held)
+}
+
 pub fn maintain_checked<T,E,D,S>(seconds: u64, invalid: E, directory: D, sweep: S)
     -> (out: Result<usize,E>)
     where D: FnOnce() -> Result<Option<T>,E>, S: FnOnce(T,u64) -> Result<usize,E>,
@@ -274,6 +374,7 @@ fn maintenance_lock() -> io::Result<File> {
 /// Caller holds the producer's exclusive lease. Keep one iterator per level,
 /// never follow links or take custody of a nested checkout or another volume.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1f95a30e2de481cc7cd760cb17d5b6d921ce268967bef234e79c69436cc4a9dd Feed Unix volume, .git name, entry metadata and filesystem timestamps to entry_time and visit while walking open directory iterators.
 fn idle_seconds(path: &Path) -> std::io::Result<Option<u64>> {
     use std::os::unix::fs::MetadataExt;
     let root = fs::symlink_metadata(path)?;
@@ -289,18 +390,19 @@ fn idle_seconds(path: &Path) -> std::io::Result<Option<u64>> {
         };
         let entry = entry?;
         let meta = entry.metadata()?;
-        if meta.dev() != root.dev()
-            || entry
+        let same = meta.dev() == root.dev();
+        let git = same
+            && entry
                 .file_name()
-                .eq_ignore_ascii_case(std::ffi::OsStr::new(".git"))
-        {
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(".git"));
+        let Some(modified) = entry_time(same, git, || meta.modified())? else {
             return Ok(None);
-        }
-        latest = latest.max(meta.modified()?);
-        if meta.is_dir() {
-            pending.push(fs::read_dir(entry.path())?);
-        } else if !meta.is_file() && !meta.is_symlink() {
-            return Ok(None);
+        };
+        latest = latest.max(modified);
+        match visit(same, git, meta.is_dir(), meta.is_file(), meta.is_symlink()) {
+            Visit::Reject => return Ok(None),
+            Visit::Descend => pending.push(fs::read_dir(entry.path())?),
+            Visit::Leaf => (),
         }
     }
     Ok(latest.elapsed().ok().map(|age| age.as_secs()))
@@ -316,17 +418,17 @@ fn physical_directory(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary da3e4d2d342e6b09569530c344b00a8b26966d2441e211bbbfd917e6eb9727c2 Create and open physical path components through open_component and take the directory lock.
 fn directory(root: &Path, business: &str, create: bool) -> io::Result<(PathBuf, File)> {
     let mut path = root.to_owned();
     for component in Path::new(business).components() {
         path.push(component);
-        if create {
-            match fs::create_dir(&path) {
-                Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
-                _ => {}
-            }
-        }
-        physical_directory(&path)?;
+        let creation = if create {
+            fs::create_dir(&path).map_err(|e| (e.kind() == ErrorKind::AlreadyExists, e))
+        } else {
+            Ok(())
+        };
+        open_component(creation, || physical_directory(&path))?;
     }
     let gate = physical_directory(&path)?;
     gate.lock()?;
@@ -656,28 +758,33 @@ fn disposable(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 85f199bd52e0d0977f4ccb7781a64e88e88b485a50d65d77727c4f724d94043a Supply the exclusive lease and filesystem removals to dispose_owned and remove_entry, omitting the ownership marker from content enumeration.
 fn dispose(path: &Path, protected: &HashSet<OsString>, age: Option<Duration>) -> io::Result<bool> {
-    let Some(_exclusive) = disposable(path, protected, age)? else {
-        return Ok(false);
-    };
-    let marker = path.join(OWNER);
-    // Remove the ownership marker last so an interrupted sweep can resume.
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_name() == OWNER {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    if marker.exists() {
-        fs::remove_file(marker)?;
-    }
-    fs::remove_dir(path)?;
-    Ok(true)
+    dispose_owned(
+        disposable(path, protected, age),
+        || {
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                if entry.file_name() == OWNER {
+                    continue;
+                }
+                remove_entry(
+                    entry.file_type()?.is_dir(),
+                    || fs::remove_dir_all(entry.path()),
+                    || fs::remove_file(entry.path()),
+                )?;
+            }
+            Ok(())
+        },
+        || {
+            let marker = path.join(OWNER);
+            if marker.exists() {
+                fs::remove_file(marker)?;
+            }
+            Ok(())
+        },
+        || fs::remove_dir(path),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -690,14 +797,10 @@ pub(crate) struct ComponentScratch {
 
 #[cfg(not(verus_keep_ghost))]
 impl ComponentScratch {
+    // verus-boundary 240f8246d47df964eb8608a15be6b365af7d6f8d89a5b9bde1725f30120d195d Match the native relative path via component_root and open its existing physical directory prefix.
     pub(crate) fn location(root: &Path, relative: &Path) -> io::Result<&'static str> {
-        let business = [
-            ".chrono-harness/state/native-check",
-            ".chrono-harness/native-check",
-        ]
-        .into_iter()
-        .find(|s| relative.as_os_str() == OsStr::new(s))
-        .ok_or_else(|| io::Error::other("unexpected native directory root"))?;
+        let business = component_root(|name| relative.as_os_str() == OsStr::new(name))
+            .ok_or_else(|| io::Error::other("unexpected native directory root"))?;
         let mut path = root.to_owned();
         for part in relative {
             path.push(part);
@@ -710,11 +813,14 @@ impl ComponentScratch {
         Ok(business)
     }
 
+    // verus-boundary 7c85d0ba046fb2b002b32ed846b120abe77db40ce5bf8a650a931bf5a75953ab Bind the maintenance lock, business directory, Git inputs and marked sweep to prepare_owned.
     pub(crate) fn prepare(root: &Path, business: &str) -> io::Result<File> {
-        let _machine = maintenance_lock()?;
-        let (path, gate) = directory(root, business, false)?;
-        let protected = tracked(root, OsStr::new("git"), business)?;
-        sweep_marked(&path, &protected, 86400)?;
+        let (_, gate) = prepare_owned(
+            maintenance_lock(),
+            || directory(root, business, false),
+            || tracked(root, OsStr::new("git"), business),
+            |(path, _), protected, seconds| sweep_marked(path, protected, seconds),
+        )?;
         Ok(gate)
     }
 
