@@ -5,9 +5,11 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::{artifact_identity::equal_text, construction::BuildFailure};
+use super::{
+    artifact_identity::equal_text, bootstrap_uses_local_owner, construction::BuildFailure,
+};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_bindings::artifact_identity::equal_text;
+use crate::verified_bindings::{artifact_identity::equal_text, bootstrap_uses_local_owner};
 
 verus! {
 pub fn lifecycle_status<F:FnOnce()->String>(used:bool,failed:bool,describe:F) -> (out:Result<(),String>)
@@ -15,6 +17,103 @@ pub fn lifecycle_status<F:FnOnce()->String>(used:bool,failed:bool,describe:F) ->
     ensures if used || failed {out==Ok(())} else {out.is_err() && describe.ensures((),out->Err_0)},
 {
     if !used && !failed {return Err(describe());}
+    Ok(())
+}
+
+pub fn decode_retained<T,F: FnOnce() -> Result<T,String>>(encoding: Option<&str>, decode: F)
+    -> (out: Result<T,String>)
+    requires decode.requires(()),
+    ensures if encoding.is_some() && (encoding->Some_0@ == "chrono-retained-process/v1"@
+        || encoding->Some_0@ == "chrono-retained-process/v2"@) { decode.ensures((),out) }
+        else { out.is_err() && out->Err_0@ == "unsupported lifecycle process encoding"@ },
+{
+    if !supported_encoding(encoding) {
+        return Err("unsupported lifecycle process encoding".to_string());
+    }
+    decode()
+}
+
+pub fn owner_program<T,E,F: FnOnce() -> Result<T,E>>(
+    primary: bool, local: T, probe: Result<(),(bool,E)>, coordinator: F,
+) -> (out: Result<T,E>)
+    requires coordinator.requires(()),
+    ensures match probe {
+        Err((false,e)) => out == Err(e),
+        Err((true,_)) => if primary { out == Ok(local) } else { coordinator.ensures((),out) },
+        Ok(()) => out == Ok(local),
+    },
+{
+    let present = match probe {
+        Ok(()) => true,
+        Err((true,_)) => false,
+        Err((false,error)) => return Err(error),
+    };
+    if bootstrap_uses_local_owner(primary, present) { Ok(local) } else { coordinator() }
+}
+
+pub fn owner_participation<F: FnOnce() -> Result<bool,BuildFailure>>(
+    enabled: Result<bool,BuildFailure>, execute: F,
+) -> (out: Result<bool,BuildFailure>)
+    requires execute.requires(()),
+    ensures if enabled == Ok(true) { execute.ensures((),out) } else { out == enabled },
+{
+    if !enabled? { return Ok(false); }
+    execute()
+}
+
+pub fn managed_result<T, F: FnOnce(T) -> Result<(),BuildFailure>>(
+    managed: Option<T>, observe: F,
+) -> (out: Result<(),BuildFailure>)
+    requires forall|t:T| observe.requires((t,)),
+    ensures match managed {
+        None => out == Ok(()),
+        Some(t) => observe.ensures((t,),out),
+    },
+{
+    match managed { None => Ok(()), Some(process) => observe(process) }
+}
+
+pub fn phase_report<T,E,F: FnOnce() -> Result<(),String>,D: FnOnce(E) -> String>(
+    decoded: Result<T,E>, exit: Option<i32>, forward: F, detail: D,
+) -> (out: Result<T,BuildFailure>)
+    requires forward.requires(()), forall|e:E| detail.requires((e,)),
+    ensures match decoded {
+        Ok(report) => out == Ok(report),
+        Err(e) => out.is_err() && (
+            (out->Err_0.exit_code == None && forward.ensures((),Err::<(),String>(out->Err_0.message))) ||
+            (forward.ensures((),Ok::<(),String>(())) &&
+                out->Err_0.exit_code == (if exit == Some(0i32) { None } else { exit })
+                && detail.ensures((e,),out->Err_0.message))
+        ),
+    },
+{
+    match decoded {
+        Ok(report) => Ok(report),
+        Err(error) => {
+            forward()?;
+            let code = if exit == Some(0) { None } else { exit };
+            Err(BuildFailure { message: detail(error), exit_code: code })
+        }
+    }
+}
+
+pub fn record_consumer<P,W,A>(valid: bool, publication: Option<P>, write: W, accept: A)
+    -> (out: Result<(),String>)
+    where W: FnOnce() -> Result<(),String>, A: FnOnce(P) -> Result<(),String>,
+    requires write.requires(()), forall|p:P| accept.requires((p,)),
+    ensures if !valid {
+        out.is_err() && out->Err_0@ == "owner phase report consumer differs from the original"@
+    } else {
+        (out.is_err() && write.ensures((),out)) ||
+        (write.ensures((),Ok::<(),String>(())) && match publication {
+            None => out == Ok(()),
+            Some(p) => accept.ensures((p,),out),
+        })
+    },
+{
+    if !valid { return Err("owner phase report consumer differs from the original".to_string()); }
+    write()?;
+    if let Some(p) = publication { accept(p)?; }
     Ok(())
 }
 
@@ -294,12 +393,11 @@ fn write_attempt(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6123b851003f7be15e171272d635b95bdb7139101364bf3e9086b59169e8656a Read the JSON encoding for supported_encoding before calling the runner decoder.
+// verus-boundary 38e170ca575aa67bca093844b66b98c53922a113b1d6b3a5ecc9a8e7b5402bcf Pass the JSON encoding and stream decoder to decode_retained.
 fn retained_process(value: &Value) -> Result<ProcessResult, String> {
-    if !supported_encoding(value["encoding"].as_str()) {
-        return Err("unsupported lifecycle process encoding".into());
-    }
-    crate::codec::expanded_process(value)
+    decode_retained(value["encoding"].as_str(), || {
+        crate::codec::expanded_process(value)
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -312,7 +410,7 @@ fn forward(process: &ProcessResult) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2cad32a58aaa93dc70e2acbd7daf875a0e3d726078320f34d17a920c2110759d Read the owner command status, retained streams and consumer JSON, supplying owner_original, process_outcome and wrapper_outcome.
+// verus-boundary 7188bd3c1c0b6b9aadba778e3b4ce0f48c997d542db564972c107370babe9004 Bind command output, retention writes and JSON consumer fields to phase_report, record_consumer, managed_result and wrapper_outcome.
 pub fn run_owner(
     root: &Path,
     environment: &Environment,
@@ -354,49 +452,47 @@ pub fn run_owner(
     std::io::stderr()
         .write_all(&output.stderr)
         .map_err(|error| error.to_string())?;
-    let report = match json(&output.stdout) {
-        Ok(report) => report,
-        Err(error) => {
+    let report = phase_report(
+        json(&output.stdout),
+        exit,
+        || {
             std::io::stdout()
                 .write_all(&output.stdout)
-                .map_err(|error| error.to_string())?;
-            return Err(BuildFailure {
-                message: format!("owner phase has no original JSON report: {error}"),
-                exit_code: exit.filter(|code| *code != 0),
-            });
-        }
-    };
+                .map_err(|error| error.to_string())
+        },
+        |error| format!("owner phase has no original JSON report: {error}"),
+    )?;
     let declaration = &report["report_consumer"];
     let originals = declaration["originals"]
         .as_array()
         .ok_or("owner phase report consumer originals are missing")?;
-    if !owner_original(
+    let valid = owner_original(
         declaration["schema"].as_str(),
         declaration["consumer"].as_str(),
         &consumer,
         report["report_path"].as_str(),
         originals.len(),
         originals.first().and_then(|entry| entry["path"].as_str()),
-    ) {
-        return Err("owner phase report consumer differs from the original".into());
-    }
-    write_attempt(
+    );
+    record_consumer(
+        valid,
         publication,
-        &directory.join(format!("{name}-consumer.json")),
-        &serde_json::to_vec(declaration).map_err(|error| error.to_string())?,
+        || {
+            write_attempt(
+                publication,
+                &directory.join(format!("{name}-consumer.json")),
+                &serde_json::to_vec(declaration).map_err(|error| error.to_string())?,
+            )
+        },
+        |active| active.accept_consumer(declaration),
     )?;
-    if let Some(publication) = publication {
-        publication.accept_consumer(declaration)?;
-    }
-    let process = if let Some(value) = report.get("managed_process") {
+    let process = managed_result(report.get("managed_process"), |value| {
         let process = retained_process(value)?;
         forward(&process)?;
         process_outcome(process.failure.is_some(), process.exit_code, || {
             format!("bootstrap process failed: {:?}", process.failure)
         })
-    } else {
-        Ok(())
-    };
+    });
     wrapper_outcome(process, output.status.success(), exit, || {
         format!("owner phase failed: {}", output.status)
     })?;
@@ -678,7 +774,7 @@ pub fn upgrade(
 
 /// 返回 true 表示实际生命周期子进程已经完成本次 bootstrap。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fc3e57ae06f34be54dc694ae4f170beca645f74589258b8f87926d2b150b86e5 Read native markers, coordinator and program paths, dispatch the owner with gate_marker and launch_owner and pass wrapper and process observations to lifecycle_status and wrapper_outcome.
+// verus-boundary 2e48bd5a8272f9154fca59d2cfc1df0018498970ca7ba6e89b16aa6239cc1b6d Supply native Git, owner path and child observations to gate_marker, owner_program, launch_owner and owner_participation.
 pub fn participate(
     root: &Path,
     config: &str,
@@ -686,7 +782,7 @@ pub fn participate(
     native: &NativePlatform,
     environment: &Environment,
 ) -> Result<bool, BuildFailure> {
-    if !gate_marker(
+    let enabled = gate_marker(
         environment
             .get(OsStr::new("CHRONO_WORKTREE_BOOTSTRAP"))
             .map(|marker| Path::new(marker) == root),
@@ -694,89 +790,88 @@ pub fn participate(
         profile.owner_stage.is_some(),
         || owner::require_capabilities(root, environment),
         || "bootstrap participation root mismatch".to_string(),
-    )? {
-        return Ok(false);
-    }
-    let anchor = owner::coordinator_root(root, profile, environment)?;
-    let local = profile::path(
-        root,
-        &profile.participation.program,
-        b".chrono-harness/bin/",
-    )?;
-    let local_present = match fs::symlink_metadata(&local) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.to_string().into()),
-    };
-    let program =
-        if crate::verified_bindings::bootstrap_uses_local_owner(anchor == root, local_present) {
-            local
-        } else {
+    )
+    .map_err(BuildFailure::from);
+    owner_participation(enabled, || {
+        let anchor = owner::coordinator_root(root, profile, environment)?;
+        let local = profile::path(
+            root,
+            &profile.participation.program,
+            b".chrono-harness/bin/",
+        )?;
+        let probe = fs::symlink_metadata(&local).map(|_| ()).map_err(|error| {
+            (
+                error.kind() == std::io::ErrorKind::NotFound,
+                error.to_string(),
+            )
+        });
+        let program = owner_program(anchor == root, local, probe, || {
             profile::path(
                 &anchor,
                 &profile.participation.program,
                 b".chrono-harness/bin/",
-            )?
-        };
-    if !launch_owner(
-        anchor == root,
-        || root.join(".git").is_dir(),
-        || program.exists(),
-        profile.owner_upgrade.is_some(),
-        || upgrade(root, config, profile, native, environment),
-    )? {
-        return Ok(false);
-    }
-    let output = bindings::command(
-        root,
-        &program,
-        &[
-            "bootstrap",
-            "--host-root",
-            root.to_str().ok_or("non UTF-8 host root")?,
-            "--config",
-            &profile.participation.config,
-            "--bootstrap-config",
-            config,
-        ],
-        environment,
-    )?
-    .output()
-    .map_err(|error| error.to_string())?;
-    let report = json(&output.stdout).map_err(|error| {
-        format!(
-            "bootstrap ownership refused: {error}: {} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    })?;
-    let process = retained_process(&report["managed_process"])?;
-    forward(&process)?;
-    std::io::stderr()
-        .write_all(&output.stderr)
-        .map_err(|error| error.to_string())?;
-    eprintln!(
-        "bootstrap ownership original report: {}",
-        anchor
-            .join(
-                report["report_path"]
-                    .as_str()
-                    .ok_or("bootstrap ownership original path is missing")?
             )
-            .display()
-    );
-    lifecycle_status(
-        report["status"] == "used",
-        report["managed_command_failed"] == true,
-        || format!("bootstrap lifecycle failed: {}", report["error"]),
-    )?;
-    wrapper_outcome(
-        process_outcome(process.failure.is_some(), process.exit_code, || {
-            format!("bootstrap process failed: {:?}", process.failure)
-        }),
-        output.status.success(),
-        None,
-        || "bootstrap lifecycle wrapper failed".to_string(),
-    )?;
-    Ok(true)
+        })?;
+        let launch = launch_owner(
+            anchor == root,
+            || root.join(".git").is_dir(),
+            || program.exists(),
+            profile.owner_upgrade.is_some(),
+            || upgrade(root, config, profile, native, environment),
+        );
+        owner_participation(launch, || {
+            let output = bindings::command(
+                root,
+                &program,
+                &[
+                    "bootstrap",
+                    "--host-root",
+                    root.to_str().ok_or("non UTF-8 host root")?,
+                    "--config",
+                    &profile.participation.config,
+                    "--bootstrap-config",
+                    config,
+                ],
+                environment,
+            )?
+            .output()
+            .map_err(|error| error.to_string())?;
+            let report = json(&output.stdout).map_err(|error| {
+                format!(
+                    "bootstrap ownership refused: {error}: {} {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })?;
+            let process = retained_process(&report["managed_process"])?;
+            forward(&process)?;
+            std::io::stderr()
+                .write_all(&output.stderr)
+                .map_err(|error| error.to_string())?;
+            eprintln!(
+                "bootstrap ownership original report: {}",
+                anchor
+                    .join(
+                        report["report_path"]
+                            .as_str()
+                            .ok_or("bootstrap ownership original path is missing")?
+                    )
+                    .display()
+            );
+            lifecycle_status(
+                report["status"] == "used",
+                report["managed_command_failed"] == true,
+                || format!("bootstrap lifecycle failed: {}", report["error"]),
+            )?;
+            wrapper_outcome(
+                process_outcome(process.failure.is_some(), process.exit_code, || {
+                    format!("bootstrap process failed: {:?}", process.failure)
+                }),
+                output.status.success(),
+                None,
+                || "bootstrap lifecycle wrapper failed".to_string(),
+            )?;
+            Ok(true)
+        })
+    })
 }

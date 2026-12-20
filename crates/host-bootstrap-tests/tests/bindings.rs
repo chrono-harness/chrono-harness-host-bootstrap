@@ -1654,6 +1654,110 @@ fn native_cargo_output_needs_one_matching_metadata_path() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn owner_selection_never_falls_back_after_a_read_error() {
+    use chrono_host_bootstrap::lifecycle::*;
+    assert_eq!(
+        owner_program(false, 1, Err((false, 5)), || panic!()),
+        Err(5)
+    );
+    assert_eq!(owner_program(false, 1, Err((true, 5)), || Ok(2)), Ok(2));
+    assert_eq!(owner_program(true, 1, Err((true, 5)), || panic!()), Ok(1));
+    assert_eq!(
+        owner_program(false, 1, Ok::<_, (bool, u8)>(()), || panic!()),
+        Ok(1)
+    );
+    assert!(!owner_participation(Ok(false), || panic!()).unwrap());
+    assert!(owner_participation(Ok(true), || Ok(true)).unwrap());
+    assert_eq!(
+        owner_participation(Err("refused".into()), || panic!())
+            .unwrap_err()
+            .message,
+        "refused"
+    );
+    assert!(decode_retained::<(), _>(Some("unknown"), || panic!()).is_err());
+    assert_eq!(
+        decode_retained(Some("chrono-retained-process/v1"), || Ok(8)),
+        Ok(8)
+    );
+    assert_eq!(
+        decode_retained::<(), _>(Some("chrono-retained-process/v2"), || Err("wire".into())),
+        Err("wire".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn owner_report_preserves_write_and_child_failures() {
+    use chrono_host_bootstrap::lifecycle::*;
+    for exit in [None, Some(0), Some(19)] {
+        let failure =
+            phase_report::<(), _, _, _>(Err("json"), exit, || Ok(()), String::from).unwrap_err();
+        assert_eq!(failure.exit_code, exit.filter(|v| *v != 0));
+        assert_eq!(failure.message, "json");
+    }
+    let failure =
+        phase_report::<(), _, _, _>(Err("json"), Some(19), || Err("write".into()), |_| panic!())
+            .unwrap_err();
+    assert_eq!(failure.message, "write");
+    assert_eq!(failure.exit_code, None);
+    assert_eq!(
+        phase_report(Ok::<_, u8>(5), None, || panic!(), |_| panic!()).unwrap(),
+        5
+    );
+    assert!(record_consumer(false, Some(3), || panic!(), |_| panic!()).is_err());
+    assert_eq!(
+        record_consumer(true, Some(3), || Err("write".into()), |_| panic!()),
+        Err("write".into())
+    );
+    assert_eq!(
+        record_consumer(true, None::<u8>, || Ok(()), |_| panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        record_consumer(true, Some(3), || Ok(()), |n| Err(n.to_string())),
+        Err("3".into())
+    );
+    managed_result(None::<u8>, |_| panic!()).unwrap();
+    assert_eq!(
+        managed_result(Some("child"), |m| Err(m.into()))
+            .unwrap_err()
+            .message,
+        "child"
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn cargo_paths_and_packages_preserve_order_and_reject_unbound_outputs() {
+    use chrono_host_bootstrap::{cargo_proofs::*, proved_build::*};
+    let mut args = vec!["build".into()];
+    append_packages(&mut args, &["a".into(), "b".into()]);
+    assert_eq!(args, ["build", "--package", "a", "--package", "b"]);
+    assert_eq!(
+        path_component(true, false, 7, |_| (2, false), |_| panic!()),
+        Err("compiler source path escapes its root")
+    );
+    assert_eq!(
+        path_component(true, false, 7, |_| (2, true), |_| panic!()),
+        Ok(2)
+    );
+    assert_eq!(
+        path_component(false, true, 7, |_| panic!(), |_| panic!()),
+        Ok(7)
+    );
+    assert_eq!(
+        path_component(false, false, 7, |_| panic!(), |n| n + 1),
+        Ok(8)
+    );
+    assert_eq!(preserve_original(Err((true, 1)), || panic!()), Ok(()));
+    assert_eq!(preserve_original(Err((false, 1)), || panic!()), Err(1));
+    assert_eq!(preserve_original(Ok(()), || Err(7)), Err(7));
+    assert!(required_library(None::<u8>).is_err());
+    assert_eq!(required_library(Some(9)), Ok(9));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn owner_binding_rejects_changes_during_hashing() {
     use chrono_host_bootstrap::owner::bind_observation;
     let first = (12, 10, 3);

@@ -78,6 +78,53 @@ pub fn proof_target(kinds:&Vec<String>,types:&Vec<String>) -> (out:Result<bool,(
     Ok(true)
 }
 
+pub fn path_component<T,P,A>(parent: bool, current: bool, path: T, pop: P, append: A)
+    -> (out: Result<T,&'static str>)
+    where P: FnOnce(T) -> (T,bool), A: FnOnce(T) -> T,
+    requires pop.requires((path,)), append.requires((path,)),
+    ensures if parent {
+        (exists|rest:T| #[trigger] pop.ensures((path,),(rest,false))
+            && out == Err("compiler source path escapes its root")) ||
+        (out.is_ok() && pop.ensures((path,),(out->Ok_0,true)))
+    } else if current { out == Ok(path) }
+    else { out.is_ok() && append.ensures((path,),out->Ok_0) },
+{
+    if parent {
+        let (rest, removed) = pop(path);
+        checked_parent(removed)?;
+        Ok(rest)
+    } else if current { Ok(path) }
+    else { Ok(append(path)) }
+}
+
+pub fn append_packages(argv: &mut Vec<String>, packages: &[String])
+    ensures final(argv).len() == old(argv).len() + 2*packages.len(),
+        final(argv)@.take(old(argv).len() as int) == old(argv)@,
+        forall|i:int| 0 <= i < packages.len() ==>
+            (#[trigger] final(argv)@[old(argv).len()+2*i])@ == "--package"@
+            && final(argv)@[old(argv).len()+2*i+1]@ == packages@[i]@,
+{
+    let ghost initial = argv@;
+    assert(initial.take(initial.len() as int) =~= initial);
+    let mut i = 0;
+    while i < packages.len()
+        invariant i <= packages.len(), initial == old(argv)@,
+            argv.len() == initial.len() + 2*i, argv@.take(initial.len() as int) == initial,
+            forall|j:int| 0 <= j < i ==>
+                (#[trigger] argv@[initial.len()+2*j])@ == "--package"@
+                && argv@[initial.len()+2*j+1]@ == packages@[j]@,
+        decreases packages.len()-i,
+    {
+        let ghost before = argv@;
+        argv.push("--package".to_string());
+        argv.push(packages[i].as_str().to_string());
+        assert(argv@.take(initial.len() as int) =~= before.take(initial.len() as int));
+        assert(argv@[initial.len()+2*i]@ == "--package"@);
+        assert(argv@[initial.len()+2*i+1]@ == packages@[i as int]@);
+        i += 1;
+    }
+}
+
 pub fn checked_parent(popped:bool)->(out:Result<(),&'static str>)
     ensures out==if popped {Ok(())} else {Err("compiler source path escapes its root")},
 {
@@ -484,7 +531,7 @@ impl Build {
         })
     }
 
-    // verus-boundary f124d700dfead7775ae839f4f4484060ea80c2205374ba2bb46ac9cd66f1a62b Supply BTreeSet cardinality to package_selection and encode the strict serial Cargo invocation with native paths.
+    // verus-boundary f6f10cba74b865c608f3dd80d7efd9708d65384e70109960f80990b9ba13ac3d Supply distinct package count, manifest and native target directory to package_selection and append_packages.
     fn method(&self, packages: &[String]) -> Result<Method, String> {
         package_selection(packages, packages.iter().collect::<BTreeSet<_>>().len())?;
         let mut argv = vec![
@@ -495,9 +542,7 @@ impl Build {
             "--manifest-path".into(),
             self.manifest.clone(),
         ];
-        for p in packages {
-            argv.extend(["--package".into(), p.clone()]);
-        }
+        append_packages(&mut argv, packages);
         argv.extend([
             "--target-dir".into(),
             self.directory
@@ -918,19 +963,25 @@ struct ArtifactIdentity {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f07a9ac6394c28432aa0407d2503781954474da9c558bdee7ac6ee62109a0403 Use native path components and pass each parent pop to checked_parent.
+// verus-boundary 7350334eeb80a7a3c5ab91145f278c78d5eae5e04e1984a1d5c5aa1e90eef53d Enumerate OS path components and delegate skip, append and checked parent selection to path_component.
 fn lexical(path: &Path) -> Result<PathBuf, String> {
-    let mut result = PathBuf::new();
-    for part in path.components() {
-        match part {
-            std::path::Component::ParentDir => {
-                checked_parent(result.pop())?;
-            }
-            std::path::Component::CurDir => {}
-            component => result.push(component),
-        }
-    }
-    Ok(result)
+    use std::path::Component;
+    path.components().try_fold(PathBuf::new(), |path, part| {
+        path_component(
+            part == Component::ParentDir,
+            part == Component::CurDir,
+            path,
+            |mut path| {
+                let removed = path.pop();
+                (path, removed)
+            },
+            |mut path| {
+                path.push(part);
+                path
+            },
+        )
+        .map_err(str::to_owned)
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]

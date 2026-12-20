@@ -225,6 +225,59 @@ pub fn open_component<T,E,F:FnOnce()->Result<T,E>>(creation:Result<(),(bool,E)>,
     open()
 }
 
+pub fn optional_path<T,E>(observed: Result<T,(bool,E)>) -> (out: Result<Option<T>,E>)
+    ensures out == match observed {
+        Err((true,_)) => Ok(None),
+        Err((false,e)) => Err(e),
+        Ok(t) => Ok(Some(t)),
+    },
+{
+    match observed {
+        Err((true,_)) => Ok(None),
+        Err((false,e)) => Err(e),
+        Ok(t) => Ok(Some(t)),
+    }
+}
+
+pub fn ensure_component<T,E,C,F>(create: bool, make: C, open: F) -> (out: Result<T,E>)
+    where C: FnOnce() -> Result<(),(bool,E)>, F: FnOnce() -> Result<T,E>,
+    requires make.requires(()), open.requires(()),
+    ensures if !create { open.ensures((),out) } else {
+        exists|created:Result<(),(bool,E)>| #[trigger] make.ensures((),created) &&
+            match created { Err((false,e)) => out == Err(e), _ => open.ensures((),out) }
+    },
+{
+    let creation = if create { make() } else { Ok(()) };
+    open_component(creation, open)
+}
+
+pub fn cleanup_existing<T,E,G,D>(present: bool, git: G, dispose: D) -> (out: Result<(),E>)
+    where G: FnOnce() -> Result<T,E>, D: FnOnce(T) -> Result<bool,E>,
+    requires git.requires(()), forall|paths:T| dispose.requires((paths,)),
+    ensures if !present { out == Ok(()) } else {
+        (out.is_err() && git.ensures((),Err::<T,E>(out->Err_0))) ||
+        (exists|paths:T| #[trigger] git.ensures((),Ok::<T,E>(paths)) &&
+            match out {
+                Err(e) => dispose.ensures((paths,),Err::<bool,E>(e)),
+                Ok(()) => exists|removed:bool| #[trigger] dispose.ensures((paths,),Ok::<bool,E>(removed)),
+            })
+    },
+{
+    if present { dispose(git()?)?; }
+    Ok(())
+}
+
+pub fn check_tracked_name<T,E,F: FnOnce() -> E>(empty: bool, first: Option<T>, invalid: F)
+    -> (out: Result<Option<T>,E>)
+    requires invalid.requires(()),
+    ensures if empty { out == Ok(None) }
+        else if first.is_none() { out.is_err() && invalid.ensures((),out->Err_0) }
+        else { out == Ok(first) },
+{
+    if empty { return Ok(None); }
+    Ok(Some(tracked_entry(first,invalid)?))
+}
+
 pub fn remove_entry<E,D:FnOnce()->Result<(),E>,F:FnOnce()->Result<(),E>>(
     directory:bool,tree:D,file:F) -> (out:Result<(),E>)
     requires tree.requires(()),file.requires(()),
@@ -436,6 +489,41 @@ pub fn allocation_suffix(s: &[u8]) -> (valid: bool)
         i += 1;
     }
     true
+}
+
+pub fn allocation_name(name: Option<&[u8]>, prefix: &[u8]) -> (valid: bool)
+    ensures valid == (name.is_some() && name->Some_0.len() == prefix.len() + 16
+        && name->Some_0@.take(prefix.len() as int) == prefix@
+        && forall|i:int| prefix.len() <= i < name->Some_0.len() ==> suffix_char(name->Some_0@[i])),
+{
+    let Some(s) = name else { return false; };
+    let n = prefix.len();
+    if s.len() < n || s.len() - n != 16 { return false; }
+    let mut k = 0;
+    while k < n
+        invariant k <= n == prefix.len(), s.len() == n + 16, name == Some(s),
+            forall|j:int| 0 <= j < k ==> s@[j] == prefix@[j],
+        decreases n-k,
+    {
+        if s[k] != prefix[k] {
+            assert(s@.take(n as int)[k as int] != prefix@[k as int]);
+            assert(s@.take(n as int) != prefix@);
+            return false;
+        }
+        k += 1;
+    }
+    assert(s@.take(n as int) =~= prefix@);
+    let tail = vstd::slice::slice_subrange(s,n,s.len());
+    let accepted = allocation_suffix(tail);
+    proof { if accepted {
+        assert forall|i:int| n <= i < s.len() implies suffix_char(s@[i]) by {
+            assert(tail@[i-n] == s@[i]);
+        }
+    } else {
+        let i = choose|i:int| 0 <= i < tail.len() && !suffix_char(tail@[i]);
+        assert(tail@[i] == s@[i+n]);
+    } }
+    accepted
 }
 
 pub fn marker_check<E,R,M>(metadata: Result<Option<(bool,u64)>,E>, read: R, missing: M)
@@ -742,17 +830,16 @@ fn physical_directory(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary da3e4d2d342e6b09569530c344b00a8b26966d2441e211bbbfd917e6eb9727c2 Create and open physical path components through open_component and take the directory lock.
+// verus-boundary ecc0170a9e375893ecbcd24fda904ad48b49c6a7a3071233492f81571dfe46f6 Enumerate OS path components for ensure_component and hold the directory gate.
 fn directory(root: &Path, business: &str, create: bool) -> io::Result<(PathBuf, File)> {
     let mut path = root.to_owned();
     for component in Path::new(business).components() {
         path.push(component);
-        let creation = if create {
-            fs::create_dir(&path).map_err(|e| (e.kind() == ErrorKind::AlreadyExists, e))
-        } else {
-            Ok(())
-        };
-        open_component(creation, || physical_directory(&path))?;
+        ensure_component(
+            create,
+            || fs::create_dir(&path).map_err(|e| (e.kind() == ErrorKind::AlreadyExists, e)),
+            || physical_directory(&path),
+        )?;
     }
     let gate = physical_directory(&path)?;
     gate.lock()?;
@@ -766,7 +853,7 @@ fn identity(metadata: &fs::Metadata) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 909b1ebba68555a53625778491efd30c4891c50f4b14468af7a06f2ec3b18c2d Run git ls-files and supply its status and NUL-separated path components to tracked_entry before inserting protected names.
+// verus-boundary a97ac6ece42bd7406498c5a1d733a81c7ad344fc0a05432f93cf0bd009466ef1 Supply Git status and NUL-separated native path components to tracked_entry and check_tracked_name.
 fn tracked(root: &Path, git: &OsStr, business: &str) -> io::Result<HashSet<OsString>> {
     let out = Command::new(git)
         .current_dir(root)
@@ -787,16 +874,16 @@ fn tracked(root: &Path, git: &OsStr, business: &str) -> io::Result<HashSet<OsStr
         ))
     })?;
     let mut protected = HashSet::new();
-    for entry in stdout.split(|c| *c == 0).filter(|s| !s.is_empty()) {
+    for entry in stdout.split(|c| *c == 0) {
         let path = Path::new(OsStr::from_bytes(entry));
         let name = path
             .strip_prefix(business)
             .ok()
             .and_then(|p| p.components().next());
-        let name = tracked_entry(name, || {
+        let name = check_tracked_name(entry.is_empty(), name, || {
             io::Error::other("unexpected tracked path in native check directory")
         })?;
-        protected.insert(name.as_os_str().to_owned());
+        protected.extend(name.map(|part| part.as_os_str().to_owned()));
     }
     Ok(protected)
 }
@@ -949,7 +1036,7 @@ pub fn maintain_legacy(
 /// None denotes a positive Python integer too large to compute a float cutoff.
 /// The legacy entry reaches that conversion only after acquiring the gate and Git inputs.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3c2fcde0a4277a54944bd14a367717c9c448ea8949da4e32aa5dafbc84eb333c Bind filesystem, Git and lock observations to allow_maintenance, sweep_result and sweep_count and write removed paths to the caller.
+// verus-boundary b18f2542eac6fe8c36c7ea6c4acc111ba4928fb83840b5b32ec30fc2697afbcc Bind filesystem, lock and Git observations to optional_path and allow_maintenance, then report legacy sweep results.
 fn sweep_legacy(
     root: &Path,
     seconds: Option<u64>,
@@ -960,10 +1047,10 @@ fn sweep_legacy(
         seconds,
         io::Error::other("retention must be positive"),
         maintenance_lock,
-        || match directory(root, BUSINESS, false) {
-            Ok(value) => Ok(Some(value)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        || {
+            optional_path(
+                directory(root, BUSINESS, false).map_err(|e| (e.kind() == ErrorKind::NotFound, e)),
+            )
         },
         || tracked(root, git, BUSINESS),
     )?;
@@ -1002,12 +1089,9 @@ fn sweep_legacy(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ecb5a6c7401bc8cd9d14712a41ef97ad4d712d5acded882fe97aabe7df29b343 Extract the native filename and allocator prefix before checking allocation_suffix.
+// verus-boundary af76302ae0dde862cc567ce3bffa5f62d12aa22b121fe2cc0085a857e7022ffc Supply raw OS filename bytes and the tempfile prefix to allocation_name.
 fn generated_name(path: &Path) -> bool {
-    path.file_name()
-        .and_then(OsStr::to_str)
-        .and_then(|s| s.strip_prefix(PREFIX))
-        .is_some_and(|s| allocation_suffix(s.as_bytes()))
+    allocation_name(path.file_name().map(OsStr::as_bytes), PREFIX.as_bytes())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1120,17 +1204,19 @@ pub(crate) struct ComponentScratch {
 
 #[cfg(not(verus_keep_ghost))]
 impl ComponentScratch {
-    // verus-boundary 240f8246d47df964eb8608a15be6b365af7d6f8d89a5b9bde1725f30120d195d Match the native relative path via component_root and open its existing physical directory prefix.
+    // verus-boundary 3ed939783cf0a94f3ccbb56f9131803a3e8b3b97ca3809808e2dc54f8d08188f Pass native path components and NotFound observations to component_root and optional_path.
     pub(crate) fn location(root: &Path, relative: &Path) -> io::Result<&'static str> {
         let business = component_root(|name| relative.as_os_str() == OsStr::new(name))
             .ok_or_else(|| io::Error::other("unexpected native directory root"))?;
         let mut path = root.to_owned();
         for part in relative {
             path.push(part);
-            match physical_directory(&path) {
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => break,
-                Err(e) => return Err(e),
+            if optional_path(
+                physical_directory(&path).map_err(|e| (e.kind() == ErrorKind::NotFound, e)),
+            )?
+            .is_none()
+            {
+                break;
             }
         }
         Ok(business)
@@ -1228,7 +1314,7 @@ pub fn record_failure(
 /// Run the host's native program with its private scratch path in CHRONO_NATIVE_SCRATCH.
 /// The child inherits the shared lock even if its bootstrap parent is interrupted.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary dc75967a5ee339ba747598793df16682783d6ea169bf282e9a5337fe2df1a16b Create the native child with an inherited lease and pass its Unix status and cleanup operations to after_child.
+// verus-boundary 17ce70c8ca58d919e2c1f1614ca589ad69a40de497199f894a792055ee867d9d Pass inherited child descriptor and command status to after_child and Git observations to cleanup_existing.
 pub fn run(root: &Path, program: &OsStr, args: &[OsString], git: &OsStr) -> io::Result<u8> {
     let (business, gate) = directory(root, BUSINESS, true)?;
     let scratch = tempfile::Builder::new()
@@ -1270,28 +1356,29 @@ pub fn run(root: &Path, program: &OsStr, args: &[OsString], git: &OsStr) -> io::
         |lease| {
             drop(lease);
             gate.lock()?;
-            if scratch.exists() {
-                dispose(&scratch, &tracked(root, git, BUSINESS)?, None)?;
-            }
-            Ok(())
+            cleanup_existing(
+                scratch.exists(),
+                || tracked(root, git, BUSINESS),
+                |protected| dispose(&scratch, &protected, None),
+            )
         },
     )
 }
 
 /// Sweep this host's dedicated native build area from the host's periodic maintenance.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2dfae44b9bc395022bf99f33fd64f9186678702a336396c52d526764af2f7aff Supply the OS maintenance lock, directory lookup and Git-protected sweep to maintain_checked.
+// verus-boundary a0b9ea5613ffd3e893d8d16588e5ebed0261d107fe80da8a24e7b421eadd8a02 Supply machine and business locks, directory lookup and Git membership to optional_path and maintain_checked.
 pub fn maintain(root: &Path, seconds: u64, git: &OsStr) -> io::Result<usize> {
     maintain_checked(
         seconds,
         io::Error::other("retention must be positive"),
         || {
             let machine = maintenance_lock()?;
-            match directory(root, BUSINESS, false) {
-                Ok((business, gate)) => Ok(Some((machine, business, gate))),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e),
-            }
+            optional_path(
+                directory(root, BUSINESS, false)
+                    .map(|(business, gate)| (machine, business, gate))
+                    .map_err(|e| (e.kind() == ErrorKind::NotFound, e)),
+            )
         },
         |(_machine, business, _gate), seconds| {
             let tracked = tracked(root, git, BUSINESS)?;

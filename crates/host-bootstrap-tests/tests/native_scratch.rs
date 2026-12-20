@@ -408,6 +408,49 @@ fn huge_legacy_cutoff_requires_a_directory_and_successful_git_snapshot() {
 }
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn scratch_creation_and_cleanup_require_successful_observations() {
+    use chrono_host_bootstrap::native_scratch::*;
+    assert_eq!(optional_path::<u8, _>(Err((true, 3))), Ok(None));
+    assert_eq!(optional_path::<u8, _>(Err((false, 3))), Err(3));
+    assert_eq!(optional_path::<_, u8>(Ok(7)), Ok(Some(7)));
+    assert_eq!(
+        ensure_component::<_, u8, _, _>(false, || panic!(), || Ok(8)),
+        Ok(8)
+    );
+    assert_eq!(
+        ensure_component::<u8, _, _, _>(true, || Err((false, 1)), || panic!()),
+        Err(1)
+    );
+    assert_eq!(ensure_component(true, || Err((true, 1)), || Ok(8)), Ok(8));
+    assert_eq!(
+        cleanup_existing::<(), u8, _, _>(false, || panic!(), |_| panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        cleanup_existing(true, || Err::<(), _>(4), |_| panic!()),
+        Err(4)
+    );
+    assert_eq!(cleanup_existing(true, || Ok(5), |n| Err(n)), Err(5));
+    assert_eq!(
+        cleanup_existing(true, || Ok::<_, u8>(5), |_| Ok(false)),
+        Ok(())
+    );
+    assert_eq!(check_tracked_name(true, None::<u8>, || 1), Ok(None));
+    assert_eq!(check_tracked_name(false, None::<u8>, || 1), Err(1));
+    assert_eq!(check_tracked_name(false, Some(4), || 1), Ok(Some(4)));
+    assert!(allocation_name(Some(b"check-0123456789abcdef"), b"check-"));
+    for name in [
+        None,
+        Some(&b"wrong-0123456789abcdef"[..]),
+        Some(b"check-0123456789abcde!"),
+        Some(b"check-0123456789abcde"),
+    ] {
+        assert!(!allocation_name(name, b"check-"));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn payload_removal_never_targets_the_owner_marker() {
     use chrono_host_bootstrap::native_scratch::*;
     let marker = ".chrono-native-owner";

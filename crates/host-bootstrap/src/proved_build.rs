@@ -121,14 +121,15 @@ fn identity(path: &Path) -> Result<Identity, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f501ca6bb134f03c5d4a9572bc1bb7292ac2cd5453645481b560df0ec96c700d Map NotFound separately from metadata errors and supply the bounded file copy to preserve.
+// verus-boundary 6b4880029d55c6be96370986e3a1a89093709d32fd7ef7d63a50743b28d2a44f Pass symlink_metadata and bounded filesystem copy to preserve_original.
 fn preserve_if_present(source: &Path, destination: &Path) -> Result<(), String> {
-    let present = match fs::symlink_metadata(source) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.to_string()),
-        Ok(_) => Ok(true),
-    };
-    preserve(present, || {
+    let probe = fs::symlink_metadata(source).map(|_| ()).map_err(|error| {
+        (
+            error.kind() == std::io::ErrorKind::NotFound,
+            error.to_string(),
+        )
+    });
+    preserve_original(probe, || {
         fs::write(destination, bounded(source)?).map_err(|e| e.to_string())
     })
 }
@@ -177,20 +178,19 @@ fn selected(artifact: &Artifact, manifest: &Path, source: &Path, name: &str, kin
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fbd5a1550d4d3e6d0fa76aafbde8c508268bf3b77faab7df9179a8e49f0d47ba Resolve the native target directory and convert compiler_library_paths results to UTF-8 paths.
+// verus-boundary fcb80ff211b9def9f039b7d6326450d36ce2ea183c3b5377ba795a04a05587d4 Supply registered paths and reported filenames to compiler_library_paths and required_library before OS path conversion.
 fn library_paths(
     root: &Path,
     config: &Config,
     artifact: &Artifact,
 ) -> Result<(PathBuf, Vec<PathBuf>), String> {
     let directory = profile::path(root, &config.target, b"")?.join("debug/deps");
-    let paths = cargo::compiler_library_paths(
+    let paths = required_library(cargo::compiler_library_paths(
         directory.as_os_str().as_encoded_bytes(),
         config.library.target.as_bytes(),
         &artifact.filenames,
         artifact.executable.is_some(),
-    )
-    .ok_or("E_VERUS_BUILD: compiler library filenames do not match the registered target")?;
+    ))?;
     let path = |bytes: &[u8]| -> Result<PathBuf, String> {
         Ok(PathBuf::from(
             std::str::from_utf8(bytes).map_err(|e| e.to_string())?,
@@ -1030,6 +1030,35 @@ pub fn read_original<F,E>(regular: bool, length: u64, read: F, oversized: E)
     let bytes = read(8_388_609)?;
     if !cargo::bounded_original(true,bytes.len() as u64) { return Err(oversized); }
     Ok(bytes)
+}
+
+pub fn preserve_original<E,F: FnOnce() -> Result<(),E>>(probe: Result<(),(bool,E)>, copy: F)
+    -> (out: Result<(),E>)
+    requires copy.requires(()),
+    ensures match probe {
+        Ok(()) => copy.ensures((),out),
+        Err((true,_)) => out == Ok(()),
+        Err((false,e)) => out == Err(e),
+    },
+{
+    let present = match probe {
+        Ok(()) => Ok(true),
+        Err((true,_)) => Ok(false),
+        Err((false,e)) => Err(e),
+    };
+    preserve(present, copy)
+}
+
+pub fn required_library<T>(paths: Option<T>) -> (out: Result<T,&'static str>)
+    ensures out == match paths {
+        None => Err("E_VERUS_BUILD: compiler library filenames do not match the registered target"),
+        Some(found) => Ok(found),
+    },
+{
+    match paths {
+        None => Err("E_VERUS_BUILD: compiler library filenames do not match the registered target"),
+        Some(found) => Ok(found),
+    }
 }
 
 pub fn preserve<E,F: FnOnce() -> Result<(),E>>(present: Result<bool,E>, copy: F) -> (out: Result<(),E>)

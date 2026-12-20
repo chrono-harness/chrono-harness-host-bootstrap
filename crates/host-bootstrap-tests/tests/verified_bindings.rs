@@ -70,6 +70,22 @@ fn selection_requires_all_registered_profiles(selected: &Vec<String>, declared: 
 }
 
 
+    fn cli_dispatch_keeps_the_action_index_and_failure() {
+        use policy::cargo_commands::*;
+        let pre = |_:u8| -> (r:Result<(),usize>) ensures r==Err(1usize) { Err(1) };
+        let select = |_:u8| -> (r:Result<(),usize>) ensures r==Err(2usize) { Err(2) };
+        let ops = |_:u8| -> (r:Result<(),usize>) ensures r==Err(3usize) { Err(3) };
+        let install = |_:u8,i:usize| -> (r:Result<(),usize>) ensures r==Err(i) { Err(i) };
+        let stage = |_:u8| -> (r:Result<(),usize>) ensures r==Err(4usize) { Err(4) };
+        let a = dispatch_step(BuildStep::Prerequisites,0,pre,select,ops,install,stage);
+        let b = dispatch_step(BuildStep::Select,0,pre,select,ops,install,stage);
+        let c = dispatch_step(BuildStep::Operations,0,pre,select,ops,install,stage);
+        let d = dispatch_step(BuildStep::Install(17),0,pre,select,ops,install,stage);
+        let e = dispatch_step(BuildStep::Stage,0,pre,select,ops,install,stage);
+        assert(a==Err::<(),usize>(1) && b==Err::<(),usize>(2) && c==Err::<(),usize>(3));
+        assert(d==Err::<(),usize>(17) && e==Err::<(),usize>(4));
+    }
+
     fn cli_build_stops_on_participation_binding_and_publication_failures() {
         use policy::cargo_commands::*;
         let previous = |_:&u8| -> (r:Result<Option<u8>,u8>) ensures r==Err(3u8) { Err(3) };
