@@ -1009,3 +1009,116 @@ fn deployment_needs_adoption_and_preserves_query_errors() {
     assert!(lifecycle_status(false, true, || panic!()).is_ok());
     assert!(lifecycle_status(true, false, || panic!()).is_ok());
 }
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn transfer_relocates_only_the_producer_and_preserves_tool_metadata() {
+    use chrono_host_bootstrap::shared::*;
+    let sdk = |path: &str, hash: &str| {
+        vec![policy::Executable {
+            path: path.into(),
+            sha256: hash.into(),
+            version: "v".into(),
+        }]
+    };
+    assert!(same_sdk(&sdk("new", "a"), &sdk("old", "a"), true));
+    assert!(!same_sdk(&sdk("new", "a"), &sdk("old", "a"), false));
+    assert!(!same_sdk(&sdk("new", "b"), &sdk("old", "a"), true));
+    assert!(!same_sdk(&sdk("new", "a"), &vec![], true));
+    assert!(startup_tool(true, "a", "a", 1, 1, 0o755));
+    assert!(!startup_tool(false, "a", "a", 1, 1, 0o755));
+    assert!(!startup_tool(true, "a", "a", 1, 2, 0o755));
+    assert!(!startup_tool(true, "a", "a", 1, 1, 0o1000));
+    assert_eq!(
+        installed_tool("a", "b", 1, 1, || panic!(), 7),
+        Ok::<_, u8>(false)
+    );
+    assert_eq!(installed_tool("a", "a", 1, 1, || Err(3), 7), Err(3));
+    assert_eq!(
+        installed_tool("a", "a", 1, 1, || Ok(5), 7),
+        Ok::<_, u8>(false)
+    );
+    let paths = vec!["a".to_string(), "b".to_string()];
+    let reversed = vec!["b".to_string(), "a".to_string()];
+    assert!(installation_lists(&paths, &paths, &paths, &paths, &paths).is_ok());
+    assert!(installation_lists(&paths, &paths, &reversed, &paths, &paths).is_err());
+    assert!(installation_lists(&paths, &paths, &paths, &paths, &reversed).is_err());
+    assert!(registration_ready("chrono-host-startup/v1", 1, 0).is_err());
+}
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn startup_receipts_follow_the_complete_ordered_transfer() {
+    use chrono_host_bootstrap::{construction::ConstructionSteps, shared::*};
+    struct Writes(Vec<usize>);
+    impl ConstructionSteps<String> for Writes {
+        fn run(&mut self, index: usize) -> Result<(), String> {
+            self.0.push(index);
+            if index == 1 {
+                Err("replace".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let mut steps = Writes(vec![]);
+    assert!(install_writes(false, 3, &mut steps, || panic!()).is_err());
+    assert!(steps.0.is_empty());
+    assert_eq!(
+        install_writes(true, 3, &mut steps, || panic!()),
+        Err("replace".into())
+    );
+    assert_eq!(steps.0, [0, 1]);
+    assert_eq!(
+        install_writes(true, 1, &mut steps, || Err("receipt".into())),
+        Err("receipt".into())
+    );
+    assert_eq!(
+        publish_export(false, || 1, || panic!(), || panic!(), || panic!()),
+        Err(1)
+    );
+    assert_eq!(
+        publish_export(true, || 1, || Err(2), || panic!(), || panic!()),
+        Err(2)
+    );
+    assert_eq!(
+        publish_export(true, || 1, || Ok(()), || Err(3), || panic!()),
+        Err(3)
+    );
+    assert_eq!(
+        publish_export(true, || 1, || Ok(()), || Ok(()), || Err(4)),
+        Err(4)
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn startup_rejects_foreign_manifests_and_missing_producer_exit() {
+    use chrono_host_bootstrap::shared::*;
+    let schema = "chrono-host-startup-artifact/v1";
+    let profiles = vec!["build".into()];
+    assert!(
+        manifest_admission(schema, "a", "a", "b", "b", true, true, &profiles, &profiles).is_ok()
+    );
+    for (source, platform) in [(false, true), (true, false)] {
+        assert!(
+            manifest_admission(
+                schema, "a", "a", "b", "b", source, platform, &profiles, &profiles
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        installed_profile(
+            "chrono-host-startup-install/v1",
+            &profiles,
+            &profiles,
+            &vec!["other".into()]
+        )
+        .is_err()
+    );
+    assert!(producer_outcome(Some(0), || panic!()).is_ok());
+    for code in [None, Some(9)] {
+        let error = producer_outcome(code, || "producer".into()).unwrap_err();
+        assert_eq!(error.exit_code, code);
+        assert_eq!(error.message, "producer");
+    }
+}

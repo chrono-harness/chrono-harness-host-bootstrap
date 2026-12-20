@@ -1,16 +1,166 @@
 //! 本宿主共享启动产物；安装前校验全部原件，SDK 和工具不从产物中执行。
 #[cfg(verus_keep_ghost)]
 use super::{
-    artifact_identity, disjoint_homes, name_member, names_subset, unique_names, valid_names,
+    Executable, artifact_identity, disjoint_homes, name_member, names_subset, same_name_list,
+    same_payload, selected_matches, startup_mode, stream_matches, text_list_equal, unique_names,
+    valid_names,
 };
 
+#[cfg(verus_keep_ghost)]
+use super::construction::{BuildFailure, ConstructionSteps, completed_prefix, execute_ordered};
+#[cfg(not(verus_keep_ghost))]
+use crate::construction::{ConstructionSteps, NativeSteps, execute_ordered};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::{
-    self as policy, artifact_identity, disjoint_homes, names_subset, valid_names,
+    self as policy, artifact_identity, disjoint_homes, names_subset, selected_matches,
+    startup_mode, stream_matches, text_list_equal, valid_names,
 };
 use vstd::prelude::*;
 
 verus! {
+pub fn manifest_admission(schema:&str,config:&str,expected:&str,hash:&str,registered:&str,
+    source:bool,platform:bool,names:&Vec<String>,profiles:&Vec<String>) -> (out:Result<(),&'static str>)
+    ensures out==if schema@=="chrono-host-startup-artifact/v1"@ && config@==expected@ && hash@==registered@
+        && source && platform && same_name_list(names@,profiles@) {Ok(())}
+        else {Err("startup source, platform or registration differs")},
+{
+    if !artifact_identity::equal_text(schema,"chrono-host-startup-artifact/v1")
+        || !artifact_identity::equal_text(config,expected) || !artifact_identity::equal_text(hash,registered)
+        || !source || !platform || !text_list_equal(names,profiles) {
+        return Err("startup source, platform or registration differs");
+    }
+    Ok(())
+}
+
+pub fn producer_outcome<F:FnOnce()->String>(exit:Option<i32>,describe:F) -> (out:Result<(),BuildFailure>)
+    requires describe.requires(()),
+    ensures if exit==Some(0i32) {out==Ok(())}
+        else {out.is_err() && out->Err_0.exit_code==exit && describe.ensures((),out->Err_0.message)},
+{
+    if exit==Some(0) {return Ok(());}
+    Err(BuildFailure{exit_code:exit,message:describe()})
+}
+
+pub fn installed_profile(schema:&str,expected:&Vec<String>,profiles:&Vec<String>,selected:&Vec<String>)
+    -> (out:Result<(),&'static str>)
+    ensures out==if schema@=="chrono-host-startup-install/v1"@ && same_name_list(expected@,profiles@)
+        && (forall|i:int| 0<=i<selected.len() ==> name_member(profiles@,(#[trigger] selected@[i])@)) {Ok(())}
+        else {Err("startup profile was not installed for declared consumer")},
+{
+    if !artifact_identity::equal_text(schema,"chrono-host-startup-install/v1") ||
+        !text_list_equal(expected,profiles) || !names_subset(selected,profiles) {
+        return Err("startup profile was not installed for declared consumer");
+    }
+    Ok(())
+}
+
+
+pub fn install_writes<T:ConstructionSteps<String>,R:FnOnce()->Result<(),String>>(
+    unchanged:bool,count:usize,steps:&mut T,receipt:R) -> (out:Result<(),String>)
+    requires receipt.requires(()),
+    ensures ({
+        let before=old(steps).trace();
+        let trace=final(steps).trace();
+        let n=trace.len()-before.len();
+        if !unchanged {
+            trace==before && out.is_err() && out->Err_0@=="startup consumer source changed before installation"@
+        } else {
+            (n==count && completed_prefix(before,trace,n) && receipt.ensures((),out)) ||
+            (out.is_err() && 0<n<=count && completed_prefix(before,trace,n-1)
+                && trace.last().0==n-1 && trace.last().1==out)
+        }
+    }),
+{
+    if !unchanged {return Err("startup consumer source changed before installation".to_string());}
+    execute_ordered(count,steps)?;
+    receipt()
+}
+
+pub fn publish_export<E,C,R,M,O>(unchanged:bool,changed:C,retain:R,move_files:M,output:O)
+    -> (out:Result<(),E>)
+    where C:FnOnce()->E,R:FnOnce()->Result<(),E>,M:FnOnce()->Result<(),E>,O:FnOnce()->Result<(),E>,
+    requires changed.requires(()),retain.requires(()),move_files.requires(()),output.requires(()),
+    ensures if !unchanged {out.is_err() && changed.ensures((),out->Err_0)} else {
+        (out.is_err() && retain.ensures((),out)) ||
+        (retain.ensures((),Ok::<(),E>(())) && (
+            (out.is_err() && move_files.ensures((),out)) ||
+            (move_files.ensures((),Ok::<(),E>(())) && output.ensures((),out))
+        ))
+    },
+{
+    if !unchanged {return Err(changed());}
+    retain()?;
+    move_files()?;
+    output()
+}
+
+
+pub fn registration_ready(schema:&str,profiles:usize,consumers:usize) -> (out:Result<(),&'static str>)
+    ensures out==if schema@=="chrono-host-startup/v1"@ && profiles>0 && consumers>0 {Ok(())}
+        else {Err("invalid host startup registration")},
+{
+    if !artifact_identity::equal_text(schema,"chrono-host-startup/v1") || profiles==0 || consumers==0 {
+        return Err("invalid host startup registration");
+    }
+    Ok(())
+}
+
+pub fn installation_lists(expected:&Vec<String>,actual:&Vec<String>,reported:&Vec<String>,
+    hashes:&Vec<String>,installed:&Vec<String>)->(out:Result<(),&'static str>)
+    ensures out==if !same_name_list(actual@,expected@) || !same_name_list(reported@,expected@) {
+        Err("startup install set differs")
+    } else if hashes.len()!=expected.len() || !same_name_list(hashes@,installed@) {
+        Err("startup original report payload differs")
+    } else {Ok(())},
+{
+    if !text_list_equal(actual,expected) || !text_list_equal(reported,expected) {
+        return Err("startup install set differs");
+    }
+    if hashes.len()!=expected.len() || !text_list_equal(hashes,installed) {
+        return Err("startup original report payload differs");
+    }
+    Ok(())
+}
+
+pub fn same_sdk(local:&Vec<Executable>,producer:&Vec<Executable>,relocate:bool) -> (valid:bool)
+    ensures valid==(local.len()==producer.len() && forall|i:int| 0<=i<local.len() ==>
+        same_payload(#[trigger] &local@[i],&producer@[i]) && (relocate || local@[i].path@==producer@[i].path@)),
+{
+    if local.len()!=producer.len() {return false;}
+    let mut i=0;
+    while i<local.len()
+        invariant i<=local.len(),local.len()==producer.len(),
+            forall|j:int| 0<=j<i ==> same_payload(#[trigger] &local@[j],&producer@[j]) && (relocate || local@[j].path@==producer@[j].path@),
+        decreases local.len()-i,
+    {
+        if !selected_matches(&local[i],&producer[i],relocate) {return false;}
+        i+=1;
+    }
+    true
+}
+
+pub fn startup_tool(unique:bool,digest:&str,expected:&str,size:u64,declared:u64,mode:u32) -> (accepted:bool)
+    ensures accepted==(unique && digest@==expected@ && size==declared && 0<mode<=511),
+{
+    unique && stream_matches(digest,expected,size,declared) && startup_mode(mode)
+}
+
+pub fn installed_tool<E,M:FnOnce()->Result<u32,E>>(digest:&str,expected:&str,size:u64,declared:u64,mode:M,required:u32)
+    -> (out:Result<bool,E>)
+    requires mode.requires(()),
+    ensures if digest@!=expected@ || size!=declared {out==Ok(false)}
+        else {match out {
+            Err(e)=>mode.ensures((),Err::<u32,E>(e)),
+            Ok(valid)=>exists|actual:u32| #[trigger] mode.ensures((),Ok::<u32,E>(actual)) && valid==(actual==required),
+        }},
+{
+    if !stream_matches(digest,expected,size,declared) {return Ok(false);}
+    let actual=mode()?;
+    assert(mode.ensures((),Ok::<u32,E>(actual)));
+    Ok(actual==required)
+}
+
+
 pub open spec fn overlaps(a: Seq<u8>, b: Seq<u8>) -> bool {
     (a.len() <= b.len() && a == b.take(a.len() as int)
         && (a.len() == b.len() || b[a.len() as int] == 47))
@@ -314,6 +464,7 @@ fn source(root: &Path, environment: &Environment) -> Result<SourceObservation, S
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a62c0e789eac8c78612f6b3d2b446ee5c7150e49a08c03d1dedbad39363e52b5 Enumerate both native stdout and stderr descriptors from each operation record.
 fn streams(report: &Report) -> impl Iterator<Item = &crate::execution::Stream> {
     report
         .operations
@@ -332,15 +483,15 @@ fn imported(original: &[u8], binding: &str) -> Result<Vec<u8>, String> {
 #[cfg(not(verus_keep_ghost))]
 impl Shared {
     /// 全部配置和目的地先预检；不选择工具链或建立缓存目录。
+    // verus-boundary 36f5c5faa37b9f5ba44d765f9a7df10d16c80d06cb94063cba2b0e9291e0debb Decode startup JSON and profile files, passing sizes, transfer path and map keys to registration_ready, isolated_transfer and declared_profiles.
     pub fn read(root: &Path, config: &str, native: &NativePlatform) -> Result<Self, String> {
         let raw = profile::read(root, config, b".chrono-harness/ci/")?;
         let registration: Registration = decode(&raw)?;
-        if !policy::startup_schema(&registration.schema, "chrono-host-startup/v1")
-            || registration.profiles.is_empty()
-            || registration.consumers.is_empty()
-        {
-            return Err("invalid host startup registration".into());
-        }
+        registration_ready(
+            &registration.schema,
+            registration.profiles.len(),
+            registration.consumers.len(),
+        )?;
         let directory = registration
             .directory
             .strip_suffix('/')
@@ -396,6 +547,7 @@ impl Shared {
         })
     }
 
+    // verus-boundary 166effd9d0205a146024652f72bebb39c91ea240f9e005fbd73aa2303fdd634e Pass the registered producer the native state reader for original stream validation.
     fn original(
         &self,
         name: &str,
@@ -408,6 +560,7 @@ impl Shared {
         })
     }
 
+    // verus-boundary 0df9a138c5e545c4804321f12cce2059ce250f14ee5f943e3aa688241a4fa828 Project native file and report fields into installation_lists in their original order.
     fn installations(&self, name: &str, report: &Report, files: &[File]) -> Result<(), String> {
         let expected = self.profiles[name]
             .producer
@@ -418,19 +571,12 @@ impl Shared {
             .collect();
         let actual = files.iter().map(|i| i.destination.clone()).collect();
         let reported = report.installed.iter().map(|i| i.path.clone()).collect();
-        if !policy::text_list_equal(&actual, &expected)
-            || !policy::text_list_equal(&reported, &expected)
-        {
-            return Err("startup install set differs".into());
-        }
-        for (item, installed) in files.iter().zip(&report.installed) {
-            if !policy::startup_schema(&item.sha256, &installed.sha256) {
-                return Err("startup original report payload differs".into());
-            }
-        }
-        Ok(())
+        let hashes = files.iter().map(|i| i.sha256.clone()).collect();
+        let installed = report.installed.iter().map(|i| i.sha256.clone()).collect();
+        installation_lists(&expected, &actual, &reported, &hashes, &installed).map_err(String::from)
     }
 
+    // verus-boundary babdf44d2b54d5f194458e767dee3b0f254bcd32a7fe88b0f9825cd77ea4b676 Execute the configured native entrypoint and pass the decoded process exit to producer_outcome.
     fn build_profile(
         &self,
         root: &Path,
@@ -455,15 +601,10 @@ impl Shared {
             .map_err(|error| error.to_string())?;
         use std::os::unix::process::ExitStatusExt;
         let exit = policy::process_exit(status.code(), status.signal());
-        if !policy::all_successful(&vec![exit.unwrap_or(-1)]) {
-            return Err(BuildFailure {
-                message: format!("startup producer {name} failed: {status}"),
-                exit_code: exit,
-            });
-        }
-        Ok(())
+        producer_outcome(exit, || format!("startup producer {name} failed: {status}"))
     }
 
+    // verus-boundary 32d29dc1ad1de09351b293eba49618ad5a1138a12b39becc2fc1f4f93fec99ef Export original streams, modes and reports in a temporary directory and wire retain, rename and GitHub output into publish_export.
     pub fn produce(
         &self,
         root: &Path,
@@ -555,31 +696,40 @@ impl Shared {
         };
         let raw = encode(&manifest)?;
         write_new(&staging.join("manifest.json"), &raw)?;
-        if !policy::observation_matches(&manifest.source, &source(root, environment)?) {
-            return Err("startup source changed before publication".into());
-        }
+        let unchanged = policy::observation_matches(&manifest.source, &source(root, environment)?);
         let binding = sha256(&raw);
-        let original = profile::path(
-            root,
-            &format!(".chrono-harness/state/startup-originals/manifest-{binding}.json"),
-            b".chrono-harness/state/",
+        publish_export(
+            unchanged,
+            || "startup source changed before publication".to_string(),
+            || {
+                let original = profile::path(
+                    root,
+                    &format!(".chrono-harness/state/startup-originals/manifest-{binding}.json"),
+                    b".chrono-harness/state/",
+                )?;
+                retain(&original, &raw)
+            },
+            || {
+                fs::create_dir_all(self.transfer.parent().ok_or("missing transfer parent")?)
+                    .map_err(|e| e.to_string())?;
+                fs::rename(staging, &self.transfer).map_err(|e| e.to_string())
+            },
+            || {
+                let output = environment
+                    .get(OsStr::new("GITHUB_OUTPUT"))
+                    .ok_or("missing GITHUB_OUTPUT")?;
+                fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(output)
+                    .and_then(|mut f| writeln!(f, "binding={binding}"))
+                    .map_err(|e| e.to_string())
+            },
         )?;
-        retain(&original, &raw)?;
-        fs::create_dir_all(self.transfer.parent().ok_or("missing transfer parent")?)
-            .map_err(|e| e.to_string())?;
-        fs::rename(staging, &self.transfer).map_err(|e| e.to_string())?;
-        let output = environment
-            .get(OsStr::new("GITHUB_OUTPUT"))
-            .ok_or("missing GITHUB_OUTPUT")?;
-        fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(output)
-            .and_then(|mut f| writeln!(f, "binding={binding}"))
-            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
+    // verus-boundary 9f0b687cc7cdb71cdcaaa9282c8b3e0eb0836cd365d3b7e42817a3d913cdfdb7 Decode the manifest and supply native source, platform, file and uniqueness observations to manifest_admission, installation_lists and startup_tool.
     fn validate(
         &self,
         root: &Path,
@@ -598,15 +748,17 @@ impl Shared {
         let manifest: Manifest = decode(&raw)?;
         let names = manifest.profiles.keys().cloned().collect();
         let expected_names = self.profiles.keys().cloned().collect();
-        if !policy::startup_schema(&manifest.schema, "chrono-host-startup-artifact/v1")
-            || !policy::startup_schema(&manifest.config, &self.config)
-            || !policy::startup_schema(&manifest.config_sha256, &self.config_sha256)
-            || !policy::observation_matches(&manifest.source, &observed)
-            || !policy::platform_matches(Some(&manifest.platform), native)
-            || !policy::text_list_equal(&names, &expected_names)
-        {
-            return Err("startup source, platform or registration differs".into());
-        }
+        manifest_admission(
+            &manifest.schema,
+            &manifest.config,
+            &self.config,
+            &manifest.config_sha256,
+            &self.config_sha256,
+            policy::observation_matches(&manifest.source, &observed),
+            policy::platform_matches(Some(&manifest.platform), native),
+            &names,
+            &expected_names,
+        )?;
         let mut seen = BTreeSet::new();
         let mut payloads = BTreeMap::new();
         let mut originals = BTreeMap::new();
@@ -632,15 +784,14 @@ impl Shared {
             }
             for item in &entry.files {
                 let data = profile::read(&self.transfer, &item.path, b"tools/")?;
-                if !seen.insert(item.path.clone())
-                    || !policy::stream_matches(
-                        &sha256(&data),
-                        &item.sha256,
-                        data.len() as u64,
-                        item.size,
-                    )
-                    || !policy::startup_mode(item.mode)
-                {
+                if !startup_tool(
+                    seen.insert(item.path.clone()),
+                    &sha256(&data),
+                    &item.sha256,
+                    data.len() as u64,
+                    item.size,
+                    item.mode,
+                ) {
                     return Err("startup tool bytes or metadata differ".into());
                 }
                 payloads.insert(item.destination.clone(), data);
@@ -656,6 +807,7 @@ impl Shared {
         })
     }
 
+    // verus-boundary 3760a0b3c42b479096d96031ec3e06d74a121bc4b0c8bc4a1550b881dc1a82ef Load the registry and local SDK, decoding producer executables for same_sdk with relocatable paths.
     fn local_sdk(
         &self,
         root: &Path,
@@ -692,17 +844,13 @@ impl Shared {
                 .ok_or("startup producer executable bindings are missing")?,
         )
         .map_err(|e| e.to_string())?;
-        if producer.len() != local.len() {
+        if !same_sdk(&local, &producer, true) {
             return Err("startup consumer executable binding differs".into());
-        }
-        for (actual, expected) in local.iter().zip(&producer) {
-            if !policy::selected_matches(actual, expected, true) {
-                return Err("startup consumer executable binding differs".into());
-            }
         }
         Ok(local)
     }
 
+    // verus-boundary f45404858718e851c259854b1c1d5db595cdccedb76d7db573133b0ce4c48572 Prepare native paths, SDK and stream inputs, supply ordered replace operations and the encoded installation receipt to install_writes.
     pub fn install(
         &self,
         root: &Path,
@@ -778,27 +926,32 @@ impl Shared {
                 self.local_sdk(root, environment, native, name, &validated.reports[name])?,
             );
         }
-        if !policy::observation_matches(&validated.manifest.source, &source(root, environment)?) {
-            return Err("startup consumer source changed before installation".into());
-        }
-        for (target, bytes, mode) in writes {
-            replace(&target, &bytes, mode)?;
-        }
-        replace(
-            &result_path,
-            &encode(&Installation {
-                schema: "chrono-host-startup-install/v1".into(),
-                binding: binding.into(),
-                consumer: consumer.into(),
-                profiles: selected.clone(),
-                source: validated.manifest.source,
-                local_executables,
-            })?,
-            0o644,
+        install_writes(
+            policy::observation_matches(&validated.manifest.source, &source(root, environment)?),
+            writes.len(),
+            &mut NativeSteps(|index: usize| {
+                let (target, bytes, mode) = &writes[index];
+                replace(target, bytes, *mode)
+            }),
+            || {
+                replace(
+                    &result_path,
+                    &encode(&Installation {
+                        schema: "chrono-host-startup-install/v1".into(),
+                        binding: binding.into(),
+                        consumer: consumer.into(),
+                        profiles: selected.clone(),
+                        source: validated.manifest.source,
+                        local_executables,
+                    })?,
+                    0o644,
+                )
+            },
         )?;
         Ok(())
     }
 
+    // verus-boundary ca124fb16b4dd3ccd8ddc4aed29dceffde7f1bb19c51ec52466ebaab64177049 Read installed files, modes and report JSON, passing observations to installed_profile, installed_tool and same_sdk with fixed paths.
     pub fn verify(
         &self,
         root: &Path,
@@ -813,12 +966,12 @@ impl Shared {
             .consumers
             .get(&result.consumer)
             .ok_or("unknown installed startup consumer")?;
-        if !policy::startup_schema(&result.schema, "chrono-host-startup-install/v1")
-            || !policy::text_list_equal(expected, &result.profiles)
-            || !policy::names_subset(&vec![name.into()], &result.profiles)
-        {
-            return Err("startup profile was not installed for declared consumer".into());
-        }
+        installed_profile(
+            &result.schema,
+            expected,
+            &result.profiles,
+            &vec![name.into()],
+        )?;
         let validated = self.validate(root, environment, native, &result.binding)?;
         if !policy::observation_matches(&result.source, &validated.manifest.source) {
             return Err("startup installation source differs".into());
@@ -826,14 +979,18 @@ impl Shared {
         for item in &validated.manifest.profiles[name].files {
             let target = profile::path(root, &item.destination, b".chrono-harness/bin/")?;
             let bytes = fs::read(&target).map_err(|e| e.to_string())?;
-            if !policy::stream_matches(&sha256(&bytes), &item.sha256, bytes.len() as u64, item.size)
-                || fs::metadata(&target)
-                    .map_err(|e| e.to_string())?
-                    .permissions()
-                    .mode()
-                    & 0o777
-                    != item.mode
-            {
+            if !installed_tool(
+                &sha256(&bytes),
+                &item.sha256,
+                bytes.len() as u64,
+                item.size,
+                || {
+                    fs::metadata(&target)
+                        .map(|m| m.permissions().mode() & 0o777)
+                        .map_err(|e| e.to_string())
+                },
+                item.mode,
+            )? {
                 return Err(format!("installed startup tool differs: {}", item.destination).into());
             }
         }
@@ -860,8 +1017,10 @@ impl Shared {
             }
         }
         let local = self.local_sdk(root, environment, native, name, &validated.reports[name])?;
-        if serde_json::to_value(result.local_executables.get(name)).map_err(|e| e.to_string())?
-            != serde_json::to_value(Some(local)).map_err(|e| e.to_string())?
+        if !result
+            .local_executables
+            .get(name)
+            .is_some_and(|installed| same_sdk(&local, installed, false))
         {
             return Err("installed local executable provenance differs".into());
         }
