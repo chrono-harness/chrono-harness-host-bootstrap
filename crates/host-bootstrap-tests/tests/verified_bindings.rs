@@ -1656,18 +1656,30 @@ fn development_check_observes_only_the_selected_git_revisions() {
 fn runner_paths_reject_parent_components_before_filesystem_access() {
     use chrono_host_bootstrap::files::{checked_path, relative_path};
     use std::os::unix::fs::symlink;
-    for invalid in ["", ".", "./x", "/", "/x", "..", "../a", "a/..", "a//../b", "a\\b", "a\0", "\n", "x\r"] {
+    for invalid in [
+        "", ".", "./x", "/", "/x", "..", "../a", "a/..", "a//../b", "a\\b", "a\0", "\n", "x\r",
+    ] {
         assert!(relative_path(invalid).is_err(), "{invalid:?}");
     }
-    for valid in ["a", "a/", "...", "..x", ".a", "a/./b", "a//b", "a/b..", "abc/..d"] {
+    for valid in [
+        "a", "a/", "...", "..x", ".a", "a/./b", "a//b", "a/b..", "abc/..d",
+    ] {
         assert_eq!(relative_path(valid), Ok(()), "{valid}");
     }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     symlink("missing", root.join("link")).unwrap();
     assert_eq!(checked_path(root, "a//./b").unwrap(), root.join("a/b"));
-    assert!(checked_path(root, "link/data").unwrap_err().contains("symlink"));
-    assert!(checked_path(root, "link/..").unwrap_err().contains("invalid relative"));
+    assert!(
+        checked_path(root, "link/data")
+            .unwrap_err()
+            .contains("symlink")
+    );
+    assert!(
+        checked_path(root, "link/..")
+            .unwrap_err()
+            .contains("invalid relative")
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1700,10 +1712,16 @@ fn copying_stops_on_write_failure_and_counts_each_short_write_once() {
     use chrono_host_bootstrap::files::{copy_hashed, sha256};
     let data = vec![42u8; 65537];
     let mut complete = Vec::new();
-    assert_eq!(copy_hashed(&data[..], &mut complete).unwrap(), (sha256(&data), 65537));
+    assert_eq!(
+        copy_hashed(&data[..], &mut complete).unwrap(),
+        (sha256(&data), 65537)
+    );
     assert_eq!(complete, data);
     let mut short = [0u8; 5];
     assert!(copy_hashed(&data[..], &mut short[..]).is_err());
     assert_eq!(short, [42; 5]);
-    assert_eq!(copy_hashed(&[][..], std::io::sink()).unwrap(), (sha256(b""), 0));
+    assert_eq!(
+        copy_hashed(&[][..], std::io::sink()).unwrap(),
+        (sha256(b""), 0)
+    );
 }

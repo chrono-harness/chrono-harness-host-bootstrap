@@ -271,8 +271,8 @@ pub fn identity(path: &Path) -> Result<String, String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|e| format!("ownership identity {}: {e}", path.display()))?;
     let regular = metadata.is_file();
-    let metadata = physical(metadata, regular)
-        .ok_or("ownership lease must be a physical regular file")?;
+    let metadata =
+        physical(metadata, regular).ok_or("ownership lease must be a physical regular file")?;
     Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
 }
 
@@ -286,7 +286,7 @@ pub fn relative_path(relative: &str) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary bb4fe8fb1663efb87b43f4289c4c630cd234cada1067207124c69567b1182a92 Supply OS components and symlink_metadata to the verified visit_until and prefix decisions.
+// verus-boundary c13384bdddfb1e0e458980eaec1358425ef869e00d8529595f82668e9416831d Supply OS components and symlink_metadata to the verified visit_until and prefix decisions.
 pub fn checked_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
     relative_path(relative)?;
     let parts = Path::new(relative).components();
@@ -298,9 +298,9 @@ pub fn checked_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
             .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e));
         prefix((path, rest), status)
     }) {
-        Visit::Stop(PrefixError::Link((path, _))) => Err(format!(
-            "symlink path is not allowed: {}", path.display()
-        )),
+        Visit::Stop(PrefixError::Link((path, _))) => {
+            Err(format!("symlink path is not allowed: {}", path.display()))
+        }
         Visit::Stop(PrefixError::Io(error)) => Err(error.to_string()),
         Visit::Next((path, _)) => Ok(path),
     }

@@ -245,7 +245,10 @@ impl Declarations {
 fn physical_file(path: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     crate::files::physical((), metadata.file_type().is_file()).ok_or_else(|| {
-        format!("bound executable is not a physical regular file: {}", path.display())
+        format!(
+            "bound executable is not a physical regular file: {}",
+            path.display()
+        )
     })
 }
 
