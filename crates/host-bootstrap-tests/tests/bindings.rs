@@ -618,3 +618,37 @@ fn storage_rejection_precedes_flags_and_stops_at_the_first_conflict() {
         Ok(Ready(1, true))
     ));
 }
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn construction_stops_on_the_recorded_failure_before_later_operations() {
+    use chrono_host_bootstrap::construction::*;
+    struct Steps(Vec<usize>);
+    impl ConstructionSteps<u8> for Steps {
+        fn run(&mut self, i: usize) -> Result<(), u8> {
+            self.0.push(i);
+            match i {
+                0 => Ok(()),
+                1 => Err(24),
+                _ => panic!(),
+            }
+        }
+    }
+    let mut steps = Steps(vec![]);
+    assert_eq!(execute_ordered(0, &mut steps), Ok(()));
+    assert_eq!(execute_ordered(3, &mut steps), Err(24));
+    assert_eq!(steps.0, [0, 1]);
+    assert!(prerequisite_start(1).is_err());
+    assert_eq!(reuse_or_lookup::<_, u8, _>(Some(1), || panic!()), Err(1));
+    assert_eq!(reuse_or_lookup(None::<u8>, || 2), Ok(2));
+    assert!(matches!(step_source("rustc", false), Source::Unbound));
+    assert!(matches!(step_source("cargo", true), Source::Cargo));
+    assert!(matches!(step_source("rustc", true), Source::Rustc));
+    assert!(matches!(step_source("other", true), Source::Configured));
+    assert!(check_selected(false, || panic!()).is_err());
+    assert!(check_selected(true, || false).is_err());
+    assert!(check_selected(true, || true).is_ok());
+    assert_eq!(
+        configured_path::<u8, _, _, _>(None, || 1, |_| panic!()),
+        Err(1)
+    );
+}

@@ -13,6 +13,98 @@ use super::{
 use crate::verified_bindings::{all_successful, artifact_identity::equal_text, text_list_equal};
 
 verus! {
+pub trait ConstructionSteps<E> {
+    spec fn trace(&self) -> Seq<(usize,Result<(),E>)>;
+    fn run(&mut self,index:usize) -> (result:Result<(),E>)
+        ensures final(self).trace()==old(self).trace().push((index,result));
+}
+
+pub open spec fn completed_prefix<E>(before:Seq<(usize,Result<(),E>)>,trace:Seq<(usize,Result<(),E>)>,n:int) -> bool {
+    &&& 0<=n && before.len()+n<=trace.len() && trace.take(before.len() as int)==before
+    &&& forall|i:int| 0<=i<n ==> (#[trigger] trace[before.len()+i]).0==i &&
+        trace[before.len()+i].1.is_ok()
+}
+
+/// Only the failing operation can terminate a nonempty execution prefix early.
+pub fn execute_ordered<E,T:ConstructionSteps<E>>(count:usize,steps:&mut T) -> (out:Result<(),E>)
+    ensures ({
+        let before=old(steps).trace();
+        let trace=final(steps).trace();
+        let n=trace.len()-before.len();
+        if out.is_ok() { n==count && completed_prefix(before,trace,n) }
+        else { 0<n<=count && completed_prefix(before,trace,n-1) && trace.last().0==n-1 && trace.last().1==out }
+    }),
+{
+    let ghost before=steps.trace();
+    assert(before.take(before.len() as int) =~= before);
+    let mut i=0;
+    while i<count
+        invariant i<=count, before==old(steps).trace(), steps.trace().len()==before.len()+i,
+            completed_prefix(before,steps.trace(),i as int),
+        decreases count-i,
+    {
+        let ghost prior=steps.trace();
+        let result=steps.run(i);
+        assert(steps.trace()==prior.push((i,result)));
+        assert(steps.trace().take(before.len() as int) =~= prior.take(before.len() as int));
+        assert(completed_prefix(before,steps.trace(),i as int));
+        assert(steps.trace().last()==(i,result));
+        if let Err(error)=result {
+            assert(steps.trace().last().1==Err::<(),E>(error));
+            return Err(error);
+        }
+        i+=1;
+    }
+    Ok(())
+}
+
+pub enum Source { Cargo,Rustc,Configured,Unbound }
+
+pub fn reuse_or_lookup<T,M,F:FnOnce()->M>(original:Option<T>,lookup:F) -> (action:Result<M,T>)
+    requires lookup.requires(()),
+    ensures match original {
+        Some(row)=>action==Err(row),
+        None=>action.is_ok() && lookup.ensures((),action->Ok_0),
+    },
+{
+    match original {Some(row)=>Err(row),None=>Ok(lookup())}
+}
+
+pub fn step_source(tool:&str,bound:bool) -> (action:Source)
+    ensures action==if !bound { Source::Unbound } else if tool@=="cargo"@ { Source::Cargo }
+            else if tool@=="rustc"@ { Source::Rustc } else { Source::Configured },
+{
+    if !bound {return Source::Unbound;}
+    if equal_text(tool,"cargo"){Source::Cargo}
+    else if equal_text(tool,"rustc"){Source::Rustc} else {Source::Configured}
+}
+
+pub fn check_selected<F:FnOnce()->bool>(cargo:bool,rustc:F) -> (out:Result<(),&'static str>)
+    requires rustc.requires(()),
+    ensures out.is_ok() ==> cargo && rustc.ensures((),true),
+        out.is_err() ==> (!cargo || rustc.ensures((),false)) && out->Err_0@=="bound executable changed during bootstrap"@,
+{
+    if !cargo || !rustc() {Err("bound executable changed during bootstrap")} else {Ok(())}
+}
+
+pub fn prerequisite_start(count:usize) -> (out:Result<(),&'static str>)
+    ensures out==if count==0 { Ok(()) } else { Err("bootstrap prerequisites already started") },
+{
+    if count==0 {Ok(())} else {Err("bootstrap prerequisites already started")}
+}
+
+pub fn configured_path<'a,T,E,F:FnOnce(&'a str)->Result<T,E>,M:FnOnce()->E>(program:Option<&'a str>,missing:M,resolve:F)
+    -> (out:Result<T,E>)
+    requires missing.requires(()), forall|name:&'a str| resolve.requires((name,)),
+    ensures match program {
+        Some(name)=>resolve.ensures((name,),out),
+        None=>out.is_err() && missing.ensures((),out->Err_0),
+    },
+{
+    match program {None=>Err(missing()),Some(name)=>resolve(name)}
+}
+
+
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct BuildFailure {
     pub message: String,
@@ -282,20 +374,35 @@ fn environment_text(environment: &Environment, key: &str) -> Result<Option<Strin
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 763aed84fe4a7ef198af4cb199dcba2a1cc67f7c46a05fee38ef2c62be11235b Read the configured program and native PATH and supply resolve_program to configured_path.
 fn configured(
     root: &Path,
     name: &str,
     tools: &BTreeMap<String, String>,
     environment: &Environment,
 ) -> Result<PathBuf, String> {
-    let program = tools
-        .get(name)
-        .ok_or_else(|| format!("missing configured bootstrap tool: {name}"))?;
-    let search = environment
-        .get(OsStr::new("PATH"))
-        .map(|value| value.to_str().ok_or("non UTF-8 PATH"))
-        .transpose()?;
-    resolve_program(root, program, search)
+    configured_path(
+        tools.get(name).map(String::as_str),
+        || format!("missing configured bootstrap tool: {name}"),
+        |program| {
+            let search = environment
+                .get(OsStr::new("PATH"))
+                .map(|value| value.to_str().ok_or("non UTF-8 PATH"))
+                .transpose()?;
+            resolve_program(root, program, search)
+        },
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct NativeSteps<F>(F);
+
+#[cfg(not(verus_keep_ghost))]
+impl<E, F: FnMut(usize) -> Result<(), E>> ConstructionSteps<E> for NativeSteps<F> {
+    // verus-boundary c5c2d2b7932cf6dda0a6397ab2402c9e55b88ef5e7bdc65ccec0441d06cd3176 Invoke one mutable native callback for the index selected by execute_ordered and return its unmodified result.
+    fn run(&mut self, index: usize) -> Result<(), E> {
+        (self.0)(index)
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -398,34 +505,36 @@ impl<'a> Construction<'a> {
         })
     }
 
+    // verus-boundary 21749a1a4378736c3c81fa32fb47b9be708a9817af1e2194584e04a203173d5c Adapt configured tool paths and process streams to prerequisite_start and execute_ordered.
     pub fn prerequisites(
         &mut self,
         stdout: &mut (impl Write + Send),
         stderr: &mut (impl Write + Send),
     ) -> Result<(), BuildFailure> {
-        if !self.report.operations.is_empty() {
-            return Err("bootstrap prerequisites already started".into());
-        }
-        for name in &self.profile.prerequisites {
-            let method = &self.operations[name];
-            let executable = configured(
-                self.root,
-                &method.tool,
-                &self.profile.tools,
-                &self.inherited,
-            )?;
-            execute(
-                self.root,
-                &self.directory,
-                &mut self.report,
-                method,
-                &executable,
-                &self.inherited,
-                stdout,
-                stderr,
-            )?;
-        }
-        Ok(())
+        prerequisite_start(self.report.operations.len())?;
+        execute_ordered(
+            self.profile.prerequisites.len(),
+            &mut NativeSteps(|index: usize| {
+                let name = &self.profile.prerequisites[index];
+                let method = &self.operations[name];
+                let executable = configured(
+                    self.root,
+                    &method.tool,
+                    &self.profile.tools,
+                    &self.inherited,
+                )?;
+                execute(
+                    self.root,
+                    &self.directory,
+                    &mut self.report,
+                    method,
+                    &executable,
+                    &self.inherited,
+                    stdout,
+                    stderr,
+                )
+            }),
+        )
     }
 
     pub fn select(&mut self) -> Result<(), BuildFailure> {
@@ -487,6 +596,7 @@ impl<'a> Construction<'a> {
         Ok(())
     }
 
+    // verus-boundary 1411ea95521f46775f5dd409422e3048663a6d918ba18fcc28fd7e9fe44000ad Provide the empty native reuse table to operations_with_reuse for the direct build.
     pub fn operations(
         &mut self,
         stdout: &mut (impl Write + Send),
@@ -495,6 +605,7 @@ impl<'a> Construction<'a> {
         self.operations_with_reuse(&BTreeMap::new(), stdout, stderr)
     }
 
+    // verus-boundary 3ee67e68a7c709db58ffe74e011561fbd4b19e229ec8d1a4465cbf617aaf2d01 Obtain the owner reuse table and selected source for operations_with_reuse.
     pub fn operations_reusing_owner(
         &mut self,
         native: &crate::bindings::NativePlatform,
@@ -513,6 +624,7 @@ impl<'a> Construction<'a> {
         self.operations_with_reuse(&reuse.operations, stdout, stderr)
     }
 
+    // verus-boundary f75c7143dffd4e2e56dcd13c1b42261e4fbd801df4c4994856aab95dbe268ecc Adapt SDK bindings, retained operation records and process observations to execute_ordered, reuse_or_lookup, step_source and check_selected.
     fn operations_with_reuse(
         &mut self,
         reused: &BTreeMap<String, Operation>,
@@ -523,37 +635,43 @@ impl<'a> Construction<'a> {
             .selected
             .as_ref()
             .ok_or("bootstrap SDK has not been selected")?;
-        for name in &self.profile.operations {
-            if let Some(original) = reused.get(name) {
-                self.report.operations.push(original.clone());
-                continue;
-            }
-            let method = &self.operations[name];
-            let bindings = selected
-                .bindings
-                .as_ref()
-                .ok_or("bootstrap executable bindings missing")?;
-            let executable = match method.tool.as_str() {
-                "cargo" => PathBuf::from(&bindings.cargo.path),
-                "rustc" => PathBuf::from(&bindings.rustc.path),
-                _ => configured(
+        execute_ordered(
+            self.profile.operations.len(),
+            &mut NativeSteps(|index: usize| {
+                let name = &self.profile.operations[index];
+                let method = match reuse_or_lookup(reused.get(name), || &self.operations[name]) {
+                    Ok(method) => method,
+                    Err(row) => {
+                        self.report.operations.push(row.clone());
+                        return Ok(());
+                    }
+                };
+                let bindings = selected.bindings.as_ref();
+                let executable = match step_source(&method.tool, bindings.is_some()) {
+                    Source::Unbound => {
+                        return Err(BuildFailure::from("bootstrap executable bindings missing"));
+                    }
+                    Source::Cargo => PathBuf::from(&bindings.expect("bound Cargo").cargo.path),
+                    Source::Rustc => PathBuf::from(&bindings.expect("bound rustc").rustc.path),
+                    Source::Configured => configured(
+                        self.root,
+                        &method.tool,
+                        &self.profile.tools,
+                        &selected.environment,
+                    )?,
+                };
+                execute(
                     self.root,
-                    &method.tool,
-                    &self.profile.tools,
+                    &self.directory,
+                    &mut self.report,
+                    method,
+                    &executable,
                     &selected.environment,
-                )?,
-            };
-            execute(
-                self.root,
-                &self.directory,
-                &mut self.report,
-                method,
-                &executable,
-                &selected.environment,
-                stdout,
-                stderr,
-            )?;
-        }
+                    stdout,
+                    stderr,
+                )
+            }),
+        )?;
         let current = self.declarations.select(
             self.root,
             &resolve_program(
@@ -568,11 +686,10 @@ impl<'a> Construction<'a> {
             .bindings
             .as_ref()
             .ok_or("bootstrap executable bindings missing")?;
-        if !policy::selected_matches(&current.cargo, &original.cargo, false)
-            || !policy::selected_matches(&current.rustc, &original.rustc, false)
-        {
-            return Err("bound executable changed during bootstrap".into());
-        }
+        check_selected(
+            policy::selected_matches(&current.cargo, &original.cargo, false),
+            || policy::selected_matches(&current.rustc, &original.rustc, false),
+        )?;
         Ok(())
     }
 
