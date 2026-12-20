@@ -197,3 +197,78 @@ fn a_full_chunk_may_end_exactly_at_the_limit() {
 }
 
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn probe_admission_rejects_path_redirects_and_preserves_command_failure() {
+    use chrono_host_bootstrap::bindings::{
+        absolute_tool, admit_compiler, declarations, probe_result, registry_tools,
+    };
+    use policy::DeclarationSource;
+    assert_eq!(
+        declarations::<u8, _, _>(DeclarationSource::Unbound, || panic!(), || panic!()),
+        Ok(None)
+    );
+    assert!(declarations::<u8, _, _>(DeclarationSource::Reject, || panic!(), || panic!()).is_err());
+    assert_eq!(
+        declarations(DeclarationSource::Direct, || Ok(3), || panic!()),
+        Ok(Some(3))
+    );
+    assert_eq!(
+        declarations::<u8, _, _>(
+            DeclarationSource::Registry,
+            || panic!(),
+            || Err("registry".into())
+        ),
+        Err("registry".into())
+    );
+    assert_eq!(
+        registry_tools::<u8, _, _>("v1", || panic!(), || "invalid".into()),
+        Err("invalid".into())
+    );
+    assert!(absolute_tool::<(), _>(false, "cargo", || panic!()).is_err());
+    assert!(admit_compiler(1, 2, "/a", Some("/b"), None, None).is_err());
+    assert!(admit_compiler(1, 2, "/a", None, None, Some("wrapper")).is_err());
+    assert_eq!(
+        admit_compiler(1, 2, "/a", Some("/a"), Some(""), None),
+        Ok((1, 2))
+    );
+    assert_eq!(
+        probe_result("a".into(), "b", Err("command".into()), "tool", None).unwrap_err(),
+        "command"
+    );
+    assert_eq!(
+        probe_result("a".into(), "b", Ok("v".into()), "tool", None).unwrap_err(),
+        "tool changed during version probe"
+    );
+    let e = probe_result("a".into(), "a", Ok("v".into()), "tool", Some("/tool")).unwrap();
+    assert_eq!(
+        (e.path.as_str(), e.sha256.as_str(), e.version.as_str()),
+        ("/tool", "a", "v")
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn a_receipt_requires_both_workers_and_a_terminal_exit_or_signal() {
+    use chrono_host_bootstrap::execution::terminal;
+    let status = Ok((None, Some(9)));
+    assert_eq!(terminal(status.clone(), Ok(1), Ok(2)), Ok((-9, 1, 2)));
+    assert_eq!(
+        terminal(Ok((Some(7), Some(9))), Ok(1), Ok(2)),
+        Ok((7, 1, 2))
+    );
+    assert!(terminal(Ok((None, Some(0))), Ok(1), Ok(2)).is_err());
+    assert_eq!(
+        terminal::<u8>(Err("wait".into()), Err("out".into()), Err("err".into())),
+        Err("wait".into())
+    );
+    assert_eq!(
+        terminal::<u8>(status.clone(), Err("out".into()), Err("err".into())),
+        Err("out".into())
+    );
+    assert_eq!(
+        terminal(status, Ok(1), Err("err".into())),
+        Err("err".into())
+    );
+}

@@ -71,6 +71,7 @@ pub struct Declarations {
 #[cfg(not(verus_keep_ghost))]
 impl Declarations {
     /// 注册表字节由当前源码读取方提供，历史端点仍只读取固定数据。
+    // verus-boundary 6086370be17258e48651535257f0c2514e74a8ca52b5dacb8ebdd6b6aa30f5c2 Decode JSON platform and source fields and supply typed direct and registry decoders to declarations and registry_tools.
     pub fn parse(
         config_bytes: &[u8],
         native: &NativePlatform,
@@ -94,39 +95,39 @@ impl Declarations {
             required,
             platform_matches,
         );
-        let tools = match source {
-            DeclarationSource::Reject => {
-                return Err("conflicting or missing native bootstrap binding declarations".into());
-            }
-            DeclarationSource::Unbound => return Ok(None),
-            DeclarationSource::Direct => typed::<Tools<Binding>>(&config["tool_bindings"])
-                .map_err(|e| {
+        let tools = declarations(
+            source,
+            || {
+                typed::<Tools<Binding>>(&config["tool_bindings"]).map_err(|e| {
                     format!("tool_bindings: use cargo and rustc with source rustup: {e}")
-                })?,
-            DeclarationSource::Registry => {
+                })
+            },
+            || {
                 let path: String = typed(&config["tool_bindings_registry"])?;
                 let bytes =
                     registry_bytes.ok_or("bootstrap toolchain registry bytes are missing")?;
                 let registered = json(bytes).map_err(|e| format!("{path}: {e}"))?;
-                if !policy::registry_matches(registered["schema"].as_str().unwrap_or("")) {
-                    return Err(format!(
-                        "{path}: use chrono-bootstrap-toolchains/v2 with platform tools"
-                    ));
-                }
-                let mut registry: Registry =
-                    typed(&registered).map_err(|e| format!("{path}: {e}"))?;
-                let key = format!("{}/{}", native.system, native.machine);
-                registry
-                    .platforms
-                    .remove(&key)
-                    .ok_or_else(|| format!("{path}: missing platforms.{key}"))?
-                    .tools
-            }
-        };
-        Ok(Some(Self { tools }))
+                registry_tools(
+                    registered["schema"].as_str().unwrap_or(""),
+                    || {
+                        let mut registry: Registry =
+                            typed(&registered).map_err(|e| format!("{path}: {e}"))?;
+                        let key = format!("{}/{}", native.system, native.machine);
+                        Ok(registry
+                            .platforms
+                            .remove(&key)
+                            .ok_or_else(|| format!("{path}: missing platforms.{key}"))?
+                            .tools)
+                    },
+                    || format!("{path}: use chrono-bootstrap-toolchains/v2 with platform tools"),
+                )
+            },
+        )?;
+        Ok(tools.map(|tools| Self { tools }))
     }
 
     /// Rustup selects both tools. Bind only the observations of this invocation.
+    // verus-boundary cd18d2e6aa57d3c264eece6d96658a15e7541123a30f2a0189ba82e42c0952a1 Supply Rustup path observations and canonicalized compiler and wrapper environment values to absolute_tool and admit_compiler.
     pub fn select(
         &self,
         root: &Path,
@@ -143,10 +144,9 @@ impl Declarations {
                 environment,
             )?;
             let path = PathBuf::from(output_text(output, "rustup which")?);
-            if !path.is_absolute() {
-                return Err(format!("rustup selected non-absolute {name} path"));
-            }
-            executable(root, &path, name, environment)
+            absolute_tool(path.is_absolute(), name, || {
+                executable(root, &path, name, environment)
+            })
         };
         let cargo = observe("cargo", &self.tools.cargo)?;
         let rustc = observe("rustc", &self.tools.rustc)?;
@@ -166,16 +166,16 @@ impl Declarations {
                 .map(|value| value.to_str().ok_or("non UTF-8 compiler wrapper"))
                 .transpose()
         };
-        if !policy::compiler_selection(
+        let (cargo, rustc) = admit_compiler(
+            cargo,
+            rustc,
             selected_compiler
                 .to_str()
                 .ok_or("non UTF-8 compiler path")?,
             inherited,
             wrapper("RUSTC_WRAPPER")?,
             wrapper("RUSTC_WORKSPACE_WRAPPER")?,
-        ) {
-            return Err("inherited compiler selection or wrapper differs from binding".into());
-        }
+        )?;
         Ok(Tools { cargo, rustc })
     }
 }
@@ -193,6 +193,7 @@ fn physical_file(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b3fbaf629787bc5b7546ac517312866414a621a69dc26ce03ef19868cf9b2b89 Observe regular files and hashes before and after the version command, supplying output_text and path conversion to probe_result.
 fn executable(
     root: &Path,
     path: &Path,
@@ -204,15 +205,13 @@ fn executable(
     let output = capture(root, path, &["--version"], environment)?;
     physical_file(path)?;
     let (after, _) = file_identity(path)?;
-    let version = output_text(output, name)?;
-    if !probe_unchanged(&before, &after) {
-        return Err(format!("{name} changed during version probe"));
-    }
-    Ok(Executable {
-        path: path.to_str().ok_or("non UTF-8 executable path")?.to_owned(),
-        sha256: before,
-        version,
-    })
+    probe_result(
+        before,
+        &after,
+        output_text(output, name),
+        name,
+        path.to_str(),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -249,7 +248,7 @@ pub(crate) fn output_text(output: Output, name: &str) -> Result<String, String> 
 }
 
 #[cfg(verus_keep_ghost)]
-use super::artifact_identity::equal_text;
+use super::{self as policy, DeclarationSource, Executable, artifact_identity::equal_text};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::artifact_identity::equal_text;
 #[cfg(not(verus_keep_ghost))]
@@ -258,6 +257,92 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+
+pub fn declarations<T,D,R>(source:DeclarationSource, direct:D,registry:R)
+    -> (out:Result<Option<T>,String>)
+    where D:FnOnce()->Result<T,String>,R:FnOnce()->Result<T,String>,
+    requires direct.requires(()), registry.requires(()),
+    ensures match source {
+        DeclarationSource::Reject => out.is_err() &&
+            out->Err_0@ == "conflicting or missing native bootstrap binding declarations"@,
+        DeclarationSource::Unbound => out == Ok(None),
+        DeclarationSource::Direct => match out {
+            Ok(Some(t)) => direct.ensures((),Ok::<T,String>(t)),
+            Err(e) => direct.ensures((),Err::<T,String>(e)),
+            _ => false,
+        },
+        DeclarationSource::Registry => match out {
+            Ok(Some(t)) => registry.ensures((),Ok::<T,String>(t)),
+            Err(e) => registry.ensures((),Err::<T,String>(e)),
+            _ => false,
+        },
+    },
+{
+    match source {
+        DeclarationSource::Reject => Err("conflicting or missing native bootstrap binding declarations".to_string()),
+        DeclarationSource::Unbound => Ok(None),
+        DeclarationSource::Direct => Ok(Some(direct()?)),
+        DeclarationSource::Registry => Ok(Some(registry()?)),
+    }
+}
+
+pub fn registry_tools<T,F,G>(schema:&str, decode:F, invalid:G) -> (out:Result<T,String>)
+    where F:FnOnce()->Result<T,String>, G:FnOnce()->String,
+    requires decode.requires(()), invalid.requires(()),
+    ensures if schema@ == "chrono-bootstrap-toolchains/v2"@ { decode.ensures((),out) }
+        else { out.is_err() && invalid.ensures((),out->Err_0) },
+{
+    if !policy::registry_matches(schema) { return Err(invalid()); }
+    decode()
+}
+
+pub fn absolute_tool<T,F:FnOnce()->Result<T,String>>(absolute:bool,name:&str,probe:F)
+    -> (out:Result<T,String>)
+    requires probe.requires(()),
+    ensures if absolute { probe.ensures((),out) }
+        else { out.is_err() && out->Err_0@ == "rustup selected non-absolute "@ + name@ + " path"@ },
+{
+    if !absolute {
+        let mut msg="rustup selected non-absolute ".to_string();
+        msg.push_str(name);
+        msg.push_str(" path");
+        return Err(msg);
+    }
+    probe()
+}
+
+pub fn admit_compiler<T>(cargo:T, rustc:T, selected:&str, inherited:Option<&str>, wrapper:Option<&str>,
+    workspace:Option<&str>) -> (out:Result<(T,T),String>)
+    ensures if (inherited.is_none() || inherited.unwrap()@ == ""@ || inherited.unwrap()@ == selected@)
+        && (wrapper.is_none() || wrapper.unwrap()@ == ""@)
+        && (workspace.is_none() || workspace.unwrap()@ == ""@) { out == Ok((cargo,rustc)) }
+        else { out.is_err() && out->Err_0@ == "inherited compiler selection or wrapper differs from binding"@ },
+{
+    if !policy::compiler_selection(selected,inherited,wrapper,workspace) {
+        return Err("inherited compiler selection or wrapper differs from binding".to_string());
+    }
+    Ok((cargo,rustc))
+}
+
+pub fn probe_result(before:String,after:&str,version:Result<String,String>,name:&str,path:Option<&str>)
+    -> (out:Result<Executable,String>)
+    ensures if version.is_err() { out == Err(version->Err_0) }
+        else if before@ != after@ { out.is_err() && out->Err_0@ == name@ + " changed during version probe"@ }
+        else if path.is_none() { out.is_err() && out->Err_0@ == "non UTF-8 executable path"@ }
+        else { out.is_ok() && out->Ok_0.path@ == path.unwrap()@ && out->Ok_0.version == version->Ok_0
+            && out->Ok_0.sha256 == before },
+{
+    let version=version?;
+    if !probe_unchanged(before.as_str(),after) {
+        let mut message=name.to_string();
+        message.push_str(" changed during version probe");
+        return Err(message);
+    }
+    let path=match path { Some(value)=>value.to_string(),None=>return Err("non UTF-8 executable path".to_string()) };
+    Ok(Executable{path,sha256:before,version})
+}
+
+
 /// Compare only observations from opposite ends of the same command.
 pub fn probe_unchanged(before:&str,after:&str) -> (valid:bool)
     ensures valid == (before@ == after@),
