@@ -1226,3 +1226,37 @@ fn final_binary_needs_a_bound_matching_compiler_output() {
     assert!(final_original(false).is_err());
     assert!(final_original(true).is_ok());
 }
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn batch_rejects_cycles_and_never_publishes_links_after_an_install_error() {
+    use policy::ci_batch::*;
+    assert_eq!(expand_link(false, 1, 2), None);
+    assert_eq!(expand_link(true, 1, 2), Some((1, 2)));
+    let mut line = b"keep:".to_vec();
+    assert!(!refresh_asset(
+        &mut line,
+        b"asset?old",
+        b"prefix",
+        Some(b"tag/a?old"),
+        b"x"
+    ));
+    assert_eq!(&line, b"keep:prefix");
+    assert!(refresh_asset(
+        &mut line,
+        b"asset",
+        b"prefix",
+        Some(b"tag/a"),
+        b"x"
+    ));
+    assert_eq!(&line, b"keep:prefixasset?request=x");
+    assert_eq!(
+        tool_target(Some("fixed"), || panic!()),
+        Ok::<_, u8>("fixed")
+    );
+    assert_eq!(install_batch(true, || Err::<u8, _>(3), || panic!()), Err(3));
+    assert_eq!(install_batch(true, || Ok(1), || Err(4)), Err(4));
+    assert_eq!(
+        install_batch(false, || panic!(), || Ok(())),
+        Ok::<Option<u8>, u8>(None)
+    );
+}
