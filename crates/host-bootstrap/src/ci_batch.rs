@@ -2,6 +2,156 @@
 use vstd::prelude::*;
 
 verus! {
+pub enum Component<T> { Fixed(T), Download, Missing }
+pub fn component<T>(hosted: bool, fixed: Option<T>) -> (selected: Component<T>)
+    ensures selected == match fixed {
+        Some(value) => Component::Fixed(value),
+        None => if hosted { Component::Missing } else { Component::Download },
+    },
+{
+    match fixed {
+        Some(value) => Component::Fixed(value),
+        None => if hosted { Component::Missing } else { Component::Download },
+    }
+}
+
+pub enum Storage<T> { Direct(T), Xdg(T), Home }
+
+pub fn storage<T>(custom: Option<T>, mise: Option<T>, xdg: Option<T>) -> (path: Storage<T>)
+    ensures path == match (custom, mise, xdg) {
+        (Some(value), _, _) => Storage::Direct(value),
+        (_, Some(value), _) => Storage::Direct(value),
+        (_, _, Some(value)) => Storage::Xdg(value),
+        _ => Storage::Home,
+    },
+{
+    match store_source(custom.is_some(), mise.is_some(), xdg.is_some()) {
+        Store::Override => Storage::Direct(custom.expect("override selected")),
+        Store::Mise => Storage::Direct(mise.expect("mise selected")),
+        Store::Xdg => Storage::Xdg(xdg.expect("xdg selected")),
+        Store::Home => Storage::Home,
+    }
+}
+
+pub enum Failure { Child(u8), Error(String) }
+
+pub fn batch_result(result: Result<(), Failure>) -> (status: Result<u8, String>)
+    ensures status == match result {
+        Ok(()) => Ok(0u8), Err(Failure::Child(code)) => Ok(code),
+        Err(Failure::Error(message)) => Err(message),
+    },
+{
+    match result {
+        Ok(()) => Ok(0), Err(Failure::Child(code)) => Ok(code),
+        Err(Failure::Error(message)) => Err(message),
+    }
+}
+
+pub fn child_output<T>(success: bool, exit: u8, stdout: T) -> (out: Result<T,Failure>)
+    ensures out == if success { Ok(stdout) } else { Err(Failure::Child(exit)) },
+{
+    if success { Ok(stdout) } else { Err(Failure::Child(exit)) }
+}
+
+pub enum Admission { Invalid, Denied, Allowed }
+
+pub fn executable<F: FnOnce() -> bool>(valid_path: bool, check: F) -> (result: Admission)
+    requires valid_path ==> check.requires(()),
+    ensures match result {
+        Admission::Invalid => !valid_path,
+        Admission::Denied => valid_path && check.ensures((), false),
+        Admission::Allowed => valid_path && check.ensures((), true),
+    },
+{
+    if !valid_path { Admission::Invalid }
+    else if !check() { Admission::Denied } else { Admission::Allowed }
+}
+
+pub open spec fn name_byte(b: u8, variable: bool, first: bool) -> bool {
+    (65 <= b <= 90) || (97 <= b <= 122) || (48 <= b <= 57 && (!variable || !first))
+        || (variable && b == 95) || (!variable && !first && b == 45)
+}
+
+pub open spec fn valid_token(value: Seq<u8>, variable: bool) -> bool {
+    value.len() > 0 && forall|i:int| 0 <= i < value.len() ==> name_byte(#[trigger] value[i], variable, i == 0)
+}
+
+pub fn token(bytes: &[u8], variable: bool) -> (ok: bool)
+    ensures ok == valid_token(bytes@,variable),
+{
+    if bytes.is_empty() { return false; }
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(), forall|j:int| 0 <= j < i ==> name_byte(#[trigger] bytes@[j],variable,j == 0),
+        decreases bytes.len() - i,
+    {
+        let b = bytes[i];
+        if !(65 <= b && b <= 90 || 97 <= b && b <= 122
+            || 48 <= b && b <= 57 && (!variable || i != 0)
+            || variable && b == 95 || !variable && i != 0 && b == 45) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub open spec fn known_component(tools: Seq<String>, pair: (String,String)) -> bool {
+    super::name_member(tools, pair.0@) && valid_token(vstd::utf8::encode_utf8(pair.1@), true)
+}
+
+pub fn declared(storage: &[u8], stage: &[u8], tools: &Vec<String>, components: &[(String,String)]) -> (ok: bool)
+    ensures ok == (valid_token(storage@,true) && stage.len() > 0
+        && (forall|i:int| 0 <= i < stage.len() ==> stage@[i] != 47)
+        && (forall|i:int| 0 <= i < tools.len() ==> valid_token(vstd::utf8::encode_utf8((#[trigger] tools@[i])@),false))
+        && (forall|i:int| 0 <= i < components.len() ==> known_component(tools@, #[trigger] components@[i]))),
+{
+    if !token(storage,true) || stage.is_empty() { return false; }
+    let mut k = 0;
+    while k < stage.len()
+        invariant k <= stage.len(), forall|j:int| 0 <= j < k ==> stage@[j] != 47,
+        decreases stage.len() - k,
+    {
+        if stage[k] == 47 { return false; }
+        k += 1;
+    }
+    let mut i = 0;
+    while i < tools.len()
+        invariant i <= tools.len(), forall|j:int| 0 <= j < i ==> valid_token(vstd::utf8::encode_utf8((#[trigger] tools@[j])@),false),
+        decreases tools.len() - i,
+    {
+        if !token(tools[i].as_str().as_bytes(),false) { return false; }
+        i += 1;
+    }
+    let mut n = 0;
+    while n < components.len()
+        invariant n <= components.len(), forall|j:int| 0 <= j < n ==> known_component(tools@, #[trigger] components@[j]),
+        decreases components.len() - n,
+    {
+        let pair = &components[n];
+        if !super::contains_name(tools, pair.0.as_str()) || !token(pair.1.as_str().as_bytes(), true) {
+            assert(!known_component(tools@, *pair));
+            return false;
+        }
+        n += 1;
+    }
+    true
+}
+
+pub fn rust_flag(count: usize, first: &[u8]) -> (choice: Option<bool>)
+    ensures choice == if count == 0 { Some(false) }
+        else if count != 1 { None }
+        else if first@ == b"--with-rust"@ || first@ == b"--with-rust=true"@ { Some(true) }
+        else if first@ == b"--with-rust=false"@ { Some(false) } else { None },
+{
+    if count == 0 { return Some(false); }
+    if count != 1 { return None; }
+    if super::artifact_identity::equal_bytes(first,b"--with-rust")
+        || super::artifact_identity::equal_bytes(first,b"--with-rust=true") { Some(true) }
+    else if super::artifact_identity::equal_bytes(first,b"--with-rust=false") { Some(false) }
+    else { None }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Store { Override, Mise, Xdg, Home }
 pub fn store_source(custom: bool, mise: bool, xdg: bool) -> (source: Store)
@@ -47,7 +197,7 @@ pub use native::install;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{Link, Store, binding, install_rust, plain_asset, store_source};
+    use super::{Component, Failure, Link, Storage, binding, install_rust, plain_asset};
     use crate::{
         template::{command_path_end, component_path, with_ci_manager},
         verified_bindings::{ci_storage, native_policy::shell_exit},
@@ -77,38 +227,30 @@ mod native {
         components: Vec<(String, String)>,
     }
 
-    fn variable_name(name: &str) -> bool {
-        let mut bytes = name.bytes();
-        bytes
-            .next()
-            .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
-            && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
-    }
-
+    // verus-boundary f657b33d9eaec0d965f87f5671edcfc4f115e9db193cb51e7428bc7a18340edd Read a nonempty OS variable without assuming UTF-8.
     fn nonempty(name: &str) -> Option<OsString> {
         env::var_os(name).filter(|v| !v.is_empty())
     }
 
+    // verus-boundary f6bc73eec914e2e8665066b9310fb85c0144774ccbd73417e8a6efbb78c21b67 Append a literal suffix to a native OsString and construct a path.
     fn with_suffix(mut base: OsString, suffix: &str) -> PathBuf {
         base.push(suffix);
         PathBuf::from(base)
     }
 
+    // verus-boundary bc17da5f956f91f27713bd7aa5898f6373fd20659304609d2e3667056abd704c Read the OS overrides and apply the verified storage precedence to native directory names.
     fn data_directory(name: &str) -> Result<PathBuf, String> {
         let custom = nonempty(name);
         let mise = nonempty("MISE_DATA_DIR");
         let xdg = nonempty("XDG_DATA_HOME");
-        Ok(
-            match store_source(custom.is_some(), mise.is_some(), xdg.is_some()) {
-                Store::Override => PathBuf::from(custom.unwrap()),
-                Store::Mise => PathBuf::from(mise.unwrap()),
-                Store::Xdg => with_suffix(xdg.unwrap(), "/mise"),
-                Store::Home => with_suffix(
-                    env::var_os("HOME").ok_or("HOME: parameter not set")?,
-                    "/.local/share/mise",
-                ),
-            },
-        )
+        Ok(match super::storage(custom, mise, xdg) {
+            Storage::Direct(path) => PathBuf::from(path),
+            Storage::Xdg(path) => with_suffix(path, "/mise"),
+            Storage::Home => with_suffix(
+                env::var_os("HOME").ok_or("HOME: parameter not set")?,
+                "/.local/share/mise",
+            ),
+        })
     }
 
     // Expand each existing symbolic link before traversing subsequent components,
@@ -204,16 +346,14 @@ mod native {
         out
     }
 
-    enum Failure {
-        Child(u8),
-        Error(String),
-    }
     type ResultStep<T> = Result<T, Failure>;
     impl From<io::Error> for Failure {
+        // verus-boundary 45639617fd1248b353eb2a6bbd9a5194e7f27422e32e520c2da79891059aebd3 Render an operating-system I/O error as the batch error diagnostic.
         fn from(e: io::Error) -> Self {
             Self::Error(e.to_string())
         }
     }
+    // verus-boundary a2fa0386cda862db15e6798ffb737517fc3779d6270d2d0c5bb657052b2502cd Launch and capture a native process, feeding child_output the shell_exit code and bytes.
     fn child(command: &mut Command, capture: bool) -> ResultStep<OsString> {
         command
             .stdin(Stdio::inherit())
@@ -224,13 +364,11 @@ mod native {
                 Stdio::inherit()
             });
         let result = command.output()?;
-        if !result.status.success() {
-            return Err(Failure::Child(shell_exit(
-                result.status.code(),
-                result.status.signal(),
-            )));
-        }
-        let mut path = result.stdout;
+        let mut path = super::child_output(
+            result.status.success(),
+            shell_exit(result.status.code(), result.status.signal()),
+            result.stdout,
+        )?;
         path.truncate(command_path_end(&path));
         Ok(OsString::from_vec(path))
     }
@@ -248,14 +386,16 @@ mod native {
         let mut fallback = Vec::new();
         let mut selected = std::collections::BTreeMap::new();
         for (name, variable) in &request.components {
-            let fixed = nonempty(variable);
-            if hosted && fixed.is_none() {
-                return Err(Failure::Error(format!(
-                    "{variable}: missing fixed {name} from the installation Action"
-                )));
-            }
-            if let Some(path) = fixed {
-                selected.insert(name, path);
+            match super::component(hosted, nonempty(variable)) {
+                Component::Missing => {
+                    return Err(Failure::Error(format!(
+                        "{variable}: missing fixed {name} from the installation Action"
+                    )));
+                }
+                Component::Download => (),
+                Component::Fixed(path) => {
+                    selected.insert(name, path);
+                }
             }
         }
         for name in &request.tools {
@@ -266,15 +406,19 @@ mod native {
                 let mut prefix = nonempty("RUNNER_TEMP")
                     .ok_or_else(|| Failure::Error("RUNNER_TEMP: missing runner temp".into()))?;
                 prefix.push("/chrono-component.");
-                if !component_path(
+                let valid = component_path(
                     path.as_bytes(),
                     prefix.as_bytes(),
                     format!("/{name}").as_bytes(),
-                ) {
-                    return Err(Failure::Error(format!("Invalid verified {name} path")));
-                }
-                if rustix::fs::access(Path::new(path), rustix::fs::Access::EXEC_OK).is_err() {
-                    return Err(Failure::Child(1));
+                );
+                match super::executable(valid, || {
+                    rustix::fs::access(Path::new(path), rustix::fs::Access::EXEC_OK).is_ok()
+                }) {
+                    super::Admission::Invalid => {
+                        return Err(Failure::Error(format!("Invalid verified {name} path")));
+                    }
+                    super::Admission::Denied => return Err(Failure::Child(1)),
+                    super::Admission::Allowed => (),
                 }
             } else {
                 fallback.push(format!("http:{name}"));
@@ -373,19 +517,12 @@ mod native {
         let request: Request =
             serde_json::from_slice(&fs::read(request_path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-        if !variable_name(&request.storage_override)
-            || request.stage_prefix.is_empty()
-            || request.stage_prefix.contains('/')
-            || request.tools.iter().any(|name| {
-                name.is_empty()
-                    || name.starts_with('-')
-                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-            || request
-                .components
-                .iter()
-                .any(|(name, variable)| !request.tools.contains(name) || !variable_name(variable))
-        {
+        if !super::declared(
+            request.storage_override.as_bytes(),
+            request.stage_prefix.as_bytes(),
+            &request.tools,
+            &request.components,
+        ) {
             return Err("invalid batch installer declaration".into());
         }
         let checkout = env::current_dir().map_err(|e| e.to_string())?;
@@ -397,27 +534,24 @@ mod native {
             );
             return Ok(2);
         }
-        let rust = match flags {
-            [] => false,
-            [f] if f == "--with-rust" || f == "--with-rust=true" => true,
-            [f] if f == "--with-rust=false" => false,
-            _ => return Err("expected --with-rust or --with-rust=true|false".into()),
-        };
+        let rust = super::rust_flag(
+            flags.len(),
+            flags.first().map_or(&[][..], |flag| flag.as_bytes()),
+        )
+        .ok_or("expected --with-rust or --with-rust=true|false")?;
         with_ci_manager(
             &request.stage_prefix,
             Some(data.as_os_str()),
-            |manager, stage, hosted, _| match batch(
-                &request,
-                &checkout,
-                &data,
-                manager,
-                stage,
-                hosted,
-                install_rust(hosted, rust),
-            ) {
-                Ok(()) => Ok(0),
-                Err(Failure::Child(code)) => Ok(code),
-                Err(Failure::Error(msg)) => Err(msg),
+            |manager, stage, hosted, _| {
+                super::batch_result(batch(
+                    &request,
+                    &checkout,
+                    &data,
+                    manager,
+                    stage,
+                    hosted,
+                    install_rust(hosted, rust),
+                ))
             },
         )
     }

@@ -2048,3 +2048,72 @@ fn immutable_git_reply_is_one_exact_tree_with_one_lf() {
         assert!(!exact_tree(line, b"abc"));
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn batch_request_validates_names_and_flags_before_installing() {
+    use policy::ci_batch::{declared, rust_flag, token};
+    let tools = vec!["cargo-1".into(), "9".into()];
+    let components = [("cargo-1".into(), "_FIXED_0".into())];
+    assert!(declared(b"CHRONO_OVERRIDE", b"tmp.", &tools, &components));
+    assert!(!declared(b"1", b"tmp.", &tools, &components));
+    assert!(!declared(b"M", b"tmp/escape", &tools, &components));
+    assert!(!declared(
+        b"M",
+        b"tmp",
+        &tools,
+        &[("other".into(), "FIXED".into())]
+    ));
+    assert!(!declared(
+        b"M",
+        b"tmp",
+        &tools,
+        &[("9".into(), "BAD-NAME".into())]
+    ));
+    for invalid in [b"" as &[u8], b"-flag", b"a_b", b"\xff"] {
+        assert!(!token(invalid, false));
+    }
+    assert_eq!(rust_flag(0, b""), Some(false));
+    assert_eq!(rust_flag(1, b"--with-rust=true"), Some(true));
+    assert_eq!(rust_flag(1, b"--with-rust=false"), Some(false));
+    assert_eq!(rust_flag(2, b"--with-rust"), None);
+    assert_eq!(rust_flag(1, b"\xff"), None);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn fixed_installation_never_downgrades_a_hosted_component_failure() {
+    use policy::ci_batch::{
+        Admission, Component, Failure, Storage, batch_result, child_output, component, executable,
+        storage,
+    };
+    assert!(matches!(component::<u8>(true, None), Component::Missing));
+    assert!(matches!(component::<u8>(false, None), Component::Download));
+    assert!(matches!(component(false, Some(7)), Component::Fixed(7)));
+    assert!(matches!(
+        storage(Some(1), Some(2), Some(3)),
+        Storage::Direct(1)
+    ));
+    assert!(matches!(
+        storage(None, Some(2), Some(3)),
+        Storage::Direct(2)
+    ));
+    assert!(matches!(storage(None, None, Some(3)), Storage::Xdg(3)));
+    assert!(matches!(storage::<u8>(None, None, None), Storage::Home));
+    assert!(matches!(
+        executable(false, || panic!("invalid path")),
+        Admission::Invalid
+    ));
+    assert!(matches!(executable(true, || false), Admission::Denied));
+    assert!(matches!(executable(true, || true), Admission::Allowed));
+    assert!(matches!(
+        child_output(false, 127, 3),
+        Err(Failure::Child(127))
+    ));
+    assert!(matches!(child_output(true, 0, 3), Ok(3)));
+    assert_eq!(batch_result(Err(Failure::Child(137))), Ok(137));
+    assert_eq!(
+        batch_result(Err(Failure::Error("disk".into()))),
+        Err("disk".into())
+    );
+}
