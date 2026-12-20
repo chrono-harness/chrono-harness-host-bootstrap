@@ -2885,3 +2885,118 @@ fn registration_seeds_match_only_local_paths_and_preserve_missing_positions() {
     assert_eq!(report_byte(127), None);
     assert_eq!(report_byte(0xd800), None);
 }
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn phases_and_cache_links_respect_installation_and_failure_order() {
+    use chrono_host_bootstrap::verified_bindings::managed_check::{
+        Installer::*, Phase, PhaseStep::*, install_source, internal_phase, link_owner, phase_name,
+        phase_steps,
+    };
+    assert!(internal_phase(2, b"--native-in-directory"));
+    assert!(!internal_phase(1, b"--native-in-directory"));
+    assert_eq!(phase_name(b"--native"), Some(Phase::Native));
+    assert_eq!(phase_name(b"verify"), Some(Phase::Verify));
+    assert_eq!(phase_name(b"build "), None);
+    assert_eq!(
+        phase_steps(Phase::Build),
+        [Mkdir, Physical, Product, Tests, Build, Prepare]
+    );
+    assert_eq!(
+        phase_steps(Phase::Verify),
+        [Mkdir, Physical, Build, Test, Library, Sources, Receipts]
+    );
+    assert_eq!(
+        phase_steps(Phase::Native),
+        [
+            Mkdir, Physical, Product, Tests, Build, Prepare, Test, Library, Sources
+        ]
+    );
+    assert_eq!(link_owner(b"same", b"same", || panic!()), 0);
+    assert_eq!(link_owner(b"old", b"new", || 33), 33);
+    assert_eq!(install_source(true, true, || panic!()), Hosted);
+    assert_eq!(install_source(false, true, || false), Missing);
+    assert_eq!(install_source(true, false, || true), Mise);
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn native_recipe_selection_and_two_stage_candidate_failures() {
+    use NativePlan::*;
+    use chrono_host_bootstrap::verified_bindings::component_check::*;
+    assert_eq!(
+        native_plan(Some(8), Some(2), Some(true), true, true, false),
+        Registration(8)
+    );
+    assert_eq!(
+        native_plan(None::<u8>, Some(2), Some(true), true, true, false),
+        Candidate(2)
+    );
+    assert_eq!(
+        native_plan::<u8, u8>(None, None, Some(false), true, true, false),
+        Dependencies(false)
+    );
+    assert_eq!(
+        native_plan::<u8, u8>(None, None, None, false, false, true),
+        Direct(true)
+    );
+    assert_eq!(
+        native_plan::<u8, u8>(None, None, None, false, false, false),
+        Direct(false)
+    );
+    assert_eq!(
+        build_output(Some("candidate"), true),
+        ("cargo.jsonl", Some("candidate"), Some("product"))
+    );
+    assert_eq!(build_output::<u8>(None, false), ("build.jsonl", None, None));
+    assert_eq!(child_options(true, true, true, false), (false, true, false));
+    assert_eq!(child_options(false, false, true, true), (true, false, true));
+    assert_eq!(
+        candidate_pair::<_, u8, _>(capture_result(false, 7, "bad"), |_| panic!()),
+        Err(7)
+    );
+    assert_eq!(
+        candidate_pair::<_, u8, _>(Ok("candidate"), |program| {
+            assert_eq!(*program, "candidate");
+            Err(45)
+        }),
+        Ok(("candidate", Err(45)))
+    );
+    assert_eq!(
+        candidate_pair(Ok(4), |program| Ok(*program + 1)),
+        Ok((4, Ok(5)))
+    );
+    assert_eq!(
+        local_action(LocalStep::Install, None::<u8>),
+        LocalAction::Shell
+    );
+    assert_eq!(
+        local_action(LocalStep::Install, Some(3)),
+        LocalAction::Managed(3)
+    );
+    assert_eq!(local_action(LocalStep::Run, Some(3)), LocalAction::Check);
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn metadata_errors_signals_and_unusable_output_stop_before_consumption() {
+    use chrono_host_bootstrap::verified_bindings::component_check::*;
+    assert_eq!(metadata_status(31, || panic!()), Err(31));
+    assert!(!valid_packages(None, |_| panic!()));
+    assert!(!valid_packages(Some(3), |i| match i {
+        0 => true,
+        1 => false,
+        _ => panic!(),
+    }));
+    assert!(valid_packages(Some(2), |_| true));
+    assert_eq!(selection_output(Ok((false, "unusable"))), None);
+    assert_eq!(selection_output(Ok((true, "library"))), Some("library"));
+    assert_eq!(before_effect(15, || panic!()), 143);
+    assert_eq!(before_effect(0, || 13), 13);
+    assert!(signal_if_empty(2, 2));
+    assert!(!signal_if_empty(15, 2));
+    assert_eq!(install_signal::<u8, u8, _>(true, || panic!()), Ok(None));
+    assert_eq!(install_signal::<u8, u8, _>(false, || Err(3)), Err(3));
+    assert_eq!(
+        member(Some("interrupt"), true, 0),
+        PipelineMember::Signal("interrupt")
+    );
+    assert_eq!(member(None::<u8>, false, 13), PipelineMember::Exit(13));
+}
