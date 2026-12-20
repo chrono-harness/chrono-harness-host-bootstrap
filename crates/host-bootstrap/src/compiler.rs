@@ -1,6 +1,6 @@
 //! Calls to the installed runner's public JSON commands.
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_bindings::{CompilerError, compiler_output};
+use crate::verified_bindings::query_bytes;
 #[cfg(not(verus_keep_ghost))]
 use serde::{Serialize, de::DeserializeOwned};
 #[cfg(not(verus_keep_ghost))]
@@ -20,7 +20,7 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7695f4e7a2f895e9bb4ad12160b9e94667eefcfafb07d2a7d88b971ef8d618d6 Run the installed child and its stdin writer, then decode the runner_result and compiler_output selection.
+// verus-boundary 98345d6cf09e7c61391655ed166ecc9727cc85b29ad94bf0c1608d3e9d2f7552 Run the child and writer, decode UTF-8 and JSON after runner_result and query_bytes, and truncate at runner_diagnostic_length.
 pub fn query<T: DeserializeOwned>(operation: &str, input: &impl Serialize) -> Result<T, String> {
     let mut data = serde_json::to_vec(input).map_err(|e| e.to_string())?;
     data.push(b'\n');
@@ -43,20 +43,21 @@ pub fn query<T: DeserializeOwned>(operation: &str, input: &impl Serialize) -> Re
             .map_err(|_| String::from("runner stdin writer panicked"))
             .map(|result| result.map_err(|error| error.to_string())),
     )?;
-    let stdout = compiler_output(
+    let stdout = query_bytes(
         output.status.success(),
         output.stdout,
         output.stderr,
         written,
-    )
-    .map_err(|error| match error {
-        CompilerError::Status => format!("chrono-harness {operation}: {}", output.status),
-        CompilerError::Diagnostic(bytes) => match String::from_utf8(bytes) {
-            Ok(message) => message.trim_end_matches('\n').to_owned(),
+        || format!("chrono-harness {operation}: {}", output.status),
+        |bytes| match String::from_utf8(bytes) {
+            Ok(mut message) => {
+                message.truncate(runner_diagnostic_length(message.as_bytes()));
+                message
+            }
             Err(error) => error.to_string(),
         },
-        CompilerError::Write(error) => error,
-    })?;
+        |error| error,
+    )?;
     serde_json::from_slice(&stdout).map_err(|error| error.to_string())
 }
 
@@ -94,6 +95,20 @@ pub fn proof_rows(contract: &OutputContract, rows: &[&str]) -> Result<Vec<Option
 }
 
 verus! {
+pub fn runner_diagnostic_length(bytes:&[u8]) -> (length:usize)
+    ensures length <= bytes.len(),
+        length > 0 ==> bytes[length - 1] != 10,
+        forall|i:int| length <= i < bytes.len() ==> bytes[i] == 10,
+{
+    let mut end = bytes.len();
+    while end > 0 && bytes[end-1] == 10
+        invariant end <= bytes.len(),
+            forall|i:int| end <= i < bytes.len() ==> bytes[i] == 10,
+        decreases end,
+    { end -= 1; }
+    end
+}
+
 pub fn checked_proof_rows(expected: usize, replies: Vec<Option<bool>>)
     -> (result: Result<Vec<Option<bool>>, &'static str>)
     ensures match result {

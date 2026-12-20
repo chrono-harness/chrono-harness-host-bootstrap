@@ -90,6 +90,56 @@ pub fn tool_available<F:FnOnce()->bool>(name:&str,prerequisite:bool,tool:&str,co
 }
 
 
+pub fn declared_path<P,F:FnOnce()->Result<P,String>,D:FnOnce()->String>(
+    bytes:&[u8], prefix:&[u8], resolve:F, invalid:D,
+) -> (result:Result<P,String>)
+    requires resolve.requires(()), invalid.requires(()),
+    ensures if bytes.len() > 0 && prefix.len() <= bytes.len()
+        && (forall|i:int| 0 <= i < prefix.len() ==> bytes[i] == prefix[i])
+        && (forall|i:int| 0 <= i < bytes.len() ==> !policy::bad_path_byte(bytes@, i)) {
+        resolve.ensures((),result)
+    } else { result.is_err() && invalid.ensures((),result->Err_0) },
+{
+    if !policy::host_path(bytes,prefix) { return Err(invalid()); }
+    resolve()
+}
+
+pub fn report_file<'a,P,F:FnOnce(&'a str)->Result<P,String>>(declared:Option<&'a str>, resolve:F)
+    -> (out:Result<P,String>)
+    requires forall|s:&'a str| resolve.requires((s,)),
+    ensures match declared {
+        Some(path) => resolve.ensures((path,),out),
+        None => out.is_err() && out->Err_0@ == "bootstrap consumer requires a current report path"@,
+    },
+{
+    let Some(path) = declared else {
+        return Err("bootstrap consumer requires a current report path".to_string());
+    };
+    resolve(path)
+}
+
+/// Retain the scope alongside the read lease through the physical read.
+pub fn input_lease<S,L,E,A:FnOnce()->Result<S,E>,R:FnOnce(&S)->Result<L,E>>(
+    named:bool, state:bool, acquire:A, retain:R,
+) -> (out:Result<Option<(L,S)>,E>)
+    requires acquire.requires(()), forall|s:&S| retain.requires((s,)),
+    ensures if named || state {
+        match out {
+            Ok(Some((lease,scope))) => acquire.ensures((),Ok::<S,E>(scope))
+                && retain.ensures((&scope,),Ok::<L,E>(lease)),
+            Err(e) => acquire.ensures((),Err::<S,E>(e))
+                || exists|s:S| #[trigger] acquire.ensures((),Ok::<S,E>(s))
+                    && retain.ensures((&s,),Err::<L,E>(e)),
+            _ => false,
+        }
+    } else { out == Ok(None) },
+{
+    if !guarded_input(named,state) { return Ok(None); }
+    let scope = acquire()?;
+    let lease = retain(&scope)?;
+    Ok(Some((lease,scope)))
+}
+
 pub fn guarded_input(named_owner: bool, state_input: bool) -> (guard: bool)
     ensures guard == (named_owner || state_input),
 {
@@ -223,12 +273,14 @@ pub struct Profile {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4f6354e4b72c18ed33099a09fa9982e5b9a6409666eff331223c76434ee2ae38 Convert a host_path admission into the checked native path or diagnostic.
+// verus-boundary 937c5e3bebffb8940c54a7be44fed48ff0c7bdbd38972cafbc3849c319dd9f9e Supply checked_path and render the original declaration for declared_path.
 pub fn path(root: &Path, declared: &str, prefix: &[u8]) -> Result<PathBuf, String> {
-    if !policy::host_path(declared.as_bytes(), prefix) {
-        return Err(format!("invalid bootstrap path: {declared}"));
-    }
-    crate::files::checked_path(root, declared)
+    declared_path(
+        declared.as_bytes(),
+        prefix,
+        || crate::files::checked_path(root, declared),
+        || format!("invalid bootstrap path: {declared}"),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -238,19 +290,19 @@ pub fn read(root: &Path, declared: &str, prefix: &[u8]) -> Result<Vec<u8>, Strin
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4bbf31f4d0ccbaa0bf0d6c049b818d9b828549adeb390f7d0806196a807c9029 Acquire the guarded_input lease and read the physical OS file while the lease is live.
+// verus-boundary cf5acc486e5a44e94b5386cec0a4fd19eebd32c74f7a0881230f7b48bfb0874b Use input_lease to retain the native scope while reading the physical OS file.
 pub(crate) fn read_original(
     root: &Path,
     declared: &str,
     prefix: &[u8],
     report_slot: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    let needs_guard = guarded_input(report_slot.is_some(), prefix == b".chrono-harness/state/");
-    let scope = needs_guard.then(|| retention::scope(root)).transpose()?;
-    let _original = scope
-        .as_ref()
-        .map(|scope| scope.read(declared, report_slot))
-        .transpose()?;
+    let _original = input_lease(
+        report_slot.is_some(),
+        prefix == b".chrono-harness/state/",
+        || retention::scope(root),
+        |scope| scope.read(declared, report_slot),
+    )?;
     let file = path(root, declared, prefix)?;
     let regular = file.is_file();
     let file = crate::files::physical(file, regular)
@@ -322,15 +374,11 @@ impl Profile {
         Ok(profile)
     }
 
-    // verus-boundary 65218ccbeccfa4e5ce2d3da73206fe6bdea556048f29704d24711257c54c8463 Map an optional report declaration into the checked state directory path.
+    // verus-boundary e1f68c8746a6015528329235c322c5cb90797828d2bc1470e8d4061d11f91f8c Borrow the optional declaration and supply a state path resolver to report_file.
     pub fn report_destination(&self, root: &Path) -> Result<PathBuf, String> {
-        path(
-            root,
-            self.report_path
-                .as_deref()
-                .ok_or("bootstrap consumer requires a current report path")?,
-            b".chrono-harness/state/",
-        )
+        report_file(self.report_path.as_deref(), |declared| {
+            path(root, declared, b".chrono-harness/state/")
+        })
     }
 
     /// 原生实现由完整 producer commit/tree 绑定；配置输入分别保留原摘要。

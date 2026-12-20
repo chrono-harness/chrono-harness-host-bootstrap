@@ -275,6 +275,242 @@ fn a_receipt_requires_both_workers_and_a_terminal_exit_or_signal() {
 
 #[cfg(all(test, not(verus_keep_ghost)))]
 #[test]
+fn development_command_and_diagnostics_keep_context() {
+    use policy::development::*;
+    invoke_check(
+        (),
+        Some((7, "base".into(), "head".into())),
+        |_, _| panic!(),
+        |_, flag, path, base, head| {
+            assert_eq!(
+                (flag, path, base.as_str(), head.as_str()),
+                ("--scoped", 7, "base", "head")
+            );
+        },
+    );
+    let native = invoke_check(
+        String::new(),
+        None::<(u8, String, String)>,
+        |_, flag| flag.into(),
+        |_, _, _, _, _| panic!(),
+    );
+    assert_eq!(native, "--native");
+    assert!(!runnable(false, || panic!()));
+    assert!(!runnable(true, || false));
+    assert!(runnable(true, || true));
+    assert_eq!(escape_kind(39, 39, false), Escape::Slash);
+    assert_eq!(escape_kind(32, 39, true), Escape::Literal);
+    assert_eq!(escape_kind(10, 39, true), Escape::Newline);
+    assert_eq!(escape_kind(65536, 39, true), Escape::Hex(8));
+    assert_eq!(
+        decoding_span(2, None, 0xe2),
+        (2, false, "unexpected end of data")
+    );
+    assert_eq!(
+        decoding_span(3, Some(1), 0xff),
+        (1, true, "invalid start byte")
+    );
+    assert_eq!(
+        launch_message(
+            "raw".into(),
+            None,
+            Some("git"),
+            |_, _| panic!(),
+            |_| panic!()
+        ),
+        "raw"
+    );
+    assert_eq!(
+        launch_message(
+            "raw".into(),
+            Some(2),
+            Some("git"),
+            |_, _| "missing".into(),
+            |p| format!("'{p}'")
+        ),
+        "missing: 'git'"
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn executable_and_transfer_do_not_recover_failed_reads_or_writes() {
+    use chrono_host_bootstrap::files::*;
+    assert_eq!(
+        lookup(b"bin/tool", || Err::<(), _>("missing"), || panic!()),
+        Err("missing")
+    );
+    assert_eq!(lookup(b"tool", || panic!(), || Ok::<_, ()>(42)), Ok(42));
+    assert!(relative_path("path/../tool").is_err());
+    assert!(relative_path("path/file..txt").is_ok());
+    assert_eq!(
+        transfer_chunk(Err("read"), 3, |_| panic!(), |_, _| panic!()),
+        Err("read")
+    );
+    assert_eq!(
+        transfer_chunk(Ok::<_, ()>(0), 3, |_| panic!(), |_, _| panic!()),
+        Ok((3, 0))
+    );
+    assert_eq!(
+        transfer_chunk(Ok(5), 3, |_| Err("write"), |_, _| panic!()),
+        Err("write")
+    );
+    let written = std::cell::Cell::new(0);
+    assert_eq!(
+        transfer_chunk(
+            Ok(5),
+            3,
+            |n| {
+                written.set(n);
+                Ok::<_, ()>(())
+            },
+            |hash, n| {
+                assert_eq!(written.get(), n);
+                hash + n
+            }
+        ),
+        Ok((8, 5))
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn input_guards_short_circuit_and_report_paths_require_a_declaration() {
+    use chrono_host_bootstrap::profile::*;
+    assert_eq!(
+        input_lease::<u8, u8, (), _, _>(false, false, || panic!(), |_| panic!()),
+        Ok(None)
+    );
+    assert_eq!(
+        input_lease::<u8, u8, _, _, _>(true, false, || Err("scope"), |_| panic!()),
+        Err("scope")
+    );
+    assert_eq!(
+        input_lease::<_, u8, _, _, _>(false, true, || Ok(1), |_| Err("lease")),
+        Err("lease")
+    );
+    assert_eq!(
+        input_lease(true, true, || Ok(12), |s| Ok::<_, ()>(s + 1)),
+        Ok(Some((13, 12)))
+    );
+    assert_eq!(
+        declared_path::<(), _, _>(b"ci/../x", b"ci/", || panic!(), || "unsafe".into()),
+        Err("unsafe".into())
+    );
+    assert_eq!(
+        declared_path::<(), _, _>(b"ci/x", b"ci/", || Err("io".into()), || panic!()),
+        Err("io".into())
+    );
+    assert!(report_file::<(), _>(None, |_| panic!()).is_err());
+    assert_eq!(report_file(Some("path"), |s| Ok(s)), Ok("path"));
+    assert_eq!(
+        inputs("cfg", "projects", "script", "registry", Some("upgrade")),
+        ["cfg", "projects", "script", "registry", "upgrade"]
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn operation_streams_preserve_transport_failures_and_output_identity() {
+    use chrono_host_bootstrap::execution::*;
+    assert_eq!(
+        operation_pipes::<u8, u8>(None, None),
+        Err("missing operation stdout")
+    );
+    assert_eq!(
+        operation_pipes::<_, u8>(Some(7), None),
+        Err("missing operation stderr")
+    );
+    assert_eq!(operation_pipes(Some(7), Some(9)), Ok((7, 9)));
+    assert_eq!(
+        worker_result::<u8, _>(Err(()), "panic"),
+        Err("panic".into())
+    );
+    assert_eq!(
+        worker_result::<u8, ()>(Ok(Err("copy".into())), "panic"),
+        Err("copy".into())
+    );
+    assert_eq!(
+        stream_receipt(Err("copy".into()), || panic!()).unwrap_err(),
+        "copy"
+    );
+    assert!(stream_receipt(Ok(("digest".into(), 5)), || Ok(None)).is_err());
+    let stream = stream_receipt(Ok(("digest".into(), 5)), || Ok(Some("file"))).unwrap();
+    assert_eq!(
+        (stream.path.as_str(), stream.sha256.as_str(), stream.size),
+        ("file", "digest", 5)
+    );
+    let args = ["{operation-output}".into(), "arg".into()];
+    assert!(checked_arguments("tool".into(), &args, None, |_| panic!()).is_err());
+    assert!(
+        checked_arguments(
+            "tool".into(),
+            &args,
+            Some("../bad"),
+            chrono_host_bootstrap::files::relative_path
+        )
+        .is_err()
+    );
+    assert_eq!(
+        checked_arguments(
+            "tool".into(),
+            &args,
+            Some("ok"),
+            chrono_host_bootstrap::files::relative_path
+        )
+        .unwrap(),
+        ["tool", "ok", "arg"]
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn query_failure_precedence_keeps_the_original_diagnostic() {
+    use chrono_host_bootstrap::compiler::runner_diagnostic_length;
+    use policy::query_bytes;
+    assert_eq!(runner_diagnostic_length(b"x\n\n"), 1);
+    assert_eq!(runner_diagnostic_length(b"\n\n"), 0);
+    assert_eq!(runner_diagnostic_length(b"x\r\n"), 2);
+    assert_eq!(
+        query_bytes(
+            false,
+            vec![1],
+            vec![9],
+            Err(3),
+            || panic!(),
+            |d| format!("{d:?}"),
+            |_| panic!()
+        ),
+        Err("[9]".into())
+    );
+    assert_eq!(
+        query_bytes(
+            false,
+            vec![1],
+            vec![],
+            Err(3),
+            || "status".into(),
+            |_| panic!(),
+            |_| panic!()
+        ),
+        Err("status".into())
+    );
+    assert_eq!(
+        query_bytes(
+            true,
+            vec![1],
+            vec![9],
+            Err(3),
+            || panic!(),
+            |_| panic!(),
+            |e| e.to_string()
+        ),
+        Err("3".into())
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
 fn local_dispatch_skips_runner_and_failed_git_never_decodes_stdout() {
     use policy::development::*;
     assert_eq!(dispatch::<u8, _, _>(Err("git"), || panic!()), Err("git"));

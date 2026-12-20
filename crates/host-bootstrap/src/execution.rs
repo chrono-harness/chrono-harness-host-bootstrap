@@ -10,6 +10,30 @@ use vstd::prelude::*;
 
 verus! {
 
+pub fn worker_result<T,P>(joined: Result<Result<T,String>,P>, failure:&str) -> (out:Result<T,String>)
+    ensures match joined {
+        Ok(r) => out == r,
+        Err(_) => out.is_err() && out->Err_0@ == failure@,
+    },
+{
+    match joined {
+        Ok(result) => result,
+        Err(_) => Err(failure.to_string()),
+    }
+}
+
+pub fn operation_pipes<O,E>(output:Option<O>, errors:Option<E>) -> (result:Result<(O,E),&'static str>)
+    ensures match (output,errors) {
+        (None,_) => result.is_err() && result->Err_0@ == "missing operation stdout"@,
+        (Some(_),None) => result.is_err() && result->Err_0@ == "missing operation stderr"@,
+        (Some(a),Some(b)) => result == Ok((a,b)),
+    },
+{
+    let Some(stdout) = output else { return Err("missing operation stdout"); };
+    let Some(stderr) = errors else { return Err("missing operation stderr"); };
+    Ok((stdout,stderr))
+}
+
 pub fn terminal<T>(wait:Result<(Option<i32>,Option<i32>),String>,
     stdout:Result<T,String>,stderr:Result<T,String>) -> (out:Result<(i32,T,T),String>)
     ensures match (wait,stdout,stderr) {
@@ -96,6 +120,29 @@ pub fn bound_arguments(executable: String, declared: &[String], output: &str)
         i += 1;
     }
     argv
+}
+
+pub fn checked_arguments<'a, F:FnOnce(&'a str)->Result<(),String>>(
+    executable:String, declared:&[String], output:Option<&'a str>, check:F,
+) -> (result:Result<Vec<String>,String>)
+    requires forall|s:&'a str| check.requires((s,)),
+    ensures match output {
+        None => result.is_err() && result->Err_0@ == "non UTF-8 bootstrap output path"@,
+        Some(path) => match result {
+            Err(e) => check.ensures((path,),Err::<(),String>(e)),
+            Ok(argv) => {
+                &&& check.ensures((path,),Ok::<(),String>(()))
+                &&& argv@.len() == declared@.len() + 1
+                &&& argv@[0]@ == executable@
+                &&& forall|i:int| 0 <= i < declared.len() ==> argv@[i+1]@ ==
+                    if declared@[i]@ == "{operation-output}"@ { path@ } else { declared@[i]@ }
+            }
+        }
+    },
+{
+    let Some(path) = output else { return Err("non UTF-8 bootstrap output path".to_string()); };
+    check(path)?;
+    Ok(bound_arguments(executable,declared,path))
 }
 
 /// Never forward a failed write. A completed first write must preserve the
@@ -189,6 +236,26 @@ pub struct StreamOrigin {
     pub path: String,
     pub sha256: String,
 }
+
+pub fn stream_receipt<'a,F:FnOnce()->Result<Option<&'a str>,String>>(
+    copied:Result<(String,u64),String>, relative:F,
+) -> (out:Result<Stream,String>)
+    requires relative.requires(()),
+    ensures match copied {
+        Err(e) => out == Err(e),
+        Ok((digest,size)) => match out {
+            Err(e) => relative.ensures((),Err::<Option<&str>,String>(e))
+                || (relative.ensures((),Ok::<Option<&str>,String>(None)) && e@ == "non UTF-8 stream path"@),
+            Ok(stream) => stream.size == size && stream.sha256 == digest
+                && exists|path:&str| #[trigger] relative.ensures((),Ok::<Option<&str>,String>(Some(path)))
+                    && path@ == stream.path@,
+        },
+    },
+{
+    let (sha256, size) = copied?;
+    let Some(path) = relative()? else { return Err("non UTF-8 stream path".to_string()); };
+    Ok(Stream {path:path.to_string(),sha256,size})
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -212,7 +279,7 @@ impl<F: Write> Write for Tee<F> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 061d645285467ab0193663dab08ed91a7f995a67a34f5f27c7a7c07634cb781e Create the native file and report the copy_hashed digest, size and relative OS path.
+// verus-boundary dcbddb15bfc7143916d5a0789eb5617f7d23c1964b9134692962efd6350cb521 Open the native file and supply copy_hashed and OS path conversion to stream_receipt.
 fn stream(
     root: &Path,
     path: &Path,
@@ -224,37 +291,34 @@ fn stream(
         .write(true)
         .open(path)
         .map_err(|error| error.to_string())?;
-    let (sha256, size) = copy_hashed(input, Tee { file, forward })?;
-    Ok(Stream {
-        path: path
-            .strip_prefix(root)
-            .map_err(|error| error.to_string())?
-            .to_str()
-            .ok_or("non UTF-8 stream path")?
-            .into(),
-        sha256,
-        size,
+    stream_receipt(copy_hashed(input, Tee { file, forward }), || {
+        path.strip_prefix(root)
+            .map(Path::to_str)
+            .map_err(|error| error.to_string())
     })
 }
 
 /// Bind a declared side file to the same attempt and operation as its stdout.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8ed75bc46dedac37f15e1f10aaaefa7d8297668ae827fcf4575ae2bb3c613587 Convert the output path for relative_path and bound_arguments.
+// verus-boundary 88be66d7cecd79bbb3015eefc615aa464d51a878a3eb31c6fc005fda5533244b Convert the side file OS path for checked_arguments and relative_path.
 pub(crate) fn operation_argv(
     executable: String,
     method: &Method,
     stdout: &Path,
 ) -> Result<Vec<String>, String> {
     let output = stdout.with_extension("output");
-    let relative = output.to_str().ok_or("non UTF-8 bootstrap output path")?;
-    crate::files::relative_path(relative)?;
-    Ok(bound_arguments(executable, &method.argv, relative))
+    checked_arguments(
+        executable,
+        &method.argv,
+        output.to_str(),
+        crate::files::relative_path,
+    )
 }
 
 /// 调用方供应当前宿主输出；测试使用标准 Write 接口观察同一条转交链。
 /// 返回前等待原 Child 和两条流结束；这里不另造调度、限额或租约协议。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6f4f3ce6217c5231bc09078c2adc6e062c3f50c4943f0efd562b616f43fe644b Spawn the configured child, join both stream workers and feed their raw outcomes and Unix status to terminal for the process receipt.
+// verus-boundary 18c0a0ea679c37cd3cfd851a79ff40b122cb22c33a3b3b00098163a7436a8988 Spawn the OS child, supply operation_pipes, join both worker threads and pass worker_result and Unix status to terminal.
 pub fn run_operation(
     root: &Path,
     directory: &Path,
@@ -280,8 +344,7 @@ pub fn run_operation(
     let started = Instant::now();
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     let pid = child.id();
-    let output = child.stdout.take().ok_or("missing operation stdout")?;
-    let errors = child.stderr.take().ok_or("missing operation stderr")?;
+    let (output, errors) = operation_pipes(child.stdout.take(), child.stderr.take())?;
     let error_path = directory.join(format!("{index}.stderr"));
     let (status, output, errors) = thread::scope(|scope| {
         let output = scope.spawn(|| stream(root, &output_path, output, stdout));
@@ -294,8 +357,8 @@ pub fn run_operation(
         status
             .map(|s| (s.code(), s.signal()))
             .map_err(|error| error.to_string()),
-        output.unwrap_or_else(|_| Err("operation stdout worker panicked".into())),
-        errors.unwrap_or_else(|_| Err("operation stderr worker panicked".into())),
+        worker_result(output, "operation stdout worker panicked"),
+        worker_result(errors, "operation stderr worker panicked"),
     )?;
     Ok(Operation {
         operation: method.operation.clone(),
