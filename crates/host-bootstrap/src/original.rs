@@ -1,6 +1,9 @@
 //! 原始构建报告的候选校验器；只读取 producer 声明和原字节，不启动其工具或选择可写环境。
 #[cfg(verus_keep_ghost)]
-use super::{artifact_identity::equal_text, bad_path_byte, host_path, same_name_list, stream_matches, text_list_equal};
+use super::{
+    artifact_identity::equal_text, bad_path_byte, host_path, same_name_list, stream_matches,
+    text_list_equal,
+};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::artifact_identity::equal_text;
 #[cfg(not(verus_keep_ghost))]
