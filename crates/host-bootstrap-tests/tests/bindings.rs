@@ -1059,7 +1059,10 @@ fn installed_evidence_stops_at_first_mismatch() {
             let step = self.1 + index;
             self.0.borrow_mut().push(step);
             if step == self.2 {
-                return Err(BuildFailure { exit_code: Some(42), message: "bad row".into() });
+                return Err(BuildFailure {
+                    exit_code: Some(42),
+                    message: "bad row".into(),
+                });
             }
             Ok(())
         }
@@ -1080,15 +1083,24 @@ fn installed_evidence_stops_at_first_mismatch() {
             || {
                 trace.borrow_mut().push(6);
                 if stop == 6 {
-                    return Err(BuildFailure { exit_code: Some(23), message: "sdk".into() });
+                    return Err(BuildFailure {
+                        exit_code: Some(23),
+                        message: "sdk".into(),
+                    });
                 }
                 Ok(())
             },
         );
         assert_eq!(*trace.borrow(), (1..=stop.min(6)).collect::<Vec<_>>());
         match stop {
-            0 => assert_eq!(result.unwrap_err().message, "startup installation source differs"),
-            3 => assert_eq!(result.unwrap_err().message, "installed startup report differs"),
+            0 => assert_eq!(
+                result.unwrap_err().message,
+                "startup installation source differs"
+            ),
+            3 => assert_eq!(
+                result.unwrap_err().message,
+                "installed startup report differs"
+            ),
             6 => assert_eq!(result.unwrap_err().exit_code, Some(23)),
             7 => result.unwrap(),
             _ => assert_eq!(result.unwrap_err().exit_code, Some(42)),
@@ -1100,16 +1112,31 @@ fn installed_evidence_stops_at_first_mismatch() {
 #[cfg(not(verus_keep_ghost))]
 fn verify_checks_exact_versions_payloads_and_installed_paths() {
     use chrono_host_bootstrap::shared::*;
-    let local = || vec![policy::Executable {
-        path: "/local".into(), sha256: "sha".into(), version: "v".into(),
-    }];
+    let local = || {
+        vec![policy::Executable {
+            path: "/local".into(),
+            sha256: "sha".into(),
+            version: "v".into(),
+        }]
+    };
     let versions = (Some("c"), Some("r"));
-    for (count, observed) in [(3, versions), (2, (None, Some("r"))), (2, (Some("c"), Some("x")))] {
+    for (count, observed) in [
+        (3, versions),
+        (2, (None, Some("r"))),
+        (2, (Some("c"), Some("x"))),
+    ] {
         let err = consumer_sdk(count, "c", "r", observed, Some(local()), || panic!()).unwrap_err();
         assert_eq!(err, "startup consumer toolchain differs");
     }
     assert!(consumer_sdk(2, "c", "r", versions, None, || panic!()).is_err());
-    let err = consumer_sdk(2, "c", "r", versions, Some(local()), || Err("decode".into()));
+    let err = consumer_sdk(
+        2,
+        "c",
+        "r",
+        versions,
+        Some(local()),
+        || Err("decode".into()),
+    );
     assert_eq!(err.unwrap_err(), "decode");
     let mut relocated = local();
     relocated[0].path = "/producer".into();
@@ -1125,8 +1152,14 @@ fn verify_checks_exact_versions_payloads_and_installed_paths() {
     assert!(installed_stream("a", "a", 7, 8).is_err());
     assert!(installed_stream("a", "b", 7, 7).is_err());
     assert!(require_tool(Ok(true), || panic!()).is_ok());
-    assert_eq!(require_tool(Err("stat".into()), || panic!()), Err("stat".into()));
-    assert_eq!(require_tool(Ok(false), || "mode".into()), Err("mode".into()));
+    assert_eq!(
+        require_tool(Err("stat".into()), || panic!()),
+        Err("stat".into())
+    );
+    assert_eq!(
+        require_tool(Ok(false), || "mode".into()),
+        Err("mode".into())
+    );
 }
 
 #[test]

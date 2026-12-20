@@ -1067,7 +1067,7 @@ impl Shared {
         Ok(())
     }
 
-    // verus-boundary fd18c9a68cb9b887f35959434eedc2fed78985ad941fe97be3ec780a09591c5e Supply filesystem reads, mode, digest, provenance JSON and SDK records to verify_installation and its indexed checks.
+    // verus-boundary e3c23895540e0aa42d46f07eb1e36f66e26145e7cd47c5ddd0fe584493fe953f Supply filesystem reads, mode, digest, provenance JSON and SDK records to verify_installation and its indexed checks.
     pub fn verify(
         &self,
         root: &Path,
@@ -1117,9 +1117,15 @@ impl Shared {
                 Ok(())
             }),
             || {
-                let path = self.profiles[name].producer.profile.report_destination(root)?;
+                let path = self.profiles[name]
+                    .producer
+                    .profile
+                    .report_destination(root)?;
                 let observed = fs::read(path).map_err(|e| e.to_string())?;
-                Ok((observed, imported(&validated.originals[name], &result.binding)?))
+                Ok((
+                    observed,
+                    imported(&validated.originals[name], &result.binding)?,
+                ))
             },
             streams(report).count(),
             &mut NativeSteps(|_| {
