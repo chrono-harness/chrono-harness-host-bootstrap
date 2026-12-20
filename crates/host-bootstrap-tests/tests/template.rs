@@ -2917,3 +2917,60 @@ fn phases_and_cache_links_respect_installation_and_failure_order() {
     assert_eq!(install_source(false, true, || false), Missing);
     assert_eq!(install_source(true, false, || true), Mise);
 }
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn native_recipe_selection_and_two_stage_candidate_failures() {
+    use NativePlan::*;
+    use chrono_host_bootstrap::verified_bindings::component_check::*;
+    assert_eq!(
+        native_plan(Some(8), Some(2), Some(true), true, true, false),
+        Registration(8)
+    );
+    assert_eq!(
+        native_plan(None::<u8>, Some(2), Some(true), true, true, false),
+        Candidate(2)
+    );
+    assert_eq!(
+        native_plan::<u8, u8>(None, None, Some(false), true, true, false),
+        Dependencies(false)
+    );
+    assert_eq!(
+        native_plan::<u8, u8>(None, None, None, false, false, true),
+        Direct(true)
+    );
+    assert_eq!(
+        native_plan::<u8, u8>(None, None, None, false, false, false),
+        Direct(false)
+    );
+    assert_eq!(
+        build_output(Some("candidate"), true),
+        ("cargo.jsonl", Some("candidate"), Some("product"))
+    );
+    assert_eq!(build_output::<u8>(None, false), ("build.jsonl", None, None));
+    assert_eq!(child_options(true, true, true, false), (false, true, false));
+    assert_eq!(child_options(false, false, true, true), (true, false, true));
+    assert_eq!(
+        candidate_pair::<_, u8, _>(capture_result(false, 7, "bad"), |_| panic!()),
+        Err(7)
+    );
+    assert_eq!(
+        candidate_pair::<_, u8, _>(Ok("candidate"), |program| {
+            assert_eq!(*program, "candidate");
+            Err(45)
+        }),
+        Ok(("candidate", Err(45)))
+    );
+    assert_eq!(
+        candidate_pair(Ok(4), |program| Ok(*program + 1)),
+        Ok((4, Ok(5)))
+    );
+    assert_eq!(
+        local_action(LocalStep::Install, None::<u8>),
+        LocalAction::Shell
+    );
+    assert_eq!(
+        local_action(LocalStep::Install, Some(3)),
+        LocalAction::Managed(3)
+    );
+    assert_eq!(local_action(LocalStep::Run, Some(3)), LocalAction::Check);
+}

@@ -3,6 +3,80 @@ use super::artifact_identity::equal_bytes;
 use vstd::prelude::*;
 
 verus! {
+#[derive(Debug,PartialEq,Eq)]
+pub enum NativePlan<R,B> { Registration(R), Candidate(B), Dependencies(bool), Direct(bool) }
+
+pub fn native_plan<R,B>(registration:Option<R>,bootstrap:Option<B>,each:Option<bool>,
+    consumers:bool,temporary:bool,inner:bool) -> (plan:NativePlan<R,B>)
+    ensures plan == match registration {
+        Some(r)=>NativePlan::Registration(r),
+        None=>match bootstrap {
+            Some(b)=>NativePlan::Candidate(b),
+            None=>match each {
+                Some(format)=>NativePlan::Dependencies(format),
+                None=>NativePlan::Direct(consumers || temporary || inner),
+            }
+        }
+    },
+{
+    if let Some(r)=registration { return NativePlan::Registration(r); }
+    if let Some(b)=bootstrap { return NativePlan::Candidate(b); }
+    if let Some(format)=each { return NativePlan::Dependencies(format); }
+    NativePlan::Direct(consumers || temporary || inner)
+}
+
+pub fn separate(each:Option<bool>) -> (yes:bool)
+    ensures yes == (each==Some(true)),
+{ matches!(each,Some(true)) }
+
+pub fn child_options(separate:bool, offline:bool, configured:bool, active:bool) -> (flags:(bool,bool,bool))
+    ensures flags.0 == !separate, flags.1 == offline, flags.2 == (configured && active),
+{
+    (!separate,offline,configured && active)
+}
+
+pub fn build_output<T>(binary:Option<T>,separate:bool) -> (out:(&'static str,Option<T>,Option<&'static str>))
+    ensures out.0@ == (if binary.is_some() { "cargo.jsonl"@ } else { "build.jsonl"@ }),
+        out.1==binary, out.2==if separate {Some("product")} else {None},
+{
+    (if binary.is_some() {"cargo.jsonl"} else {"build.jsonl"},binary,if separate {Some("product")} else {None})
+}
+
+pub fn capture_result<T>(success:bool,status:u8,output:T) -> (out:Result<T,u8>)
+    ensures out==if success { Ok(output) } else { Err(status) },
+{
+    if success {Ok(output)} else {Err(status)}
+}
+
+pub fn candidate_pair<T,U,F:FnOnce(&T)->Result<U,u8>>(select:Result<T,u8>,library:F)
+    -> (out:Result<(T,Result<U,u8>),u8>)
+    requires forall|t:&T| library.requires((t,)),
+    ensures match select {
+        Err(e)=>out==Err(e),
+        Ok(program)=>out.is_ok() && out->Ok_0.0==program && library.ensures((&program,),out->Ok_0.1),
+    },
+{
+    let program=select?;
+    let result=library(&program);
+    Ok((program,result))
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum LocalAction<T>{ Managed(T),Shell,Check }
+
+pub fn local_action<T>(step:LocalStep,bootstrap:Option<T>) -> (out:LocalAction<T>)
+    ensures out==match step {
+        LocalStep::Run=>LocalAction::Check,
+        LocalStep::Install=>match bootstrap {Some(b)=>LocalAction::Managed(b),None=>LocalAction::Shell},
+    },
+{
+    match step {
+        LocalStep::Run=>LocalAction::Check,
+        LocalStep::Install=>match bootstrap {Some(b)=>LocalAction::Managed(b),None=>LocalAction::Shell},
+    }
+}
+
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegistrationStep {
     Fixture, Product, Tests, Closure, Build, FindGit, Mkdir, Git, Cli, Test, Library, Sources,
@@ -921,15 +995,16 @@ pub mod command {
     }
 
     impl Operations<LocalStep> for Local<'_> {
+        // verus-boundary f4cc4ae9ffce49d67f497b891d5bc6502bf60093e5cb372b252f4537ff0a3e2a Execute the native installer or check program selected by local_action with OS path and check source.
         fn apply(&mut self, step: LocalStep) -> u8 {
-            match step {
-                LocalStep::Install if self.bootstrap.is_some() => managed::install(
-                    Site(self.entry, self.lines.install),
-                    self.bootstrap.unwrap(),
-                ),
-                LocalStep::Install => Site(self.entry, self.lines.install)
+            use super::{LocalAction, local_action};
+            match local_action(step, self.bootstrap) {
+                LocalAction::Managed(plan) => {
+                    managed::install(Site(self.entry, self.lines.install), plan)
+                }
+                LocalAction::Shell => Site(self.entry, self.lines.install)
                     .run(Command::new("/bin/sh").arg(".chrono-harness/ci/install.sh")),
-                LocalStep::Run => {
+                LocalAction::Check => {
                     let mut path = env::var_os("PWD").unwrap_or_default();
                     path.push("/.chrono-harness/bin:");
                     path.push(env::var_os("PATH").unwrap_or_default());
@@ -962,31 +1037,31 @@ pub mod command {
     }
 
     impl Native<'_> {
+        // verus-boundary 86737980f118cf1c9299f72fdacb8040e2d0fd8041761a8570d82a946a2b99ec Read the optional serde dependency format flag for separate.
         fn separate_targets(&self) -> bool {
-            self.recipe
-                .dependencies
-                .as_ref()
-                .is_some_and(|d| d.format_each)
+            super::separate(self.recipe.dependencies.as_ref().map(|d| d.format_each))
         }
 
+        // verus-boundary 028acd05bb1327b890fe027db0e23e291d6ba415ad2e0d6082dfb89088de0f04 Construct the OS command and environment using child_options for shared target, offline mode and test exports.
         fn child(&self, program: impl AsRef<OsStr>) -> Command {
             let mut command = Command::new(program);
             command.env("TMPDIR", &self.scratch);
-            if !self.separate_targets() {
+            let (shared, offline, exports) = super::child_options(
+                self.separate_targets(),
+                self.offline,
+                self.recipe.consumers.is_some(),
+                self.exports_active,
+            );
+            if shared {
                 command.env("CARGO_TARGET_DIR", &self.target);
             }
-            if self.offline {
+            if offline {
                 command.env("CARGO_NET_OFFLINE", "true");
             }
             if let Some(path) = self.test_git.as_ref() {
                 command.env("CHRONO_TEST_GIT", path);
             }
-            if let Some(consumers) = self
-                .recipe
-                .consumers
-                .as_ref()
-                .filter(|_| self.exports_active)
-            {
+            if let Some(consumers) = self.recipe.consumers.as_ref().filter(|_| exports) {
                 for (name, binary) in &consumers.exports {
                     command.env(name, Path::new(&self.target).join("debug").join(binary));
                 }
@@ -1069,6 +1144,7 @@ pub mod command {
             1
         }
 
+        // verus-boundary f19be0cb9000ce60d7a5f4fc70993d5bbdb9f0e2ab8b17db80371eb7901398f3 Run the Cargo fmt invocation at the recorded source position using foreground.
         fn format(&self, manifest: &Path, line: usize) -> u8 {
             Site(self.entry, line).foreground(
                 self.child("cargo")
@@ -1084,15 +1160,19 @@ pub mod command {
             )
         }
 
+        // verus-boundary 5c7ffc585a0393e5110d7d9fb1d0cc5527c2268885e2350accde0f47b977a76d Apply build_output to native Cargo arguments and the JSON output file, reporting OS creation and foreground errors.
         fn build(&self) -> u8 {
             let mut cmd = self.child("cargo");
             cmd.args(["build", "--locked"]);
-            let path = if let Some(Managed::Bootstrap(plan)) = &self.recipe.managed {
-                cmd.arg("--bin").arg(&plan.binary);
-                self.scratch.join("cargo.jsonl")
-            } else {
-                self.scratch.join("build.jsonl")
+            let binary = match &self.recipe.managed {
+                Some(Managed::Bootstrap(plan)) => Some(&plan.binary),
+                _ => None,
             };
+            let (log, binary, target) = super::build_output(binary, self.separate_targets());
+            if let Some(name) = binary {
+                cmd.arg("--bin").arg(name);
+            }
+            let path = self.scratch.join(log);
             let site = Site(self.entry, self.recipe.lines.build);
             let output = match File::create(&path) {
                 Ok(file) => file,
@@ -1103,8 +1183,8 @@ pub mod command {
                 }
             };
             cmd.arg("--message-format=json-render-diagnostics");
-            if self.separate_targets() {
-                cmd.arg("--target-dir").arg(self.scratch.join("product"));
+            if let Some(directory) = target {
+                cmd.arg("--target-dir").arg(self.scratch.join(directory));
             }
             site.foreground(
                 cmd.arg("--manifest-path")
@@ -1115,6 +1195,7 @@ pub mod command {
             )
         }
 
+        // verus-boundary 45a501536e5d13a5eebba61264c989ef57297b8dd3204b6f0fcf870dd8643c64 Capture native Cargo selection and EXEC_OK observations for binary_selection and shell_bytes before setting test environment.
         fn select_executable(&self, binary: &SelectBinary, test: &mut Command) -> u8 {
             let select = || -> io::Result<_> {
                 let root = env::current_dir()?;
@@ -1135,10 +1216,11 @@ pub mod command {
                 }
             };
             let selected = path.is_some();
-            let mut bytes = path.take().unwrap_or_default();
-            bytes.truncate(crate::template::command_path_end(&bytes));
-            bytes.retain(|b| *b != 0);
-            let file = OsString::from_vec(bytes);
+            let bytes = path.take().unwrap_or_default();
+            let end = crate::template::command_path_end(&bytes);
+            let file = OsString::from_vec(crate::verified_bindings::hosted_setup::shell_bytes(
+                &bytes[..end],
+            ));
             let accessible =
                 rustix::fs::access(Path::new(&file), rustix::fs::Access::EXEC_OK).is_ok();
             match super::binary_selection(selected, accessible) {
@@ -1371,10 +1453,10 @@ pub mod command {
             }
             match output {
                 Ok(result) if result.status.success() => {
-                    let mut value = result.stdout;
-                    value.truncate(crate::template::command_path_end(&value));
-                    value.retain(|b| *b != 0);
-                    self.library = OsString::from_vec(value);
+                    let end = crate::template::command_path_end(&result.stdout);
+                    self.library = OsString::from_vec(
+                        crate::verified_bindings::hosted_setup::shell_bytes(&result.stdout[..end]),
+                    );
                     0
                 }
                 result => {
@@ -1550,6 +1632,7 @@ pub mod command {
         }
     }
 
+    // verus-boundary 76f2ddad44507d714835dd060a23d34f1ac0a939334cc6361958f0b00aabd6d6 Initialize native paths and adapt the decoded recipe to native_plan, execute, compiler_receipts and check_proofs.
     fn run_native(
         recipe: &Recipe,
         entry: &Entry<'_>,
@@ -1571,26 +1654,28 @@ pub mod command {
             exports_active: false,
             offline: false,
         };
-        if let Some(Managed::Closure(plan)) = &recipe.managed {
-            return native.registration(plan);
-        }
-        if let Some(Managed::Bootstrap(plan)) = &recipe.managed {
-            let code = execute(&native_steps(true), &mut native);
-            return native.compiler_receipts(&plan.compiler, code, true);
-        }
-        let result = if let Some(d) = &recipe.dependencies {
-            execute(&super::dependency_steps(d.format_each), &mut native)
-        } else {
-            execute(
-                &native_steps(
-                    recipe.consumers.is_some()
-                        || recipe.temporary.is_some()
-                        || recipe.inner.is_some(),
-                ),
-                &mut native,
-            )
+        let (registration, bootstrap) = match &recipe.managed {
+            Some(Managed::Closure(plan)) => (Some(plan), None),
+            Some(Managed::Bootstrap(plan)) => (None, Some(plan)),
+            _ => (None, None),
         };
-
+        use super::NativePlan;
+        let result = match super::native_plan(
+            registration,
+            bootstrap,
+            recipe.dependencies.as_ref().map(|d| d.format_each),
+            recipe.consumers.is_some(),
+            recipe.temporary.is_some(),
+            recipe.inner.is_some(),
+        ) {
+            NativePlan::Registration(plan) => return native.registration(plan),
+            NativePlan::Candidate(plan) => {
+                let code = execute(&native_steps(true), &mut native);
+                return native.compiler_receipts(&plan.compiler, code, true);
+            }
+            NativePlan::Dependencies(each) => execute(&super::dependency_steps(each), &mut native),
+            NativePlan::Direct(first) => execute(&native_steps(first), &mut native),
+        };
         super::check_proofs(result, recipe.proofs.len(), &mut native)
     }
 
@@ -1887,21 +1972,25 @@ pub mod command {
             )
         }
 
+        // verus-boundary 6edd59974c7d01beea7b70c2e679637834711173217d6fb470121f588584385b Capture process status and Unix bytes using capture_result, command_path_end and shell_bytes.
         fn capture(site: Site<'_>, command: &mut Command) -> Result<OsString, u8> {
             let output = command
                 .stderr(Stdio::inherit())
                 .output()
                 .map_err(|e| site.launch_error(command.get_program(), e))?;
-            if !output.status.success() {
-                return Err(status_code(output.status));
-            }
-            let mut value = output.stdout;
-            value.truncate(crate::template::command_path_end(&value));
-            value.retain(|b| *b != 0);
-            Ok(OsString::from_vec(value))
+            let value = super::super::capture_result(
+                output.status.success(),
+                status_code(output.status),
+                output.stdout,
+            )?;
+            let end = crate::template::command_path_end(&value);
+            Ok(OsString::from_vec(
+                crate::verified_bindings::hosted_setup::shell_bytes(&value[..end]),
+            ))
         }
 
         impl Native<'_> {
+            // verus-boundary 47d516364213e261cf890718d8e977978aaaf227ec6342707017324222a43e34 Feed compiler-output-v1 and native library command substitutions to candidate_pair and store the selected OS paths.
             pub(super) fn select_candidate(&mut self, plan: &Bootstrap) -> u8 {
                 let site = Site(self.entry, plan.select_bin);
                 let product = match env::current_dir() {
@@ -1913,24 +2002,29 @@ pub mod command {
                     Ok(file) => file,
                     Err(e) => return site.report(1, format_args!("{}: {e}", log.display())),
                 };
-                self.proof_program = match capture(
+                let selected = capture(
                     site,
                     self.child("chrono-harness")
                         .args(["compiler-output-v1", "select-cargo-bin"])
                         .arg(&product)
                         .stdin(input),
-                ) {
-                    Ok(value) => PathBuf::from(value),
+                );
+                let pair = super::super::candidate_pair(selected, |program| {
+                    capture(
+                        Site(self.entry, self.recipe.lines.select),
+                        self.child(program)
+                            .arg("select-native-cargo-library")
+                            .arg(&product)
+                            .arg(log)
+                            .stdin(Stdio::inherit()),
+                    )
+                });
+                let (program, library) = match pair {
+                    Ok(pair) => pair,
                     Err(code) => return code,
                 };
-                self.library = match capture(
-                    Site(self.entry, self.recipe.lines.select),
-                    self.child(&self.proof_program)
-                        .arg("select-native-cargo-library")
-                        .arg(&product)
-                        .arg(log)
-                        .stdin(Stdio::inherit()),
-                ) {
+                self.proof_program = PathBuf::from(program);
+                self.library = match library {
                     Ok(value) => value,
                     Err(code) => return code,
                 };
