@@ -1575,6 +1575,43 @@ fn development_check_observes_only_the_selected_git_revisions() {
             Ok(Some(("parent", "head"))),
         ),
         (
+            Some("bad"),
+            vec![
+                (status.clone(), Ok("")),
+                (head.clone(), Ok("head")),
+                (
+                    vec!["rev-parse", "--verify", "--end-of-options", "bad^{commit}"],
+                    Err("bad configured ref"),
+                ),
+            ],
+            Err("bad configured ref"),
+        ),
+        (
+            None,
+            vec![
+                (status.clone(), Ok("")),
+                (head.clone(), Ok("head")),
+                (
+                    vec!["merge-base", "refs/remotes/origin/dev", "head"],
+                    Err("no ancestor"),
+                ),
+            ],
+            Err("no ancestor"),
+        ),
+        (
+            None,
+            vec![
+                (status.clone(), Ok("")),
+                (head.clone(), Ok("head")),
+                (
+                    vec!["merge-base", "refs/remotes/origin/dev", "head"],
+                    Ok("head"),
+                ),
+                (vec!["rev-parse", "--verify", "head^1"], Err("no parent")),
+            ],
+            Err("no parent"),
+        ),
+        (
             None,
             vec![(status.clone(), Err("git status failed"))],
             Err("git status failed"),
@@ -1905,4 +1942,405 @@ fn managed_compiler_requires_every_root_and_an_unmixed_recipe() {
     assert!(covers(Some("test-execution"), Some("test:a"), "test:a"));
     assert!(!covers(Some("runtime-input"), Some("test:a"), "test:a"));
     assert!(!covers(Some("test-execution"), Some("test:b"), "test:a"));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn source_observation_stops_at_failure_and_keeps_the_completed_prefix() {
+    use chrono_host_bootstrap::source::observe_source;
+    let initial = observe_source(
+        Err("no root".into()),
+        |_| panic!(),
+        || panic!(),
+        || panic!(),
+    );
+    assert!(initial.commit.is_none() && initial.tree.is_none() && initial.dirty.is_none());
+    assert_eq!(initial.error.as_deref(), Some("no root"));
+    let failed = observe_source(
+        Ok("c".into()),
+        |c| {
+            assert_eq!(c, "c");
+            Err("no tree".into())
+        },
+        || panic!(),
+        || panic!(),
+    );
+    assert_eq!(failed.commit.as_deref(), Some("c"));
+    assert!(failed.tree.is_none() && failed.dirty.is_none());
+    assert_eq!(failed.error.as_deref(), Some("no tree"));
+    let status = observe_source(
+        Ok("c".into()),
+        |_| Ok("t".into()),
+        || Err("no status".into()),
+        || panic!(),
+    );
+    assert_eq!(status.tree.as_deref(), Some("t"));
+    assert!(status.dirty.is_none());
+    assert_eq!(status.error.as_deref(), Some("no status"));
+    for (last, expected) in [
+        (Ok("c".into()), None),
+        (Err("reference".into()), Some("reference")),
+        (
+            Ok("moved".into()),
+            Some("source HEAD changed during observation"),
+        ),
+    ] {
+        let observed = observe_source(Ok("c".into()), |_| Ok("t".into()), || Ok(true), || last);
+        assert_eq!(observed.dirty, Some(true));
+        assert_eq!(observed.error.as_deref(), expected);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn immutable_git_reply_is_one_exact_tree_with_one_lf() {
+    use chrono_host_bootstrap::source::exact_tree;
+    assert!(exact_tree(b"abc\n", b"abc"));
+    for line in [
+        b"abc" as &[u8],
+        b"abc\r\n",
+        b"abc\n\n",
+        b"abd\n",
+        b"",
+        b"abc\0",
+    ] {
+        assert!(!exact_tree(line, b"abc"));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn batch_request_validates_names_and_flags_before_installing() {
+    use policy::ci_batch::{declared, rust_flag, token};
+    let tools = vec!["cargo-1".into(), "9".into()];
+    let components = [("cargo-1".into(), "_FIXED_0".into())];
+    assert!(declared(b"CHRONO_OVERRIDE", b"tmp.", &tools, &components));
+    assert!(!declared(b"1", b"tmp.", &tools, &components));
+    assert!(!declared(b"M", b"tmp/escape", &tools, &components));
+    assert!(!declared(
+        b"M",
+        b"tmp",
+        &tools,
+        &[("other".into(), "FIXED".into())]
+    ));
+    assert!(!declared(
+        b"M",
+        b"tmp",
+        &tools,
+        &[("9".into(), "BAD-NAME".into())]
+    ));
+    for invalid in [b"" as &[u8], b"-flag", b"a_b", b"\xff"] {
+        assert!(!token(invalid, false));
+    }
+    assert_eq!(rust_flag(0, b""), Some(false));
+    assert_eq!(rust_flag(1, b"--with-rust=true"), Some(true));
+    assert_eq!(rust_flag(1, b"--with-rust=false"), Some(false));
+    assert_eq!(rust_flag(2, b"--with-rust"), None);
+    assert_eq!(rust_flag(1, b"\xff"), None);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn fixed_installation_never_downgrades_a_hosted_component_failure() {
+    use policy::ci_batch::{
+        Admission, Component, Failure, Storage, batch_result, child_output, component, executable,
+        storage,
+    };
+    assert!(matches!(component::<u8>(true, None), Component::Missing));
+    assert!(matches!(component::<u8>(false, None), Component::Download));
+    assert!(matches!(component(false, Some(7)), Component::Fixed(7)));
+    assert!(matches!(
+        storage(Some(1), Some(2), Some(3)),
+        Storage::Direct(1)
+    ));
+    assert!(matches!(
+        storage(None, Some(2), Some(3)),
+        Storage::Direct(2)
+    ));
+    assert!(matches!(storage(None, None, Some(3)), Storage::Xdg(3)));
+    assert!(matches!(storage::<u8>(None, None, None), Storage::Home));
+    assert!(matches!(
+        executable(false, || panic!("invalid path")),
+        Admission::Invalid
+    ));
+    assert!(matches!(executable(true, || false), Admission::Denied));
+    assert!(matches!(executable(true, || true), Admission::Allowed));
+    assert!(matches!(
+        child_output(false, 127, 3),
+        Err(Failure::Child(127))
+    ));
+    assert!(matches!(child_output(true, 0, 3), Ok(3)));
+    assert_eq!(batch_result(Err(Failure::Child(137))), Ok(137));
+    assert_eq!(
+        batch_result(Err(Failure::Error("disk".into()))),
+        Err("disk".into())
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn owner_reuse_and_publication_stop_at_the_first_error() {
+    use chrono_host_bootstrap::owner::{
+        adoption_args, capabilities, qualify_original, query_reply, reuse_candidate,
+    };
+    let adoption = || Ok(Some((7, String::from("current"))));
+    assert_eq!(
+        reuse_candidate(false, || panic!(), adoption, None),
+        Ok(None)
+    );
+    assert_eq!(
+        reuse_candidate(true, || Err("inventory".into()), adoption, None),
+        Err("inventory".into())
+    );
+    assert_eq!(
+        reuse_candidate(true, || Ok(false), || panic!(), None),
+        Ok(None::<i32>)
+    );
+    assert_eq!(
+        reuse_candidate(true, || Ok(true), || Ok(None), None),
+        Ok(None::<i32>)
+    );
+    assert_eq!(
+        reuse_candidate(true, || Ok(true), || Err("query".into()), None),
+        Err::<Option<i32>, _>("query".into())
+    );
+    for observed in [None, Some("different")] {
+        assert_eq!(
+            reuse_candidate(true, || Ok(true), adoption, observed).unwrap_err(),
+            "owner construction must belong to the current candidate"
+        );
+    }
+    assert_eq!(
+        reuse_candidate(true, || Ok(true), adoption, Some("current")),
+        Ok(Some(7))
+    );
+    assert_eq!(
+        qualify_original(Err::<Option<i32>, _>(1), |_| panic!(), || panic!()),
+        Err::<i32, _>(1)
+    );
+    assert_eq!(
+        qualify_original(Ok(Some(7)), |id| Err(id), || panic!()),
+        Err::<i32, _>(7)
+    );
+    assert_eq!(
+        qualify_original(Ok(None::<i32>), |_| panic!(), || Ok(8)),
+        Ok::<_, i32>(8)
+    );
+    assert!(capabilities(false, || panic!()).is_err());
+    assert!(capabilities(true, || Ok(false)).is_err());
+    assert_eq!(
+        capabilities(true, || Err("descriptor".into())).unwrap_err(),
+        "descriptor"
+    );
+    assert!(capabilities(true, || Ok(true)).is_ok());
+    assert_eq!(
+        adoption_args("/", "bin", false, Some("id")),
+        ["adopted-owner-v1", "/", "bin"]
+    );
+    assert_eq!(
+        adoption_args("/", "bin", true, None),
+        ["adopted-owner-v1", "/", "bin", "--if-installed"]
+    );
+    assert_eq!(
+        adoption_args("/", "bin", true, Some("id")),
+        ["adopted-owner-v1", "/", "bin", "--if-installed", "id"]
+    );
+    assert_eq!(query_reply(false, || 91, || panic!()), Err::<(), _>(91));
+    assert_eq!(query_reply(true, || panic!(), || Err(13)), Err::<(), _>(13));
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn stage_recovery_never_swallows_failed_observations() {
+    use chrono_host_bootstrap::owner::{
+        StageSource::*, inventory_root, recovery_report, stable_file, stage_source,
+    };
+    assert_eq!(inventory_root(b"worktree /a \xff").unwrap(), b"/a \xff");
+    assert!(inventory_root(b"worktree ").is_err());
+    assert!(inventory_root(b"worktree relative").is_err());
+    assert!(inventory_root(b"branch /main").is_err());
+    let before = (10, 4, 3);
+    assert!(stable_file("1", "1", before, before, 10));
+    assert!(!stable_file("1", "2", before, before, 10));
+    assert!(!stable_file("1", "1", before, (10, 4, 4), 10));
+    assert!(!stable_file("1", "1", before, before, 9));
+    assert_eq!(
+        stage_source(false, "a", || panic!(), || panic!()),
+        Ok::<_, i32>(Retained)
+    );
+    assert_eq!(stage_source(true, "a", || Err(7), || panic!()), Err(7));
+    assert_eq!(
+        stage_source(true, "a", || Ok(false), || panic!()),
+        Ok::<_, i32>(Recover)
+    );
+    assert_eq!(stage_source(true, "a", || Ok(true), || Err(8)), Err(8));
+    assert_eq!(
+        stage_source(true, "a", || Ok(true), || Ok("a".into())),
+        Ok::<_, i32>(Slot)
+    );
+    assert_eq!(
+        stage_source(true, "a", || Ok(true), || Ok("b".into())),
+        Ok::<_, i32>(Recover)
+    );
+    assert!(recovery_report(true, true, Some("id"), "id"));
+    assert!(!recovery_report(false, true, Some("id"), "id"));
+    assert!(!recovery_report(true, false, Some("id"), "id"));
+    assert!(!recovery_report(true, true, None, "id"));
+    assert!(!recovery_report(true, true, Some("old"), "id"));
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn protected_install_requires_local_or_shared_identity_and_same_content() {
+    use chrono_host_bootstrap::owner::{shared_install, shared_target};
+    let current = Some(("bin", "old"));
+    assert!(
+        shared_install(
+            false,
+            || -> Result<(), String> { panic!() },
+            || panic!(),
+            |_| panic!()
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        shared_install(true, || Ok(1), || Ok(false), |_| panic!()).unwrap_err(),
+        "lifecycle install destination differs from participation"
+    );
+    assert_eq!(
+        shared_install(true, || Ok(1), || Ok(true), |_| Err("read".into())).unwrap_err(),
+        "read"
+    );
+    assert!(shared_target(true, None, || panic!(), || panic!()).is_err());
+    assert!(shared_target(false, None, || Ok("bin".into()), || panic!()).is_ok());
+    assert_eq!(
+        shared_target(false, None, || Err("missing".into()), || panic!()).unwrap_err(),
+        "missing"
+    );
+    assert!(shared_target(false, current, || Ok("other".into()), || panic!()).is_ok());
+    assert!(shared_target(false, current, || Ok("bin".into()), || Ok("new".into())).is_err());
+    assert!(shared_target(true, current, || panic!(), || Ok("old".into())).is_ok());
+    assert_eq!(
+        shared_target(true, current, || panic!(), || Err("unreadable".into())).unwrap_err(),
+        "unreadable"
+    );
+}
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn sdk_installation_stops_at_the_failed_probe_or_installer() {
+    use chrono_host_bootstrap::environment::{SetupError, installed, prepare_sdk};
+    assert_eq!(
+        prepare_sdk(Err(4), || panic!(), || panic!(), || panic!()),
+        Err(4)
+    );
+    assert_eq!(
+        prepare_sdk(Ok(false), || Err(7), || panic!(), || panic!()),
+        Err(7)
+    );
+    assert_eq!(
+        prepare_sdk(Ok(true), || panic!(), || Err(8), || panic!()),
+        Err(8)
+    );
+    assert_eq!(
+        prepare_sdk(Ok(false), || Ok(()), || Ok(false), || Err(9)),
+        Err(9)
+    );
+    assert_eq!(
+        prepare_sdk(Ok(true), || panic!(), || Ok(true), || panic!()),
+        Ok::<_, u8>(())
+    );
+    assert!(matches!(
+        installed(false, 13),
+        Err(SetupError::Installer(13))
+    ));
+    assert!(installed(true, 0).is_ok());
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn cli_refuses_a_zero_failure_status_or_a_different_diagnostic_exit() {
+    use chrono_host_bootstrap::{
+        construction::{BuildFailure, cli_result, diagnostic_exit},
+        environment::Failure,
+    };
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(cli_result(Ok(())), (0, None));
+    for (code, wanted) in [
+        (None, 1),
+        (Some(-9), 1),
+        (Some(0), 1),
+        (Some(2), 2),
+        (Some(255), 255),
+        (Some(256), 1),
+    ] {
+        assert_eq!(
+            cli_result(Err(BuildFailure {
+                message: "error".into(),
+                exit_code: code
+            })),
+            (wanted, Some("error".into()))
+        );
+    }
+    let selection = BuildFailure::from(Failure::from("bad config"));
+    assert_eq!(
+        (selection.message, selection.exit_code),
+        ("bad config".to_string(), None)
+    );
+    for (status, code) in [(7 << 8, 7), (9, -9)] {
+        let installer = Failure::Installer(std::process::ExitStatus::from_raw(status));
+        let text = installer.to_string();
+        let result = BuildFailure::from(installer);
+        assert_eq!((result.message, result.exit_code), (text, Some(code)));
+    }
+    assert_eq!(diagnostic_exit(Err(1), Some(0), |_| panic!()), Err(1));
+    assert_eq!(
+        diagnostic_exit(Ok(2), Some(2), |_| panic!()),
+        Ok::<_, u8>(2)
+    );
+    assert_eq!(diagnostic_exit(Ok(0), None, |wanted| wanted), Err(0));
+    assert_eq!(diagnostic_exit(Ok(5), Some(0), |wanted| wanted), Err(5));
+}
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn foreground_wait_preserves_launch_errors_and_cleanup_signal_policy() {
+    use policy::component_check::{
+        SignalReport::*, child_code, foreground, launch_failure, signal_label, waited,
+    };
+    assert_eq!(launch_failure(true, true), (127, true));
+    assert_eq!(launch_failure(true, false), (127, false));
+    assert_eq!(launch_failure(false, true), (126, false));
+    assert_eq!(
+        waited(Err::<(), _>(127), |_| panic!()),
+        Err::<(u32, u8), _>(127)
+    );
+    assert_eq!(waited(Ok(7), |pid| Ok((pid, 42))), Ok((7, 42)));
+    assert_eq!(waited(Ok(7), |_| Err(1)), Err::<(u32, u8), _>(1));
+    assert_eq!(child_code(Err(126)), 126);
+    assert_eq!(child_code(Ok((None, Some(15)))), 143);
+    assert_eq!(
+        foreground(Err::<(), _>(127), Some(true), true, false),
+        Err(1)
+    );
+    assert_eq!(
+        foreground(Err::<(), _>(127), Some(true), false, false),
+        Err(127)
+    );
+    assert_eq!(
+        foreground(Err::<(), _>(127), Some(false), true, false),
+        Err(127)
+    );
+    assert_eq!(
+        foreground(Ok(19), None, false, false),
+        Ok((19, false, Quiet))
+    );
+    assert_eq!(
+        foreground(Ok(19), Some(true), true, false),
+        Ok((19, true, Pipeline))
+    );
+    assert_eq!(
+        foreground(Ok(19), Some(false), true, true),
+        Ok((19, false, Label))
+    );
+    assert_eq!(signal_label(9, 15, 1, 9), Some("Killed"));
+    assert_eq!(signal_label(2, 15, 1, 9), None);
 }

@@ -9,6 +9,208 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+/// A linked checkout may replace a private executable. A missing coordinator
+/// observation is an error even when the local target is absent.
+pub fn shared_target<F,S>(main: bool, current: Option<(&str,&str)>, coordinator: F, source: S)
+    -> (out: Result<(),String>)
+    where F: FnOnce() -> Result<String,String>, S: FnOnce() -> Result<String,String>,
+    requires coordinator.requires(()), source.requires(()),
+    ensures
+        (!main && out.is_err() && coordinator.ensures((),Err::<String,String>(out->Err_0)))
+        || (!main && out == Ok(()) && exists|id:String| #[trigger] coordinator.ensures((),Ok::<String,String>(id))
+            && (current.is_none() || current.unwrap().0@ != id@))
+        || ((main || (current.is_some() && exists|id:String| #[trigger] coordinator.ensures((),Ok::<String,String>(id))
+                && current.unwrap().0@ == id@)) && match current {
+            None => out.is_err() && out->Err_0@ == "changed lifecycle executable requires exclusive owner deployment"@,
+            Some((_,digest)) => (out.is_err() && source.ensures((),Err::<String,String>(out->Err_0)))
+                || exists|new:String| #[trigger] source.ensures((),Ok::<String,String>(new))
+                    && if new@ == digest@ { out == Ok(()) }
+                       else { out.is_err() && out->Err_0@ == "changed lifecycle executable requires exclusive owner deployment"@ },
+        }),
+{
+    if !main {
+        let selected = coordinator()?;
+        match current {
+            None => return Ok(()),
+            Some((id,_)) => if !stage_identifiers::equal_text(id,&selected) { return Ok(()); },
+        }
+    }
+    if let Some((_,digest)) = current {
+        if stage_identifiers::equal_text(&source()?,digest) { return Ok(()); }
+    }
+    Err("changed lifecycle executable requires exclusive owner deployment".to_string())
+}
+
+pub fn shared_install<A,C,D,L>(bound: bool, anchor: C, destination: D, check: L)
+    -> (out: Result<(),String>)
+    where C: FnOnce() -> Result<A,String>, D: FnOnce() -> Result<bool,String>, L: FnOnce(A) -> Result<(),String>,
+    requires anchor.requires(()), destination.requires(()), forall|a:A| check.requires((a,)),
+    ensures if !bound { out == Ok(()) } else {
+        (out.is_err() && anchor.ensures((),Err::<A,String>(out->Err_0)))
+        || exists|a:A| #[trigger] anchor.ensures((),Ok::<A,String>(a)) && (
+            (out.is_err() && destination.ensures((),Err::<bool,String>(out->Err_0)))
+            || (destination.ensures((),Ok::<bool,String>(false)) && out.is_err()
+                && out->Err_0@ == "lifecycle install destination differs from participation"@)
+            || (destination.ensures((),Ok::<bool,String>(true)) && check.ensures((a,),out))
+        )
+    },
+{
+    if !bound { return Ok(()); }
+    let root = anchor()?;
+    if !destination()? { return Err("lifecycle install destination differs from participation".to_string()); }
+    check(root)
+}
+
+
+/// Git worktree list --porcelain -z starts with the coordinator, possibly non-UTF-8.
+pub fn inventory_root(first: &[u8]) -> (path: Result<&[u8], &'static str>)
+    ensures ({
+        let prefix = b"worktree "@;
+        let record = prefix.len() <= first.len() && first@.take(prefix.len() as int) == prefix;
+        if !record { path == Err("coordinator Git inventory is missing") }
+        else if first.len() == prefix.len() || first@[prefix.len() as int] != 47 {
+            path == Err("coordinator Git root must be absolute")
+        } else { path.is_ok() && path->Ok_0@ == first@.skip(prefix.len() as int) }
+    }),
+{
+    let prefix = b"worktree ";
+    if first.len() < prefix.len() { return Err("coordinator Git inventory is missing"); }
+    let (start, path) = first.split_at(prefix.len());
+    proof {
+        assert(start@ =~= first@.take(prefix.len() as int));
+        assert(path@ =~= first@.skip(prefix.len() as int));
+    }
+    if !stage_identifiers::equal_bytes(start, prefix) {
+        return Err("coordinator Git inventory is missing");
+    }
+    if path.len() == 0 || path[0] != b'/' { return Err("coordinator Git root must be absolute"); }
+    Ok(path)
+}
+
+pub fn stable_file(before: &str, after: &str, initial: (u64,i64,i64), observed: (u64,i64,i64), size: u64)
+    -> (valid: bool)
+    ensures valid == (before@ == after@ && initial == observed && size == observed.0),
+{
+    stage_identifiers::equal_text(before,after)
+        && initial.0 == observed.0 && initial.1 == observed.1 && initial.2 == observed.2
+        && size == observed.0
+}
+
+/// Only an absent or replaced rotating slot can use the installed report.
+#[derive(Debug,PartialEq,Eq)]
+pub enum StageSource { Retained, Slot, Recover }
+
+pub fn stage_source<E, P, R>(rotating: bool, expected: &str, locate: P, read: R)
+    -> (out: Result<StageSource,E>)
+    where P: FnOnce() -> Result<bool,E>, R: FnOnce() -> Result<String,E>,
+    requires locate.requires(()), read.requires(()),
+    ensures if !rotating { out == Ok(StageSource::Retained) } else {
+        (out.is_err() && locate.ensures((),Err::<bool,E>(out->Err_0)))
+        || (locate.ensures((),Ok::<bool,E>(false)) && out == Ok(StageSource::Recover))
+        || (locate.ensures((),Ok::<bool,E>(true)) && (
+            (out.is_err() && read.ensures((),Err::<String,E>(out->Err_0)))
+            || exists|digest:String| #[trigger] read.ensures((),Ok::<String,E>(digest))
+                && out == if digest@ == expected@ { Ok(StageSource::Slot) } else { Ok(StageSource::Recover) }
+        ))
+    },
+{
+    if !rotating { return Ok(StageSource::Retained); }
+    if locate()? && stage_identifiers::equal_text(&read()?, expected) { Ok(StageSource::Slot) }
+    else { Ok(StageSource::Recover) }
+}
+
+pub fn recovery_report(host: bool, passed: bool, commit: Option<&str>, adopted: &str) -> (accept: bool)
+    ensures accept == (host && passed && commit.is_some() && commit.unwrap()@ == adopted@),
+{
+    host && passed && match commit {
+        Some(id) => stage_identifiers::equal_text(id,adopted),
+        None => false,
+    }
+}
+
+/// Reuse is optional only until the coordinator supplies an adoption.
+pub fn reuse_candidate<T, C, A>(requested: bool, coordinator: C, adoption: A, commit: Option<&str>)
+    -> (out: Result<Option<T>, String>)
+    where C: FnOnce() -> Result<bool,String>, A: FnOnce() -> Result<Option<(T,String)>,String>,
+    requires coordinator.requires(()), adoption.requires(()),
+    ensures if !requested { out == Ok(None) } else {
+        (out == Ok(None) && coordinator.ensures((), Ok::<bool,String>(false)))
+        || (out.is_err() && coordinator.ensures((), Err::<bool,String>(out->Err_0)))
+        || (coordinator.ensures((), Ok::<bool,String>(true)) && (
+            (out == Ok(None) && adoption.ensures((), Ok::<Option<(T,String)>,String>(None)))
+            || (out.is_err() && adoption.ensures((), Err::<Option<(T,String)>,String>(out->Err_0)))
+            || exists|item:T, id:String| #[trigger] adoption.ensures((), Ok::<Option<(T,String)>,String>(Some((item,id))))
+                && if commit.is_some() && commit.unwrap()@ == id@ { out == Ok(Some(item)) }
+                    else { out.is_err() && out->Err_0@ == "owner construction must belong to the current candidate"@ }
+        ))
+    },
+{
+    if !requested || !coordinator()? { return Ok(None); }
+    let Some((item,id)) = adoption()? else { return Ok(None); };
+    if let Some(expected) = commit {
+        if stage_identifiers::equal_text(&id, expected) { return Ok(Some(item)); }
+    }
+    Err("owner construction must belong to the current candidate".to_string())
+}
+
+/// A query error or a failed publication check never permits the legacy report.
+pub fn qualify_original<A, T, E, P, R>(query: Result<Option<A>,E>, published: P, report: R)
+    -> (out: Result<T,E>)
+    where P: FnOnce(A) -> Result<T,E>, R: FnOnce() -> Result<T,E>,
+    requires forall|a:A| published.requires((a,)), report.requires(()),
+    ensures match query {
+        Err(e) => out == Err(e),
+        Ok(Some(a)) => published.ensures((a,),out),
+        Ok(None) => report.ensures((),out),
+    },
+{
+    match query? {
+        Some(adoption) => published(adoption),
+        None => report(),
+    }
+}
+
+pub fn capabilities<D: FnOnce() -> Result<bool,String>>(bound: bool, descriptors: D)
+    -> (out: Result<(),String>)
+    requires descriptors.requires(()),
+    ensures (bound && descriptors.ensures((),Ok::<bool,String>(true)) && out == Ok(()))
+        || (bound && out.is_err() && descriptors.ensures((),Err::<bool,String>(out->Err_0)))
+        || ((!bound || descriptors.ensures((),Ok::<bool,String>(false))) && out.is_err()
+            && out->Err_0@ == "owner operation requires original ownership descriptors and host binding"@),
+{
+    if !bound || !descriptors()? {
+        Err("owner operation requires original ownership descriptors and host binding".to_string())
+    } else { Ok(()) }
+}
+
+pub fn adoption_args<'a>(root: &'a str, selected: &'a str, installed: bool, commit: Option<&'a str>)
+    -> (args: Vec<&'a str>)
+    ensures args.len() == if !installed { 3usize } else if commit.is_some() { 5 } else { 4 },
+        args@[0]@ == "adopted-owner-v1"@, args@[1] == root, args@[2] == selected,
+        installed ==> args@[3]@ == "--if-installed"@,
+        installed && commit.is_some() ==> args@[4] == commit.unwrap(),
+{
+    let mut args = Vec::new();
+    args.push("adopted-owner-v1");
+    args.push(root);
+    args.push(selected);
+    if installed {
+        args.push("--if-installed");
+        if let Some(id) = commit { args.push(id); }
+    }
+    args
+}
+
+pub fn query_reply<T,E,F: FnOnce() -> E,D: FnOnce() -> Result<T,E>>(
+    success: bool, failure: F, decode: D,
+) -> (out: Result<T,E>)
+    requires failure.requires(()), decode.requires(()),
+    ensures if success { decode.ensures((),out) }
+        else { out.is_err() && failure.ensures((),out->Err_0) },
+{
+    if success { decode() } else { Err(failure()) }
+}
+
 pub fn stage_reuse_matches(path: &str, digest: &str, adopted_path: &str, adopted_digest: &str) -> (matches: bool)
     ensures matches == (path@ == adopted_path@ && digest@ == adopted_digest@),
 {
@@ -42,6 +244,7 @@ use std::{
 pub const STAGES: &str = ".chrono-harness/bin/owner-stages/";
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b70ef6426982115dd3bf6b573bd208eaedeb041429e7f1b3bef714dcac099a47 Capture the Git inventory, split its first NUL field and convert inventory_root bytes to a Unix path after query_reply.
 pub fn coordinator_root(
     root: &Path,
     profile: &Profile,
@@ -60,30 +263,29 @@ pub fn coordinator_root(
         environment,
     )?;
     let output = command.output().map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        return Err(format!(
-            "coordinator Git inventory failed: {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    let first = output
-        .stdout
-        .split(|byte| *byte == 0)
-        .next()
-        .ok_or("coordinator Git inventory is missing")?;
-    let path = first
-        .strip_prefix(b"worktree ")
-        .ok_or("coordinator Git inventory is missing")?;
-    use std::os::unix::ffi::OsStrExt;
-    let path = PathBuf::from(OsStr::from_bytes(path));
-    if !path.is_absolute() {
-        return Err("coordinator Git root must be absolute".into());
-    }
-    Ok(path)
+    query_reply(
+        output.status.success(),
+        || {
+            format!(
+                "coordinator Git inventory failed: {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            )
+        },
+        || {
+            use std::os::unix::ffi::OsStrExt;
+            let first = output
+                .stdout
+                .split(|byte| *byte == 0)
+                .next()
+                .unwrap_or_default();
+            Ok(PathBuf::from(OsStr::from_bytes(inventory_root(first)?)))
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9b5a7d459fa0fe1575a1d4a9333476dd987ddc9841a19ea9c5b51e982532387e Supply host, path and file observations to shared_install and shared_target.
 pub fn check_shared_install(
     root: &Path,
     environment: &Environment,
@@ -91,48 +293,29 @@ pub fn check_shared_install(
     source: &Path,
     target: &Path,
 ) -> Result<(), String> {
-    if environment
-        .get(OsStr::new("CHRONO_WORKTREE_BOOTSTRAP"))
-        .map(|value| Path::new(value))
-        != Some(root)
-    {
-        return Ok(());
-    }
-    let anchor = coordinator_root(root, profile, environment)?;
-    let local = profile::path(
-        root,
-        &profile.participation.program,
-        b".chrono-harness/bin/",
-    )?;
-    if target != local {
-        return Err("lifecycle install destination differs from participation".into());
-    }
-    let current = if target.exists() {
-        Some(file_binding(target)?)
-    } else {
-        None
-    };
-    if anchor != root {
-        let selected = profile::path(
-            &anchor,
-            &profile.participation.program,
-            b".chrono-harness/bin/",
-        )?;
-        let coordinator = file_binding(&selected)?;
-        if current
-            .as_ref()
-            .is_none_or(|binding| binding.identity != coordinator.identity)
-        {
-            return Ok(());
-        }
-    }
-    let Some(current) = current else {
-        return Err("changed lifecycle executable requires exclusive owner deployment".into());
-    };
-    if file_binding(source)?.sha256 != current.sha256 {
-        return Err("changed lifecycle executable requires exclusive owner deployment".into());
-    }
-    Ok(())
+    let program = &profile.participation.program;
+    shared_install(
+        environment
+            .get(OsStr::new("CHRONO_WORKTREE_BOOTSTRAP"))
+            .map(Path::new)
+            == Some(root),
+        || coordinator_root(root, profile, environment),
+        || profile::path(root, program, b".chrono-harness/bin/").map(|local| target == local),
+        |anchor| {
+            let current = target.exists().then(|| file_binding(target)).transpose()?;
+            shared_target(
+                anchor == root,
+                current
+                    .as_ref()
+                    .map(|b| (b.identity.as_str(), b.sha256.as_str())),
+                || {
+                    file_binding(&profile::path(&anchor, program, b".chrono-harness/bin/")?)
+                        .map(|b| b.identity)
+                },
+                || file_binding(source).map(|b| b.sha256),
+            )
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -151,28 +334,32 @@ pub fn reuse_construction(
     result: &Report,
     observed: &source::SourceObservation,
 ) -> Result<Reuse, String> {
-    let empty = || Reuse {
-        operations: BTreeMap::new(),
-        source: None,
-    };
-    if profile.reuse_owner_operations.is_empty()
-        || coordinator_root(root, profile, environment)? != root
-    {
-        return Ok(empty());
-    }
-    let Some(adoption) = adopted_owner(
-        root,
-        environment,
-        &profile.participation.program,
-        false,
-        None,
+    let Some(adoption) = reuse_candidate(
+        !profile.reuse_owner_operations.is_empty(),
+        || coordinator_root(root, profile, environment).map(|path| path == root),
+        || {
+            adopted_owner(
+                root,
+                environment,
+                &profile.participation.program,
+                false,
+                None,
+            )
+            .map(|item| {
+                item.map(|a| {
+                    let id = a.source_commit.clone();
+                    (a, id)
+                })
+            })
+        },
+        observed.commit.as_deref(),
     )?
     else {
-        return Ok(empty());
+        return Ok(Reuse {
+            operations: BTreeMap::new(),
+            source: None,
+        });
     };
-    if Some(adoption.source_commit.as_str()) != observed.commit.as_deref() {
-        return Err("owner construction must belong to the current candidate".into());
-    }
     let qualification = qualified_publication(
         root,
         environment,
@@ -320,6 +507,7 @@ pub(crate) struct Adoption {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c123781a3aecead1f217214cb1a63ae2b44aa32b7cfa6ce7ea061589277b63a3 Resolve chrono-worktree and pass adoption_args and captured status to query_reply with the JSON decoder.
 pub(crate) fn adopted_owner(
     root: &Path,
     environment: &Environment,
@@ -332,24 +520,24 @@ pub(crate) fn adopted_owner(
         .map(|value| value.to_str().ok_or("non UTF-8 PATH"))
         .transpose()?;
     let program = crate::files::resolve_program(root, "chrono-worktree", path)?;
-    let mut args = vec![
-        "adopted-owner-v1",
+    let args = adoption_args(
         root.to_str().ok_or("non UTF-8 host root")?,
         selected,
-    ];
-    if if_installed {
-        args.push("--if-installed");
-        args.extend(commit);
-    }
+        if_installed,
+        commit,
+    );
     let output = crate::bindings::capture(root, &program, &args, environment)?;
-    if !output.status.success() {
-        return Err(format!(
-            "owner adoption query {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    decode(&output.stdout)
+    query_reply(
+        output.status.success(),
+        || {
+            format!(
+                "owner adoption query {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            )
+        },
+        || decode(&output.stdout),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -361,16 +549,20 @@ pub struct QualifiedStage {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3a1a00d70e0ae47bcb957bf9ae163df0b58b8cf1f4f61278f7eb527027bb316d Read inode, metadata and file bytes around hashing for stable_file.
 pub fn file_binding(path: &Path) -> Result<Binding, String> {
     let identity = crate::files::identity(path)?;
     let before = fs::metadata(path).map_err(|error| error.to_string())?;
     let (digest, size) = file_identity(path)?;
     let after = fs::metadata(path).map_err(|error| error.to_string())?;
     let stamp = |metadata: &fs::Metadata| (metadata.len(), metadata.mtime(), metadata.mtime_nsec());
-    if identity != crate::files::identity(path)?
-        || stamp(&before) != stamp(&after)
-        || size != after.len()
-    {
+    if !stable_file(
+        &identity,
+        &crate::files::identity(path)?,
+        stamp(&before),
+        stamp(&after),
+        size,
+    ) {
         return Err("owner executable changed during observation".into());
     }
     Ok(Binding {
@@ -381,18 +573,15 @@ pub fn file_binding(path: &Path) -> Result<Binding, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c118e007b94054ba8f0209ce573f7372cc492f51f2a75ee7db15860f79bf8613 Supply the host environment path and original descriptor probe to capabilities.
 pub fn require_capabilities(root: &Path, environment: &Environment) -> Result<(), String> {
-    if environment
-        .get(OsStr::new("CHRONO_WORKTREE_BOOTSTRAP"))
-        .map(|value| Path::new(value))
-        != Some(root)
-        || !crate::descriptors::available()?
-    {
-        return Err(
-            "owner operation requires original ownership descriptors and host binding".into(),
-        );
-    }
-    Ok(())
+    capabilities(
+        environment
+            .get(OsStr::new("CHRONO_WORKTREE_BOOTSTRAP"))
+            .map(Path::new)
+            == Some(root),
+        crate::descriptors::available,
+    )
 }
 
 /// 只构造独立 stage，不改选中 owner；独占发布仍由原 Rust 生命周期入口执行。
@@ -605,23 +794,31 @@ fn adopted_stage_source<'a>(
 ) -> Result<(String, &'a str), String> {
     let stage = Path::new(&adoption.stage_result);
     let state = Path::new(".chrono-harness/state");
-    if stage.parent() != Some(state) {
-        return Ok((adoption.stage_result.clone(), &adoption.report_slot));
-    }
-    let fixed_slot = profile::path(
-        root,
-        &adoption.stage_result,
-        b".chrono-harness/state/bootstrap-",
-    )?;
-    if fixed_slot.try_exists().map_err(|e| e.to_string())?
-        && sha256(&profile::read_original(
-            root,
-            &adoption.stage_result,
-            b".chrono-harness/state/bootstrap-",
-            Some(&adoption.stage_result),
-        )?) == adoption.stage_sha256
-    {
-        return Ok((adoption.stage_result.clone(), &adoption.stage_result));
+    match stage_source(
+        stage.parent() == Some(state),
+        &adoption.stage_sha256,
+        || {
+            profile::path(
+                root,
+                &adoption.stage_result,
+                b".chrono-harness/state/bootstrap-",
+            )?
+            .try_exists()
+            .map_err(|e| e.to_string())
+        },
+        || {
+            profile::read_original(
+                root,
+                &adoption.stage_result,
+                b".chrono-harness/state/bootstrap-",
+                Some(&adoption.stage_result),
+            )
+            .map(|raw| sha256(&raw))
+        },
+    )? {
+        StageSource::Retained => return Ok((adoption.stage_result.clone(), &adoption.report_slot)),
+        StageSource::Slot => return Ok((adoption.stage_result.clone(), &adoption.stage_result)),
+        StageSource::Recover => (),
     }
     let report: Report = decode(&profile::read_original(
         root,
@@ -629,10 +826,12 @@ fn adopted_stage_source<'a>(
         b".chrono-harness/state/",
         Some(installation_report),
     )?)?;
-    if Path::new(&report.host_root) != root
-        || !matches!(report.status, policy::BuildStatus::Passed)
-        || report.source.as_ref().and_then(|s| s.commit.as_deref()) != Some(&adoption.source_commit)
-    {
+    if !recovery_report(
+        Path::new(&report.host_root) == root,
+        matches!(report.status, policy::BuildStatus::Passed),
+        report.source.as_ref().and_then(|s| s.commit.as_deref()),
+        &adoption.source_commit,
+    ) {
         return Err("installed report does not belong to the adopted stage".into());
     }
     let mut directories = BTreeSet::new();
@@ -716,66 +915,70 @@ pub fn qualified_selected_original(
 ) -> Result<Qualification, String> {
     let selected_path = profile::path(root, selected, b".chrono-harness/bin/")?;
     let before = file_binding(&selected_path)?;
-    if let Some(adoption) = adopted_owner(root, environment, selected, true, None)? {
-        return qualified_publication(root, environment, native, &adoption, selected, reference);
-    }
-    let raw = profile::read(root, reference, b".chrono-harness/state/")?;
-    let report = crate::original::validate_fixed_execution(root, environment, native, &raw)?;
-    let identity = report
-        .source
-        .as_ref()
-        .ok_or("selected owner source is missing")?;
-    let fixed = source::Committed::new(
-        root,
-        environment,
-        identity
-            .commit
-            .as_deref()
-            .ok_or("selected owner commit is missing")?,
-        identity
-            .tree
-            .as_deref()
-            .ok_or("selected owner tree is missing")?,
-    )?;
-    let config = Profile::parse(&fixed.read(&report.config)?)?;
-    if config.report_path.as_deref() != Some(reference)
-        || !policy::unique_method(
-            config
+    qualify_original(
+        adopted_owner(root, environment, selected, true, None),
+        |adoption| qualified_publication(root, environment, native, &adoption, selected, reference),
+        || {
+            let raw = profile::read(root, reference, b".chrono-harness/state/")?;
+            let report =
+                crate::original::validate_fixed_execution(root, environment, native, &raw)?;
+            let identity = report
+                .source
+                .as_ref()
+                .ok_or("selected owner source is missing")?;
+            let fixed = source::Committed::new(
+                root,
+                environment,
+                identity
+                    .commit
+                    .as_deref()
+                    .ok_or("selected owner commit is missing")?,
+                identity
+                    .tree
+                    .as_deref()
+                    .ok_or("selected owner tree is missing")?,
+            )?;
+            let config = Profile::parse(&fixed.read(&report.config)?)?;
+            if config.report_path.as_deref() != Some(reference)
+                || !policy::unique_method(
+                    config
+                        .install
+                        .iter()
+                        .filter(|item| item.destination == selected)
+                        .count(),
+                )
+            {
+                return Err("selected owner original producer destination differs".into());
+            }
+            let expected_paths = config
                 .install
                 .iter()
-                .filter(|item| item.destination == selected)
-                .count(),
-        )
-    {
-        return Err("selected owner original producer destination differs".into());
-    }
-    let expected_paths = config
-        .install
-        .iter()
-        .map(|item| item.destination.clone())
-        .collect();
-    let installed_paths = report
-        .installed
-        .iter()
-        .map(|item| item.path.clone())
-        .collect();
-    if !policy::text_list_equal(&installed_paths, &expected_paths) {
-        return Err("selected owner original installed set differs".into());
-    }
-    for installed in &report.installed {
-        let actual = file_binding(&profile::path(
-            root,
-            &installed.path,
-            b".chrono-harness/bin/",
-        )?)?;
-        if actual.sha256 != installed.sha256 {
-            return Err("selected owner original installed bytes differ".into());
-        }
-    }
-    if profile::read(root, reference, b".chrono-harness/state/")? != raw
-        || file_binding(&selected_path)? != before
-    {
-        return Err("selected owner or its original changed during qualification".into());
-    }
-    qualification(reference, &raw, &report, before, None)
+                .map(|item| item.destination.clone())
+                .collect();
+            let installed_paths = report
+                .installed
+                .iter()
+                .map(|item| item.path.clone())
+                .collect();
+            if !policy::text_list_equal(&installed_paths, &expected_paths) {
+                return Err("selected owner original installed set differs".into());
+            }
+            for installed in &report.installed {
+                let actual = file_binding(&profile::path(
+                    root,
+                    &installed.path,
+                    b".chrono-harness/bin/",
+                )?)?;
+                if actual.sha256 != installed.sha256 {
+                    return Err("selected owner original installed bytes differ".into());
+                }
+            }
+            if profile::read(root, reference, b".chrono-harness/state/")? != raw
+                || file_binding(&selected_path)? != before
+            {
+                return Err("selected owner or its original changed during qualification".into());
+            }
+            qualification(reference, &raw, &report, before, None)
+        },
+    )
 }

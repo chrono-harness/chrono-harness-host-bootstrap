@@ -25,6 +25,40 @@ pub fn selection<T>(status: &str, configured: Option<T>) -> (result: Option<Base
     }
 }
 
+/// The explicit query is terminal. Only a successful merge-base equal to
+/// HEAD permits a second query, which must preserve the parent error too.
+pub fn resolve_base<T, G, E, X, M, P>(selected: Baseline<T>, head: &str, git: G,
+    explicit: X, merge: M, parent: P) -> (out: Result<String, E>)
+    where X: FnOnce(G, T) -> Result<String,E>,
+          M: FnOnce(G, &str) -> (G, Result<String,E>),
+          P: FnOnce(G, &str) -> Result<String,E>,
+    requires forall|base: T| explicit.requires((git,base)),
+        merge.requires((git, head)), forall|g: G| parent.requires((g, head)),
+    ensures match selected {
+        Baseline::Explicit(base) => explicit.ensures((git,base),out),
+        Baseline::MergeBase => exists|next:G, result:Result<String,E>|
+            #[trigger] merge.ensures((git,head),(next,result))
+            && match result {
+                Err(e) => out == Err(e),
+                Ok(ancestor) => if ancestor@ == head@ { parent.ensures((next,head),out) }
+                    else { out == Ok(ancestor) },
+            },
+    },
+{
+    match selected {
+        Baseline::Explicit(base) => explicit(git,base),
+        Baseline::MergeBase => {
+            let (next, result) = merge(git, head);
+            match result {
+                Err(error) => Err(error),
+                Ok(ancestor) => if first_parent(head, ancestor.as_str()) {
+                    parent(next, head)
+                } else { Ok(ancestor) },
+            }
+        }
+    }
+}
+
 /// A completed integration is checked against its first parent.
 pub fn first_parent(head: &str, ancestor: &str) -> (needed: bool)
     ensures needed == (head@ == ancestor@),
@@ -44,6 +78,7 @@ use std::{
 
 /// The dispatcher executes only the observations required by the selected mode.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fe9d620388d474c9a387defcd97e4288151da9695cced02d1a68a59e0d2517a6 Translate selection and resolve_base queries into Git OsStr arguments.
 pub fn revisions(
     target_ref: &OsStr,
     configured: Option<&OsStr>,
@@ -62,8 +97,11 @@ pub fn revisions(
         "--verify".as_ref(),
         "HEAD^{commit}".as_ref(),
     ])?;
-    let base = match selected {
-        Baseline::Explicit(base) => {
+    let base = resolve_base(
+        selected,
+        &head,
+        &mut git,
+        |git, base| {
             let mut revision = OsString::from(base);
             revision.push("^{commit}");
             git(&[
@@ -71,21 +109,20 @@ pub fn revisions(
                 "--verify".as_ref(),
                 "--end-of-options".as_ref(),
                 &revision,
-            ])?
-        }
-        Baseline::MergeBase => {
-            let ancestor = git(&["merge-base".as_ref(), target_ref, head.as_ref()])?;
-            if first_parent(&head, &ancestor) {
-                git(&[
-                    "rev-parse".as_ref(),
-                    "--verify".as_ref(),
-                    format!("{head}^1").as_ref(),
-                ])?
-            } else {
-                ancestor
-            }
-        }
-    };
+            ])
+        },
+        |git, head| {
+            let result = git(&["merge-base".as_ref(), target_ref, head.as_ref()]);
+            (git, result)
+        },
+        |git, head| {
+            git(&[
+                "rev-parse".as_ref(),
+                "--verify".as_ref(),
+                format!("{head}^1").as_ref(),
+            ])
+        },
+    )?;
     Ok(Some((base, head)))
 }
 

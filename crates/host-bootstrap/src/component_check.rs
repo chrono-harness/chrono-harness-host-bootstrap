@@ -30,6 +30,75 @@ pub fn local_steps() -> (steps: [LocalStep; 2])
     ensures steps[0] is Install, steps[1] is Run,
 { [LocalStep::Install, LocalStep::Run] }
 
+/// Executable lookup and direct paths have different diagnostics on Bash 3.
+pub fn launch_failure(missing: bool, searched: bool) -> (result: (u8,bool))
+    ensures result.0 == if missing { 127u8 } else { 126u8 },
+        result.1 == (missing && searched),
+{
+    (failed_exec_code(false,missing,searched), missing && searched)
+}
+
+pub fn waited<S,E,W: FnOnce(S) -> Result<(u32,E),u8>>(spawn: Result<S,u8>, wait: W)
+    -> (out: Result<(u32,E),u8>)
+    requires forall|s:S| wait.requires((s,)),
+    ensures match spawn {
+        Err(code) => out == Err(code),
+        Ok(child) => wait.ensures((child,),out),
+    },
+{
+    wait(spawn?)
+}
+
+pub fn child_code(result: Result<(Option<i32>,Option<i32>),u8>) -> (status: u8)
+    ensures match result {
+        Err(failure) => status == failure,
+        Ok((Some(code),_)) => status as int == if 0 <= code <= 255 { code as int } else { 1int },
+        Ok((None,Some(signal))) => status as int == if 1 <= signal <= 127 { 128 + signal as int } else { 1int },
+        Ok((None,None)) => status == 1,
+    },
+{
+    match result {
+        Err(code) => code,
+        Ok((code,signal)) => super::native_policy::shell_exit(code,signal),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SignalReport { Quiet, Pipeline, Label }
+
+pub fn foreground<S>(wait: Result<S,u8>, bash3: Option<bool>, direct: bool, cleanup: bool)
+    -> (out: Result<(S,bool,SignalReport),u8>)
+    ensures match wait {
+        Err(code) => out == Err(if code == 127 && bash3 == Some(true) && direct { 1u8 } else { code }),
+        Ok(status) => out.is_ok() && out->Ok_0.0 == status
+            && out->Ok_0.1 == (bash3.is_some() && !cleanup)
+            && out->Ok_0.2 == match bash3 {
+                None => SignalReport::Quiet, Some(true) => SignalReport::Pipeline, Some(false) => SignalReport::Label,
+            },
+    },
+{
+    match wait {
+        Err(127) if matches!(bash3,Some(true)) && direct => Err(failed_exec_code(true,true,false)),
+        Err(code) => Err(code),
+        Ok(status) => Ok((status, bash3.is_some() && !cleanup, match bash3 {
+            None => SignalReport::Quiet,
+            Some(true) => SignalReport::Pipeline,
+            Some(false) => SignalReport::Label,
+        })),
+    }
+}
+
+pub fn signal_label(signal: i32, term: i32, hup: i32, kill: i32) -> (name: Option<&'static str>)
+    ensures name == if signal == term { Some("Terminated") }
+        else if signal == hup { Some("Hangup") }
+        else if signal == kill { Some("Killed") } else { None },
+{
+    if signal == term { Some("Terminated") }
+    else if signal == hup { Some("Hangup") }
+    else if signal == kill { Some("Killed") }
+    else { None }
+}
+
 pub fn failed_exec_code(legacy: bool, missing: bool, searched: bool) -> (status: u8)
     ensures status == (if missing && searched { 127u8 }
         else if legacy { 1u8 } else if missing { 127u8 } else { 126u8 }),
@@ -398,6 +467,7 @@ pub mod command {
             Ok(saved)
         }
 
+        // verus-boundary 19bd428894ff9fd25e33c4adb0eff24cd471b340d067ab54f12e9f44f8f9b4ee Restore OS dispositions and re-raise the pending signal before returning stop_after_wait.
         fn finish(self, code: u8) -> u8 {
             drop(self);
             let signal = PENDING.swap(0, Ordering::Relaxed);
@@ -411,6 +481,7 @@ pub mod command {
     }
 
     impl Drop for Signals {
+        // verus-boundary 4ae78fe34e8b2f8c526f0be4768c2f7ee3bad6e1d578d6950d0e696d58c4ae74 Restore the saved sigaction for each Unix signal.
         fn drop(&mut self) {
             for (signal, old) in self.0.drain(..) {
                 // SAFETY: restore the action read for this same signal.
@@ -419,6 +490,7 @@ pub mod command {
         }
     }
 
+    // verus-boundary 354008df6e52eeed8092b243b88a6146a728d4eb6c44d3e9dd28b68ccff6fef1 Atomically apply pending_after_wait to the current handler state.
     fn observe_child(signal: Option<i32>) {
         let parent = PENDING.load(Ordering::Relaxed);
         let next = super::pending_after_wait(parent, signal);
@@ -608,15 +680,11 @@ pub mod command {
         text
     }
 
+    // verus-boundary 59d63497f84f878df0455ea0a94e0f7e881ff1f9f15dd5ce761bbbcf99a9e7b5 Map ExitStatus and platform signal numbers into signal_label.
     fn signal_name(status: ExitStatus) -> Option<(&'static str, i32)> {
         let signal = status.signal()?;
-        let name = match signal {
-            libc::SIGTERM => "Terminated",
-            libc::SIGHUP => "Hangup",
-            libc::SIGKILL => "Killed",
-            _ => return None,
-        };
-        Some((name, signal))
+        super::signal_label(signal, libc::SIGTERM, libc::SIGHUP, libc::SIGKILL)
+            .map(|name| (name, signal))
     }
 
     fn pipeline_member(pid: u32, status: ExitStatus) -> String {
@@ -629,6 +697,7 @@ pub mod command {
     }
 
     impl Site<'_> {
+        // verus-boundary bb5c1b12d95a16657dea23cc9e23785e0ecc9a19efe69b353432d02b00787118 Format the OS entry name, source line and diagnostic bytes for stderr.
         fn report(&self, code: u8, message: impl std::fmt::Display) -> u8 {
             let mut bytes = self.0.name.as_bytes().to_owned();
             bytes.push(b':');
@@ -637,12 +706,14 @@ pub mod command {
             self.emit(code, bytes)
         }
 
+        // verus-boundary 0c6ce3762b7b3073c300a3eb2ba69d83fb65015b2cf43335659a935d67fde01c Render the host-translated diagnostic and pass its bytes to stderr.
         fn builtin(&self, code: u8, message: impl std::fmt::Display) -> u8 {
             let mut bytes = translated(self.0.builtin, self.0.name, self.1);
             bytes.extend_from_slice(message.to_string().as_bytes());
             self.emit(code, bytes)
         }
 
+        // verus-boundary 650ee95d1edbe667815804d451b1749f6f2984a3e4d20e24b43201ed0d3fe440 Write the diagnostic line to locked stderr and preserve the caller status.
         fn emit(&self, code: u8, mut bytes: Vec<u8>) -> u8 {
             use io::Write;
             bytes.push(b'\n');
@@ -650,73 +721,82 @@ pub mod command {
             code
         }
 
+        // verus-boundary 00f456958c6f6ecc136f6c3a7c0fcda3c330848b6ebcd10b0199e9fbbafcbedb Pass the OS error kind and program spelling to launch_failure and format the selected diagnostic.
         fn launch_error(&self, program: &OsStr, err: io::Error) -> u8 {
             let name = program.to_string_lossy();
-            match err.kind() {
-                io::ErrorKind::NotFound if !program.as_bytes().contains(&b'/') => self.report(
-                    127,
+            let (code, lookup) = super::launch_failure(
+                err.kind() == io::ErrorKind::NotFound,
+                !program.as_bytes().contains(&b'/'),
+            );
+            if lookup {
+                self.report(
+                    code,
                     format_args!("{name}: {}", self.0.missing.to_string_lossy()),
-                ),
-                _ => {
-                    let detail = err.to_string();
-                    let reason = detail.split(" (os error ").next().unwrap_or(&detail);
-                    self.report(
-                        if err.kind() == io::ErrorKind::NotFound {
-                            127
-                        } else {
-                            126
-                        },
-                        format_args!("{name}: {reason}"),
-                    )
-                }
+                )
+            } else {
+                let detail = err.to_string();
+                let reason = detail.split(" (os error ").next().unwrap_or(&detail);
+                self.report(code, format_args!("{name}: {reason}"))
             }
         }
 
+        // verus-boundary dd0a64f888df99ae459589bae2c21ee82f2554969c40e9fb4e005094e0487d12 Pass wait errors and Unix child observations to child_code.
         fn run(&self, cmd: &mut Command) -> u8 {
-            self.wait(cmd)
-                .map_or_else(|code| code, |(_, status)| status_code(status))
+            super::child_code(
+                self.wait(cmd)
+                    .map(|(_, status)| (status.code(), status.signal())),
+            )
         }
 
+        // verus-boundary d80a055242cf0e4a59e9281d768e0eeedc3c108490a7f9750d509290f1587c36 Supply Command spawn and Child wait, PID and OS status to waited.
         fn wait(&self, cmd: &mut Command) -> Result<(u32, ExitStatus), u8> {
-            let mut child = cmd
+            let spawn = cmd
                 .spawn()
-                .map_err(|e| self.launch_error(cmd.get_program(), e))?;
-            let status = child.wait().map_err(|e| self.report(1, e))?;
-            Ok((child.id(), status))
+                .map_err(|e| self.launch_error(cmd.get_program(), e));
+            super::waited(spawn, |mut child| {
+                let status = child.wait().map_err(|e| self.report(1, e))?;
+                Ok((child.id(), status))
+            })
         }
 
+        // verus-boundary 2d9250e3b09dae2f3aea0df42bf471ebdab7da1a594f2c30b04ab4276c37b769 Feed the native wait result and command path to foreground, then apply its signal and reporting instructions.
         fn foreground(
             &self,
             cmd: &mut Command,
             bash3: Option<bool>,
             source: impl FnOnce() -> (usize, String),
         ) -> u8 {
-            let (pid, status) = match self.wait(cmd) {
-                Ok(observed) => observed,
-                Err(127) if bash3 == Some(true) && cmd.get_program().as_bytes().contains(&b'/') => {
-                    return failed_exec_code(true, true, false);
-                }
+            use super::SignalReport;
+            let result = self.wait(cmd);
+            let ((pid, status), observe, report) = match super::foreground(
+                result,
+                bash3,
+                cmd.get_program().as_bytes().contains(&b'/'),
+                cmd.get_program() == "rm",
+            ) {
+                Ok(result) => result,
                 Err(code) => return code,
             };
-            if let Some(legacy) = bash3 {
-                if cmd.get_program() != "rm" {
-                    observe_child(status.signal());
-                }
-                if let Some((label, _)) = signal_name(status) {
-                    if legacy {
+            if observe {
+                observe_child(status.signal());
+            }
+            if let Some((label, _)) = signal_name(status) {
+                match report {
+                    SignalReport::Quiet => (),
+                    SignalReport::Label => eprintln!("{label}"),
+                    SignalReport::Pipeline => {
                         let (line, command) = source();
                         Site(self.0, line).report(
                             1,
                             format_args!("{} {command}", pipeline_member(pid, status)),
                         );
-                    } else {
-                        eprintln!("{label}");
                     }
                 }
             }
             status_code(status)
         }
 
+        // verus-boundary 51387f6e47994c7ab1bf8a1db770d5573559ed9b1c7d68eec243985654298dfa Replace the process with exec and print the failed_exec_code diagnostic on return.
         fn exec(&self, cmd: &mut Command, bash_major: &OsStr) -> u8 {
             let error = cmd.exec();
             let program = cmd.get_program();
@@ -736,10 +816,12 @@ pub mod command {
         }
     }
 
+    // verus-boundary f2251e9e36ae23775fe20223e879aafb2295f3f34bf734bffac6a564114d9b39 Pass ExitStatus code and Unix signal to shell_exit.
     fn status_code(status: ExitStatus) -> u8 {
         shell_exit(status.code(), status.signal())
     }
 
+    // verus-boundary f657b33d9eaec0d965f87f5671edcfc4f115e9db193cb51e7428bc7a18340edd Read nonempty OS environment values without Unicode conversion.
     fn nonempty(name: &str) -> Option<OsString> {
         env::var_os(name).filter(|v| !v.is_empty())
     }

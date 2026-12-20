@@ -1,13 +1,85 @@
 //! 显式环境选择与 Rustup 调用；不修改进程全局环境或全局默认工具链。
 #[cfg(verus_keep_ghost)]
+use super::{ProbeAction, construction::BuildFailure, probe_action, process_exit};
+#[cfg(verus_keep_ghost)]
 use super::{environment_key, environment_value, host_variable, valid_environment_key};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings as policy;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::{environment_key, environment_value, host_variable};
+#[cfg(not(verus_keep_ghost))]
+use crate::{
+    construction::BuildFailure,
+    verified_bindings::{ProbeAction, probe_action, process_exit},
+};
 use vstd::prelude::*;
 
 verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
+pub enum SetupError<S> {
+    Selection(String),
+    Installer(S),
+}
+
+#[cfg(verus_keep_ghost)]
+impl<S> vstd::std_specs::convert::FromSpecImpl<String> for SetupError<S> {
+    open spec fn obeys_from_spec() -> bool { true }
+    open spec fn from_spec(message: String) -> Self { Self::Selection(message) }
+}
+
+impl<S> From<String> for SetupError<S> {
+    fn from(message: String) -> (out: Self)
+        ensures out == Self::Selection(message),
+    { Self::Selection(message) }
+}
+
+pub fn installed<S>(success: bool, status: S) -> (out: Result<(),SetupError<S>>)
+    ensures out == if success { Ok(()) } else { Err(SetupError::Installer(status)) },
+{
+    if success { Ok(()) } else { Err(SetupError::Installer(status)) }
+}
+
+pub fn prepare_sdk<E, I, F, A>(cargo: Result<bool,E>, install: I, format: F, add: A) -> (out: Result<(),E>)
+    where I: FnOnce() -> Result<(),E>, F: FnOnce() -> Result<bool,E>, A: FnOnce() -> Result<(),E>,
+    requires install.requires(()), format.requires(()), add.requires(()),
+    ensures match cargo {
+        Err(e) => out == Err(e),
+        Ok(ready) => (!ready && out.is_err() && install.ensures((),out))
+            || ((ready || install.ensures((),Ok::<(),E>(()))) && (
+                (out.is_err() && format.ensures((),Err::<bool,E>(out->Err_0)))
+                || (format.ensures((),Ok::<bool,E>(true)) && out == Ok(()))
+                || (format.ensures((),Ok::<bool,E>(false)) && add.ensures((),out))
+            )),
+    },
+{
+    if let ProbeAction::InstallMinimal = probe_action(cargo?, true) { install()?; }
+    if let ProbeAction::AddFormat = probe_action(format()?, false) { add()?; }
+    Ok(())
+}
+
+pub fn from_setup<S,F>(failure: SetupError<S>, status: F) -> (out: BuildFailure)
+    where F: FnOnce(S) -> (String,Option<i32>,Option<i32>),
+    requires forall|s:S| status.requires((s,)),
+    ensures match failure {
+        SetupError::Selection(msg) => out.message == msg && out.exit_code.is_none(),
+        SetupError::Installer(s) => exists|obs:(String,Option<i32>,Option<i32>)|
+            #[trigger] status.ensures((s,),obs) && obs.0 == out.message && match obs.1 {
+                Some(c) => out.exit_code == Some(c),
+                None => if obs.2.is_some() && obs.2.unwrap() > 0 {
+                    out.exit_code.is_some() && out.exit_code.unwrap() == -obs.2.unwrap()
+                } else { out.exit_code.is_none() },
+            },
+    },
+{
+    match failure {
+        SetupError::Selection(message) => BuildFailure {message,exit_code:None},
+        SetupError::Installer(result) => {
+            let (message,code,signal) = status(result);
+            BuildFailure {message,exit_code:process_exit(code,signal)}
+        }
+    }
+}
+
 
 pub fn explicit_binding(key: &[u8], value: &[u8]) -> (valid: bool)
     ensures valid == (valid_environment_key(key@)
@@ -131,27 +203,17 @@ use std::{
     process::ExitStatus,
 };
 
-#[derive(Debug)]
 #[cfg(not(verus_keep_ghost))]
-pub enum Failure {
-    Selection(String),
-    Installer(ExitStatus),
-}
-
-#[cfg(not(verus_keep_ghost))]
-impl From<String> for Failure {
-    fn from(message: String) -> Self {
-        Self::Selection(message)
-    }
-}
+pub type Failure = SetupError<ExitStatus>;
 #[cfg(not(verus_keep_ghost))]
 impl From<&str> for Failure {
     fn from(message: &str) -> Self {
-        Self::Selection(message.into())
+        Self::from(message.to_owned())
     }
 }
 #[cfg(not(verus_keep_ghost))]
 impl std::fmt::Display for Failure {
+    // verus-boundary 60b39f40cd310f0a3515b928b9cef4eb69434604ab620a470dc37af8d53f76ff Write selection text or the OS ExitStatus into the Rust formatter.
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Selection(message) => out.write_str(message),
@@ -251,10 +313,7 @@ impl Prepared {
             let status = bindings::command(root, &rustup, args, &environment)?
                 .status()
                 .map_err(|error| error.to_string())?;
-            if !status.success() {
-                return Err(Failure::Installer(status));
-            }
-            Ok(())
+            installed(status.success(), status)
         };
         let probe = |name: &str| {
             bindings::capture(
@@ -264,10 +323,15 @@ impl Prepared {
                 &environment,
             )
         };
-        for (name, cargo) in [("cargo", true), ("rustfmt", false)] {
-            match policy::probe_action(probe(name)?.status.success(), cargo) {
-                policy::ProbeAction::Ready => {}
-                policy::ProbeAction::InstallMinimal => install(&[
+        let ready = |name| {
+            probe(name)
+                .map(|o| o.status.success())
+                .map_err(Failure::from)
+        };
+        prepare_sdk(
+            ready("cargo"),
+            || {
+                install(&[
                     "toolchain",
                     "install",
                     &self.toolchain,
@@ -275,16 +339,19 @@ impl Prepared {
                     "minimal",
                     "--component",
                     "rustfmt",
-                ])?,
-                policy::ProbeAction::AddFormat => install(&[
+                ])
+            },
+            || ready("rustfmt"),
+            || {
+                install(&[
                     "component",
                     "add",
                     "--toolchain",
                     &self.toolchain,
                     "rustfmt",
-                ])?,
-            }
-        }
+                ])
+            },
+        )?;
         environment.insert("RUSTUP_TOOLCHAIN".into(), self.toolchain.clone().into());
         environment.insert("CARGO_TERM_COLOR".into(), "never".into());
         if let Some(incremental) = self.incremental {

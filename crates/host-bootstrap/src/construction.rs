@@ -36,6 +36,43 @@ impl From<String> for BuildFailure {
     }
 }
 
+/// A failed build cannot be reported as shell success, including a recorded zero.
+pub fn cli_result(result: Result<(),BuildFailure>) -> (out: (u8,Option<String>))
+    ensures match result {
+        Ok(()) => out == (0u8,None),
+        Err(error) => out.1 == Some(error.message) && 1 <= out.0
+            && out.0 as int == match error.exit_code {
+                Some(code) if 1 <= code <= 255 => code as int,
+                _ => 1int,
+            },
+    },
+{
+    match result {
+        Ok(()) => (0,None),
+        Err(error) => {
+            let code = match error.exit_code {
+                Some(code) if 1 <= code && code <= 255 => code as u8,
+                _ => 1,
+            };
+            (code,Some(error.message))
+        },
+    }
+}
+
+pub fn diagnostic_exit<E, F: FnOnce(u8) -> E>(result: Result<u8,E>, observed: Option<i32>, mismatch: F)
+    -> (out: Result<u8,E>)
+    requires forall|code:u8| mismatch.requires((code,)),
+    ensures match result {
+        Err(error) => out == Err(error),
+        Ok(code) => if observed == Some(code as i32) { out == Ok(code) }
+            else { out.is_err() && mismatch.ensures((code,),out->Err_0) },
+    },
+{
+    let wanted = result?;
+    if observed == Some(wanted as i32) { Ok(wanted) }
+    else { Err(mismatch(wanted)) }
+}
+
 /// Keep the original operation in the report even for a failing exit.
 pub fn record_operation<F: FnOnce(&Operation) -> String>(
     records: &mut Vec<Operation>, record: Operation, describe: F,
@@ -159,15 +196,15 @@ impl From<&str> for BuildFailure {
 }
 #[cfg(not(verus_keep_ghost))]
 impl From<Failure> for BuildFailure {
+    // verus-boundary 2da21151847e9c36f37f428785af0f060b455101e123bbf558d3bc91e779b552 Pass the Unix exit code, signal and display text to from_setup.
     fn from(failure: Failure) -> Self {
-        let exit_code = match &failure {
-            Failure::Installer(status) => policy::process_exit(status.code(), status.signal()),
-            Failure::Selection(_) => None,
-        };
-        Self {
-            message: failure.to_string(),
-            exit_code,
-        }
+        crate::environment::from_setup(failure, |status| {
+            (
+                Failure::Installer(status).to_string(),
+                status.code(),
+                status.signal(),
+            )
+        })
     }
 }
 
@@ -231,6 +268,7 @@ pub struct Published {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary aade3033bf3830b7656ce7f4d333b360af5825fffa22e4eb6ac5dab628916422 Read the OsStr environment entry and transcode it to UTF-8.
 fn environment_text(environment: &Environment, key: &str) -> Result<Option<String>, String> {
     environment
         .get(OsStr::new(key))
@@ -261,6 +299,7 @@ fn configured(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f6fd57750254878ff2726f5f9a062a080d6406073170d98ba89fa01eed4623c4 Pass the process streams to run_operation and its original record to record_operation.
 fn execute(
     root: &Path,
     directory: &Path,

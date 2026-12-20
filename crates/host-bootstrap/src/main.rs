@@ -352,18 +352,13 @@ fn run() -> Result<(), BuildFailure> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7b2f4936dedc89538264752da1b29d0a95c63ff4b725a9abae1273b4bc0ab969 Print the failure message returned by cli_result to stderr and return its status.
 fn finish(result: Result<(), BuildFailure>) -> u8 {
-    match result {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("E_BOOTSTRAP: {}", error.message);
-            error
-                .exit_code
-                .and_then(|code| u8::try_from(code).ok())
-                .filter(|code| *code != 0)
-                .unwrap_or(1)
-        }
+    let (status, message) = chrono_host_bootstrap::construction::cli_result(result);
+    if let Some(message) = message {
+        eprintln!("E_BOOTSTRAP: {message}");
     }
+    status
 }
 #[cfg(not(verus_keep_ghost))]
 fn logged(root: &Path, operation: &str) -> Result<u8, String> {
@@ -413,13 +408,9 @@ fn logged(root: &Path, operation: &str) -> Result<u8, String> {
     })();
     drop(writer);
     let status = child.wait().map_err(|e| e.to_string())?;
-    let wanted = result?;
-    if status.code() != Some(i32::from(wanted)) {
-        return Err(format!(
-            "chrono-diagnostics cli-events-v1 exited {status} after {wanted}"
-        ));
-    }
-    Ok(wanted)
+    chrono_host_bootstrap::construction::diagnostic_exit(result, status.code(), |wanted| {
+        format!("chrono-diagnostics cli-events-v1 exited {status} after {wanted}")
+    })
 }
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
