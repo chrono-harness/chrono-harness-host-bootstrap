@@ -3159,3 +3159,52 @@ fn pinned_report_errors_never_fall_back_to_checkout() {
         Err("stream".into())
     );
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn dependency_bytes_require_full_source_coverage_before_checksum_query() {
+    use chrono_host_bootstrap::proved_build::{
+        checked_dependency, mark_source, owner_sources, source_path,
+    };
+    assert_eq!(source_path(true, || 1, || panic!()), Ok(1));
+    assert_eq!(source_path(false, || panic!(), || Ok(2)), Ok(2));
+    assert_eq!(
+        source_path::<(), _, _>(
+            false,
+            || panic!(),
+            || Err("missing compiler working directory".into())
+        ),
+        Err("missing compiler working directory".into())
+    );
+    let mut seen = vec![false; 3];
+    mark_source(&mut seen, |i| i != 1);
+    assert_eq!(seen, [true, false, true]);
+    assert!(checked_dependency(vec![42], &seen, |_| panic!()).is_err());
+    assert!(checked_dependency(vec![42], &vec![], |_| panic!()).is_err());
+    mark_source(&mut seen, |i| i == 1);
+    assert_eq!(seen, [true; 3]);
+    assert_eq!(
+        checked_dependency(vec![42], &seen, |_| Err("query".into())),
+        Err("query".into())
+    );
+    assert!(checked_dependency(vec![42], &seen, |_| Ok(false)).is_err());
+    assert_eq!(
+        checked_dependency(vec![42], &seen, |bytes| Ok(bytes == &[42])),
+        Ok(vec![42])
+    );
+    for original in [Ok(vec![42]), Err("read".to_owned())] {
+        let want = if original.is_ok() { "unknown" } else { "read" };
+        assert_eq!(
+            owner_sources(
+                "other",
+                1,
+                || original,
+                |_| panic!(),
+                |_| panic!(),
+                "unknown".into(),
+                "changed".into()
+            ),
+            Err(want.into())
+        );
+    }
+}

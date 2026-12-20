@@ -207,22 +207,19 @@ fn library_paths(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) enum SourcePaths {
-    Literal,
-    Resolved,
-}
-
-#[cfg(not(verus_keep_ghost))]
 impl SourcePaths {
+    // verus-boundary d08523636979ecd04db8a64ecc1818cee92b9137be0c721bcb0d658058ccd813 Provide literal PathBuf and filesystem canonicalization callbacks to source_path.
     fn identity(&self, path: &Path) -> Result<PathBuf, String> {
-        match self {
-            Self::Literal => Ok(path.to_owned()),
-            Self::Resolved => fs::canonicalize(path).map_err(|e| e.to_string()),
-        }
+        source_path(
+            matches!(self, Self::Literal),
+            || path.to_owned(),
+            || fs::canonicalize(path).map_err(|e| e.to_string()),
+        )
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary db6f8831e51f4a8e31700e00e0dcca52f82822d52626967b3425887b463b0361 Decode compiler JSON, supply native path joins and comparisons to source_path and mark_source, and query checksums through checked_dependency.
 pub(crate) fn bind_dependency(
     manifest: &Path,
     dependency: &Path,
@@ -242,21 +239,21 @@ pub(crate) fn bind_dependency(
     let mut seen = vec![false; required.len()];
     for path in paths {
         let text = std::str::from_utf8(&path).map_err(|e| e.to_string())?;
-        let absolute = if Path::new(text).is_absolute() {
-            PathBuf::from(text)
-        } else {
-            manifest
-                .parent()
-                .ok_or("missing compiler working directory")?
-                .join(text)
-        };
+        let absolute = source_path(
+            Path::new(text).is_absolute(),
+            || PathBuf::from(text),
+            || {
+                Ok::<_, String>(
+                    manifest
+                        .parent()
+                        .ok_or("missing compiler working directory")?
+                        .join(text),
+                )
+            },
+        )?;
         let observed = identity(&absolute)?;
         let actual = names.identity(&absolute)?;
-        for (index, expected) in required.iter().enumerate() {
-            if &actual == expected {
-                seen[index] = true;
-            }
-        }
+        mark_source(&mut seen, |i| actual == required[i]);
         bindings.push(
             json!({"path":path,"sha256":observed.sha256.into_bytes(),"length":observed.length}),
         );
@@ -267,31 +264,30 @@ pub(crate) fn bind_dependency(
             .iter()
             .map(|p| p.as_os_str().as_encoded_bytes().to_vec()),
     );
-    if !cargo::all_present(&seen)
-        || !compiler::compiler::<bool>(
+    checked_dependency(raw, &seen, |raw| {
+        compiler::compiler::<bool>(
             json!({"operation":"dependency-matches","dependency":raw,"targets":targets,"sources":bindings}),
-        )?
-    {
-        return Err("E_VERUS_BUILD: compiler source or binary checksums differ".into());
-    }
-    Ok(raw)
+        )
+    })
 }
 
 /// Admit the original compiler dependency information supplied by an independent owner check.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0a4ca3d4f4d5f851c45b5424f6d50e9768d8e0fccde9e4e963fbeac9822204c8 Supply the bounded dep-info, header and source digest probes to owner_sources, check_alias and required_compiler_paths.
 pub fn check_owner_sources(
     kind: &str,
     output: &Path,
     sources: &[String],
     query: impl Fn(serde_json::Value) -> Result<serde_json::Value, String>,
 ) -> Result<(), String> {
-    let mode = owner_source_mode(kind, sources.len()).ok_or("no source files declared")?;
     let mut dependency = output.as_os_str().to_os_string();
     dependency.push(".d");
     let dependency = PathBuf::from(dependency);
-    let raw = bounded(&dependency)?;
-    let matched = match mode {
-        OwnerSourceMode::Native => {
+    owner_sources(
+        kind,
+        sources.len(),
+        || bounded(&dependency),
+        |raw| {
             use std::os::unix::ffi::OsStringExt;
             let result = query(json!({"operation":"dependency-header", "dependency":raw}))?;
             let header: Option<(Vec<u8>, Vec<Vec<u8>>)> =
@@ -301,21 +297,15 @@ pub fn check_owner_sources(
             declared.push(".d");
             let declared = Path::new(&declared);
             let lexical = declared.cmp(dependency.as_path());
-            if matches!(native_header(lexical, None), NativeHeader::InspectAlias) {
+            check_alias(lexical, || {
                 let original = fs::symlink_metadata(declared).map_err(|e| e.to_string())?;
                 let selected = fs::canonicalize(&dependency).map_err(|e| e.to_string())?;
                 let actual = fs::canonicalize(declared).map_err(|e| e.to_string())?;
-                let observation = (original.file_type().is_file(), actual.cmp(&selected));
-                if matches!(
-                    native_header(lexical, Some(observation)),
-                    NativeHeader::Reject
-                ) {
-                    return Err("native compiler header names another dependency file".into());
-                }
-            }
-            required_compiler_paths(&paths, sources)
-        }
-        OwnerSourceMode::Proof => {
+                Ok((original.file_type().is_file(), actual.cmp(&selected)))
+            })?;
+            Ok(required_compiler_paths(&paths, sources))
+        },
+        |raw| {
             let bindings = sources
                 .iter()
                 .map(|name| {
@@ -325,20 +315,11 @@ pub fn check_owner_sources(
                 .collect::<Result<Vec<_>, String>>()?;
             serde_json::from_value(query(json!({"operation":"dependency-matches","dependency":raw,
                 "targets":[dependency.as_os_str().as_encoded_bytes(),output.as_os_str().as_encoded_bytes()],
-                "sources":bindings}))?).map_err(|e| e.to_string())?
-        }
-        OwnerSourceMode::Unknown => {
-            return Err(format!("unknown compiler output kind {kind:?}"));
-        }
-    };
-    if matched {
-        Ok(())
-    } else {
-        Err(format!(
-            "{kind} compiler sources differ for {}",
-            output.display()
-        ))
-    }
+                "sources":bindings}))?).map_err(|e| e.to_string())
+        },
+        format!("unknown compiler output kind {kind:?}"),
+        format!("{kind} compiler sources differ for {}", output.display()),
+    )
 }
 
 /// Collect the original result of a required owner operation after execution.
@@ -1127,6 +1108,105 @@ pub fn prior<P,D,O,E,R>(
 
 pub open spec fn process_error(out:Result<(),String>) -> bool {
     out.is_err() && out->Err_0@ == "E_VERUS_BUILD: retained compiler process identity differs"@
+}
+
+pub enum SourcePaths { Literal, Resolved }
+
+pub fn source_path<T,F:FnOnce()->T,R:FnOnce()->Result<T,String>>(literal:bool, direct:F, resolve:R)
+    -> (out:Result<T,String>)
+    requires direct.requires(()), resolve.requires(()),
+    ensures if literal { out.is_ok() && direct.ensures((),out->Ok_0) } else { resolve.ensures((),out) },
+{
+    if literal { Ok(direct()) } else { resolve() }
+}
+
+pub fn check_alias<F:FnOnce()->Result<(bool,std::cmp::Ordering),String>>(lexical:std::cmp::Ordering, inspect:F)
+    -> (out:Result<(),String>)
+    requires inspect.requires(()),
+    ensures if lexical == std::cmp::Ordering::Equal { out == Ok(()) } else {
+        (out.is_err() && inspect.ensures((),Err::<(bool,std::cmp::Ordering),String>(out->Err_0))) ||
+        exists|pair:(bool,std::cmp::Ordering)| #[trigger] inspect.ensures((),Ok::<(bool,std::cmp::Ordering),String>(pair)) &&
+            if pair == (true,std::cmp::Ordering::Equal) { out == Ok(()) }
+            else { out.is_err() && out->Err_0@ == "native compiler header names another dependency file"@ }
+    },
+{
+    if let NativeHeader::InspectAlias = native_header(lexical,None) {
+        if let NativeHeader::Reject = native_header(lexical,Some(inspect()?)) {
+            return Err("native compiler header names another dependency file".to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn owner_sources<R,N,P>(kind:&str, count:usize, read:R, native:N, proof_files:P, unknown:String, mismatch:String)
+    -> (out:Result<(),String>)
+    where R:FnOnce()->Result<Vec<u8>,String>, N:FnOnce(Vec<u8>)->Result<bool,String>, P:FnOnce(Vec<u8>)->Result<bool,String>,
+    requires read.requires(()), forall|v:Vec<u8>| native.requires((v,)),
+        forall|v:Vec<u8>| proof_files.requires((v,)),
+    ensures if count == 0 { out.is_err() && out->Err_0@ == "no source files declared"@ } else {
+        (out.is_err() && read.ensures((),Err::<Vec<u8>,String>(out->Err_0))) ||
+        exists|v:Vec<u8>| #[trigger] read.ensures((),Ok::<Vec<u8>,String>(v)) &&
+            if kind@ == "native"@ {
+                (out == Ok(()) && native.ensures((v,),Ok::<bool,String>(true))) ||
+                (out == Err(mismatch) && native.ensures((v,),Ok::<bool,String>(false))) ||
+                (out.is_err() && native.ensures((v,),Err::<bool,String>(out->Err_0)))
+            } else if kind@ == "proof"@ {
+                (out == Ok(()) && proof_files.ensures((v,),Ok::<bool,String>(true))) ||
+                (out == Err(mismatch) && proof_files.ensures((v,),Ok::<bool,String>(false))) ||
+                (out.is_err() && proof_files.ensures((v,),Err::<bool,String>(out->Err_0)))
+            } else { out == Err(unknown) }
+    },
+{
+    proof { reveal_strlit("native"); reveal_strlit("proof"); assert("native"@.len() != "proof"@.len()); }
+    let mode = match owner_source_mode(kind,count) {
+        Some(m) => m,
+        None => return Err("no source files declared".to_string()),
+    };
+    let bytes = read()?;
+    let valid = match mode {
+        OwnerSourceMode::Native => native(bytes)?,
+        OwnerSourceMode::Proof => proof_files(bytes)?,
+        OwnerSourceMode::Unknown => return Err(unknown),
+    };
+    if valid { Ok(()) } else { Err(mismatch) }
+}
+
+pub fn mark_source<F:Fn(usize)->bool>(seen:&mut Vec<bool>, same:F)
+    requires forall|i:usize| i < old(seen).len() ==> same.requires((i,)),
+    ensures final(seen).len() == old(seen).len(),
+        forall|i:int| 0 <= i < old(seen).len() ==> if old(seen)@[i] { final(seen)@[i] }
+            else { same.ensures((i as usize,),final(seen)@[i]) },
+{
+    let mut i = 0;
+    while i < seen.len()
+        invariant i <= seen.len() == old(seen).len(),
+            forall|j:usize| j < old(seen).len() ==> same.requires((j,)),
+            forall|j:int| i <= j < seen.len() ==> seen@[j] == old(seen)@[j],
+            forall|j:int| 0 <= j < i ==> if old(seen)@[j] { seen@[j] }
+                else { same.ensures((j as usize,),seen@[j]) },
+        decreases seen.len() - i,
+    {
+        if !seen[i] { seen[i] = same(i); }
+        i += 1;
+    }
+}
+
+pub fn checked_dependency<F:FnOnce(&Vec<u8>)->Result<bool,String>>(raw:Vec<u8>, seen:&Vec<bool>, checksum:F)
+    -> (out:Result<Vec<u8>,String>)
+    requires forall|v:&Vec<u8>| checksum.requires((v,)),
+    ensures if seen.len()==0 || exists|i:int| 0 <= i < seen.len() && !seen@[i] {
+        out.is_err() && out->Err_0@ == "E_VERUS_BUILD: compiler source or binary checksums differ"@
+    } else {
+        (out == Ok(raw) && checksum.ensures((&raw,),Ok::<bool,String>(true))) ||
+        (out.is_err() && (checksum.ensures((&raw,),Err::<bool,String>(out->Err_0))
+            || (checksum.ensures((&raw,),Ok::<bool,String>(false)) &&
+                out->Err_0@ == "E_VERUS_BUILD: compiler source or binary checksums differ"@)))
+    },
+{
+    if !cargo::all_present(seen) || !checksum(&raw)? {
+        return Err("E_VERUS_BUILD: compiler source or binary checksums differ".to_string());
+    }
+    Ok(raw)
 }
 
 pub enum OwnerSourceMode { Native, Proof, Unknown }
