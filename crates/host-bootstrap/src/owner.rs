@@ -24,6 +24,104 @@ pub fn recovered_report(count:usize,directory:Option<&str>)->(out:Result<String,
     Err("installed stage stream directory missing or ambiguous")
 }
 
+pub fn select_stage<'a,F>(
+    source: Result<StageSource,String>, stage: &'a str, slot: &'a str, installed: &'a str, recover: F,
+) -> (out: Result<(String,&'a str),String>)
+    where F: FnOnce() -> Result<String,String>,
+    requires recover.requires(()),
+    ensures match source {
+        Err(e) => out == Err(e),
+        Ok(StageSource::Retained) => out.is_ok() && out->Ok_0.0@ == stage@ && out->Ok_0.1 == slot,
+        Ok(StageSource::Slot) => out.is_ok() && out->Ok_0.0@ == stage@ && out->Ok_0.1 == stage,
+        Ok(StageSource::Recover) => match out {
+            Err(e) => recover.ensures((),Err::<String,String>(e)),
+            Ok((path,reference)) => reference == installed && recover.ensures((),Ok::<String,String>(path)),
+        },
+    },
+{
+    match source? {
+        StageSource::Retained => Ok((stage.to_string(),slot)),
+        StageSource::Slot => Ok((stage.to_string(),stage)),
+        StageSource::Recover => Ok((recover()?,installed)),
+    }
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum StageDirectory<'a> { Missing, Single(&'a str), Ambiguous }
+
+/// More than one directory stays ambiguous, but later stream errors still have priority.
+pub open spec fn pair_directory<'a>(before: StageDirectory<'a>, a: &'a str, b: &'a str)
+    -> StageDirectory<'a>
+{
+    if a@ != b@ { StageDirectory::Ambiguous }
+    else { match before {
+        StageDirectory::Missing => StageDirectory::Single(a),
+        StageDirectory::Single(path) if path@ == a@ => before,
+        _ => StageDirectory::Ambiguous,
+    } }
+}
+
+pub fn recovery_streams<'a, F>(
+    before: StageDirectory<'a>, reuse: Option<(&str,&str)>, stage: &str, digest: &str,
+    stdout: &'a str, stderr: &'a str, directory: F,
+) -> (out: Result<StageDirectory<'a>,String>)
+    where F: Fn(&'a str) -> Result<&'a str,String>,
+    requires directory.requires((stdout,)), directory.requires((stderr,)),
+    ensures if reuse.is_none() || reuse->Some_0.0@ != stage@ || reuse->Some_0.1@ != digest@ {
+        out == Ok(before)
+    } else {
+        (out.is_err() && directory.ensures((stdout,),Err::<&str,String>(out->Err_0))) ||
+        (exists|a:&'a str| #[trigger] directory.ensures((stdout,),Ok::<&str,String>(a)) && (
+            (out.is_err() && directory.ensures((stderr,),Err::<&str,String>(out->Err_0))) ||
+            (exists|b:&'a str| #[trigger] directory.ensures((stderr,),Ok::<&str,String>(b))
+                && out == Ok(pair_directory(before,a,b)))
+        ))
+    },
+{
+    let Some((path,hash)) = reuse else { return Ok(before); };
+    if !stage_reuse_matches(path,hash,stage,digest) { return Ok(before); }
+    let a = directory(stdout)?;
+    let b = directory(stderr)?;
+    if !stage_identifiers::equal_text(a,b) { return Ok(StageDirectory::Ambiguous); }
+    match before {
+        StageDirectory::Missing => Ok(StageDirectory::Single(a)),
+        StageDirectory::Single(old) if stage_identifiers::equal_text(old,a) => Ok(before),
+        _ => Ok(StageDirectory::Ambiguous),
+    }
+}
+
+pub fn recovery_path<'a,F>(parent: Option<&'a str>, state: bool, check: F)
+    -> (out: Result<&'a str,String>)
+    where F: FnOnce() -> Result<(),String>,
+    requires check.requires(()),
+    ensures match parent {
+        None => out.is_err() && out->Err_0@ == "stage stream directory missing"@,
+        Some(path) => if !state { out.is_err() && out->Err_0@ == "invalid stage stream directory"@ }
+            else { match out {
+                Ok(value) => path == value && check.ensures((),Ok::<(),String>(())),
+                Err(e) => check.ensures((),Err::<(),String>(e)),
+            } },
+    },
+{
+    let Some(parent) = parent else { return Err("stage stream directory missing".to_string()); };
+    if !state { return Err("invalid stage stream directory".to_string()); }
+    check()?;
+    Ok(parent)
+}
+
+pub fn recovery_directory(value: StageDirectory) -> (out: Result<String,&'static str>)
+    ensures match value {
+        StageDirectory::Single(path) => out.is_ok() && out->Ok_0@ == path@ + "/report.json"@,
+        _ => out == Err("installed stage stream directory missing or ambiguous"),
+    },
+{
+    match value {
+        StageDirectory::Missing => recovered_report(0,None),
+        StageDirectory::Single(path) => recovered_report(1,Some(path)),
+        StageDirectory::Ambiguous => recovered_report(2,None),
+    }
+}
+
 pub fn adopted_slot(reference:&str,adopted:&str,declared:Option<&str>) -> (out:Result<(),&'static str>)
     ensures out==if reference@==adopted@ || (declared.is_some() && declared.unwrap()@==adopted@) {Ok(())}
         else {Err("adopted slot differs from the original stage profile")},
@@ -143,6 +241,35 @@ pub fn retained_stage(actual:(&str,&str,u64),expected:(&str,&str,u64)) -> (out:R
         return Err("retained owner stage changed");
     }
     Ok(())
+}
+
+pub fn selected_owner(actual: (&str,&str,u64), previous: (&str,&str,u64))
+    -> (out: Result<(),&'static str>)
+    ensures out == if actual.0@ == previous.0@ && actual.1@ == previous.1@ && actual.2 == previous.2 {
+        Ok(())
+    } else { Err("selected owner changed during construction") },
+{
+    if retained_stage(actual, previous).is_err() {
+        return Err("selected owner changed during construction");
+    }
+    Ok(())
+}
+
+pub fn recover_from_report<F>(
+    host: bool, passed: bool, commit: Option<&str>, adopted: &str, recover: F,
+) -> (out: Result<String,String>)
+    where F: FnOnce() -> Result<String,String>,
+    requires recover.requires(()),
+    ensures if host && passed && commit.is_some() && commit->Some_0@ == adopted@ {
+        recover.ensures((),out)
+    } else {
+        out.is_err() && out->Err_0@ == "installed report does not belong to the adopted stage"@
+    },
+{
+    if !recovery_report(host, passed, commit, adopted) {
+        return Err("installed report does not belong to the adopted stage".to_string());
+    }
+    recover()
 }
 
 pub fn staged_copy(source_stable:bool, built:(&str,u64), copied:(&str,u64)) -> (out:Result<(),&'static str>)
@@ -396,7 +523,7 @@ use crate::{codec::decode, retention};
 use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::OsStr,
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -752,7 +879,7 @@ pub fn require_capabilities(root: &Path, environment: &Environment) -> Result<()
 
 /// 只构造独立 stage，不改选中 owner；独占发布仍由原 Rust 生命周期入口执行。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 90655e7057b53aafbd6b3ef08adcb699b2c389532a07f1632317ab4c6e21e289 Supply the publication and filesystem copy to write_destination and compare observed source and staged identities with staged_copy.
+// verus-boundary 961596c0c6ffc49ad01a9c38a24d8a4566211c1fb204ff7601e8797843a1599e Observe the selected owner and staged files for selected_owner and staged_copy, and bind native publication, copy and permission operations.
 pub fn stage(
     root: &Path,
     environment: &Environment,
@@ -766,9 +893,11 @@ pub fn stage(
         .as_ref()
         .ok_or("owner stage declaration is missing")?;
     let selected = profile::path(root, &declaration.selected, b".chrono-harness/bin/")?;
-    if file_binding(&selected)? != *previous {
-        return Err("selected owner changed during construction".into());
-    }
+    let actual = file_binding(&selected)?;
+    selected_owner(
+        (&actual.identity, &actual.sha256, actual.size),
+        (&previous.identity, &previous.sha256, previous.size),
+    )?;
     let source = profile::path(root, &declaration.source, b"")?;
     let before = file_binding(&source)?;
     let parent = profile::path(root, STAGES.trim_end_matches('/'), b".chrono-harness/bin/")?;
@@ -935,7 +1064,7 @@ fn qualification(
 // Older adoptions could name a rotating slot. The installed report's reused
 // operations record the original stream paths and the exact stage digest.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a6a1473c8242a8baedc8e1857b025546f500537bd4675f4eef2bce87b0c985ee Supply slot existence, JSON, file digests and path components to stage_source, recovery_report, stage_reuse_matches and recovered_report.
+// verus-boundary 6a1ea43c4efd594bce3a1f34fd74060587633b0fc0dfc8c6b7d75ae07d624db1 Supply slot observations, decoded operations and native path components to select_stage, recover_from_report, recovery_streams and recovery_path.
 fn adopted_stage_source<'a>(
     root: &Path,
     adoption: &'a Adoption,
@@ -943,7 +1072,7 @@ fn adopted_stage_source<'a>(
 ) -> Result<(String, &'a str), String> {
     let stage = Path::new(&adoption.stage_result);
     let state = Path::new(".chrono-harness/state");
-    match stage_source(
+    let source = stage_source(
         stage.parent() == Some(state),
         &adoption.stage_sha256,
         || {
@@ -964,52 +1093,61 @@ fn adopted_stage_source<'a>(
             )
             .map(|raw| sha256(&raw))
         },
-    )? {
-        StageSource::Retained => return Ok((adoption.stage_result.clone(), &adoption.report_slot)),
-        StageSource::Slot => return Ok((adoption.stage_result.clone(), &adoption.stage_result)),
-        StageSource::Recover => (),
-    }
-    let report: Report = decode(&profile::read_original(
-        root,
+    );
+    select_stage(
+        source,
+        &adoption.stage_result,
+        &adoption.report_slot,
         installation_report,
-        b".chrono-harness/state/",
-        Some(installation_report),
-    )?)?;
-    if !recovery_report(
-        Path::new(&report.host_root) == root,
-        matches!(report.status, policy::BuildStatus::Passed),
-        report.source.as_ref().and_then(|s| s.commit.as_deref()),
-        &adoption.source_commit,
-    ) {
-        return Err("installed report does not belong to the adopted stage".into());
-    }
-    let mut directories = BTreeSet::new();
-    for row in &report.operations {
-        if row.reused_from.as_ref().is_some_and(|source| {
-            stage_reuse_matches(
-                &source.path,
-                &source.sha256,
-                &adoption.stage_result,
-                &adoption.stage_sha256,
+        || {
+            let report: Report = decode(&profile::read_original(
+                root,
+                installation_report,
+                b".chrono-harness/state/",
+                Some(installation_report),
+            )?)?;
+            recover_from_report(
+                Path::new(&report.host_root) == root,
+                matches!(report.status, policy::BuildStatus::Passed),
+                report.source.as_ref().and_then(|s| s.commit.as_deref()),
+                &adoption.source_commit,
+                || {
+                    let found = report.operations.iter().try_fold(
+                        StageDirectory::Missing,
+                        |before, row| {
+                            recovery_streams(
+                                before,
+                                row.reused_from
+                                    .as_ref()
+                                    .map(|s| (s.path.as_str(), s.sha256.as_str())),
+                                &adoption.stage_result,
+                                &adoption.stage_sha256,
+                                &row.stdout.path,
+                                &row.stderr.path,
+                                |stream| {
+                                    let directory = stream.rsplit_once('/').map(|(dir, _)| dir);
+                                    recovery_path(
+                                        directory,
+                                        directory.and_then(|dir| Path::new(dir).parent())
+                                            == Some(state),
+                                        || {
+                                            profile::path(
+                                                root,
+                                                stream,
+                                                b".chrono-harness/state/bootstrap-",
+                                            )
+                                            .map(|_| ())
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )?;
+                    Ok(recovery_directory(found)?)
+                },
             )
-        }) {
-            for stream in [&row.stdout, &row.stderr] {
-                let (directory, _) = stream
-                    .path
-                    .rsplit_once('/')
-                    .ok_or("stage stream directory missing")?;
-                if Path::new(directory).parent() != Some(state) {
-                    return Err("invalid stage stream directory".into());
-                }
-                profile::path(root, &stream.path, b".chrono-harness/state/bootstrap-")?;
-                directories.insert(directory);
-            }
-        }
-    }
-    Ok((
-        recovered_report(directories.len(), directories.first().copied())?,
-        installation_report,
-    ))
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

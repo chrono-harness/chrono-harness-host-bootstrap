@@ -408,6 +408,212 @@ fn huge_legacy_cutoff_requires_a_directory_and_successful_git_snapshot() {
 }
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn payload_removal_never_targets_the_owner_marker() {
+    use chrono_host_bootstrap::native_scratch::*;
+    let marker = ".chrono-native-owner";
+    assert_eq!(
+        remove_member::<u8, _, _, _>(Some(marker), marker, || panic!(), || panic!(), || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        remove_member(None, marker, || Ok(false), || panic!(), || Err(4)),
+        Err(4)
+    );
+    assert_eq!(
+        remove_member(Some("sub"), marker, || Ok(true), || Err(5), || panic!()),
+        Err(5)
+    );
+    assert_eq!(
+        remove_member(Some("file"), marker, || Err(6), || panic!(), || panic!()),
+        Err(6)
+    );
+    assert_eq!(remove_marker::<u8, _>(false, || panic!()), Ok(()));
+    assert_eq!(remove_marker(true, || Err(7)), Err(7));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn idle_walk_preserves_the_newest_time_and_rejects_unknown_subtrees() {
+    use chrono_host_bootstrap::native_scratch::inspect_member;
+    let mut stack = vec![1];
+    let newer = |old: &u64, next: &u64| next > old;
+    for (same, git) in [(false, false), (true, true)] {
+        assert_eq!(
+            inspect_member(
+                &mut stack,
+                7,
+                same,
+                git,
+                true,
+                false,
+                false,
+                || panic!(),
+                newer,
+                || panic!()
+            ),
+            Ok::<_, u8>(None)
+        );
+    }
+    assert_eq!(
+        inspect_member(
+            &mut stack,
+            7,
+            true,
+            false,
+            false,
+            false,
+            true,
+            || Ok(4),
+            newer,
+            || panic!()
+        ),
+        Ok::<_, u8>(Some(7))
+    );
+    assert_eq!(
+        inspect_member(
+            &mut stack,
+            7,
+            true,
+            false,
+            true,
+            false,
+            false,
+            || Ok(8),
+            newer,
+            || Err(5)
+        ),
+        Err(5)
+    );
+    assert_eq!(
+        inspect_member(
+            &mut stack,
+            7,
+            true,
+            false,
+            true,
+            false,
+            false,
+            || Err(6),
+            newer,
+            || panic!()
+        ),
+        Err(6)
+    );
+    assert_eq!(stack, [1]);
+    assert_eq!(
+        inspect_member(
+            &mut stack,
+            7,
+            true,
+            false,
+            true,
+            false,
+            false,
+            || Ok(9),
+            newer,
+            || Ok(2)
+        ),
+        Ok::<_, u8>(Some(9))
+    );
+    assert_eq!(stack, [1, 2]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn only_owned_idle_unchanged_directories_return_the_lease() {
+    use chrono_host_bootstrap::native_scratch::*;
+    for elapsed in [None, Some(9)] {
+        assert_eq!(
+            admitted_lease(3, Some(10), elapsed, || panic!(), || panic!(), || panic!()),
+            Ok::<_, u8>(None)
+        );
+    }
+    assert_eq!(
+        admitted_lease(
+            3,
+            Some(10),
+            Some(10),
+            || Ok(false),
+            || panic!(),
+            || panic!()
+        ),
+        Ok::<_, u8>(None)
+    );
+    assert_eq!(
+        admitted_lease(
+            3,
+            Some(10),
+            Some(10),
+            || Ok(true),
+            || Ok(Some(21599)),
+            || panic!()
+        ),
+        Ok::<_, u8>(None)
+    );
+    assert_eq!(
+        admitted_lease(
+            3,
+            Some(10),
+            Some(10),
+            || Ok(true),
+            || Ok(Some(21600)),
+            || Err(4)
+        ),
+        Err(4)
+    );
+    assert_eq!(
+        admitted_lease(
+            3,
+            Some(10),
+            Some(10),
+            || Ok(true),
+            || Ok(Some(21600)),
+            || Ok(true)
+        ),
+        Ok::<_, u8>(Some(3))
+    );
+    assert_eq!(
+        admitted_lease(3, None, None, || Ok(true), || panic!(), || Ok(false)),
+        Ok::<_, u8>(None)
+    );
+    assert_eq!(
+        admitted_lease(3, None, None, || Ok(true), || panic!(), || Ok(true)),
+        Ok::<_, u8>(Some(3))
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn sweep_keeps_prior_diagnostics_and_only_counts_removals() {
+    use chrono_host_bootstrap::native_scratch::record_removal;
+    let mut failures = vec!["first".into()];
+    assert_eq!(
+        record_removal(7, &mut failures, Err("second"), String::from, || panic!()),
+        Ok(7)
+    );
+    assert_eq!(
+        record_removal(7, &mut failures, Ok(false), |_| panic!(), || "overflow"),
+        Ok(7)
+    );
+    assert_eq!(
+        record_removal(7, &mut failures, Ok(true), |_| panic!(), || "overflow"),
+        Ok(8)
+    );
+    assert_eq!(
+        record_removal(
+            usize::MAX,
+            &mut failures,
+            Ok(true),
+            |_| panic!(),
+            || "overflow"
+        ),
+        Err("overflow")
+    );
+    assert_eq!(failures, ["first", "second"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn scratch_disposal_requires_a_lease_and_keeps_the_marker_until_contents_are_gone() {
     use chrono_host_bootstrap::native_scratch::*;
     assert_eq!(
