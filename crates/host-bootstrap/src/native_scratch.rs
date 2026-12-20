@@ -7,6 +7,94 @@ use crate::verified_bindings::native_policy;
 use vstd::prelude::*;
 
 verus! {
+#[derive(Debug,PartialEq,Eq)]
+pub enum Argument<T>{Help,Unexpected(T),Missing,Seconds}
+
+pub fn maintenance_argument<T,F:FnOnce()->bool>(help:bool,inline:Option<T>,tail:Option<T>,separator:bool,
+    option:bool,negative:F) -> (out:Argument<T>)
+    requires negative.requires(()),
+    ensures if help {out==match inline {Some(t)=>Argument::Unexpected(t),None=>Argument::Help}}
+        else if tail.is_some() {out==Argument::Unexpected(tail.unwrap())}
+        else if separator {out==Argument::Missing}
+        else if option { (out==Argument::Missing && negative.ensures((),false))
+            || (out==Argument::Seconds && negative.ensures((),true)) }
+        else {out==Argument::Seconds},
+{
+    if help { return match inline { Some(value)=>Argument::Unexpected(value),None=>Argument::Help }; }
+    if let Some(value)=tail {return Argument::Unexpected(value);}
+    if separator || (option && !negative()) {Argument::Missing} else {Argument::Seconds}
+}
+
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum Retention { Invalid, NonPositive, Sweep(Option<u64>) }
+
+pub fn limited_magnitude<F:FnOnce()->Option<u64>>(count:usize,limit:usize,parse:F) -> (value:Option<u64>)
+    requires parse.requires(()),
+    ensures if limit>0 && count>limit {value.is_none()} else {parse.ensures((),value)},
+{
+    if limit>0 && count>limit {None} else {parse()}
+}
+
+pub fn retention<F:FnOnce()->bool>(parsed:Option<u64>,negative:bool,count:usize,finite:F)
+    -> (out:Retention)
+    requires finite.requires(()),
+    ensures (out is Invalid)==parsed.is_none(),
+        (out is NonPositive)==(parsed.is_some() && (negative || parsed==Some(0u64))),
+        out is Sweep ==> parsed.is_some() && parsed.unwrap()>0 && !negative
+            && if count<309 {out->Sweep_0==parsed}
+            else {(out->Sweep_0==parsed && finite.ensures((),true))
+                || (out->Sweep_0.is_none() && finite.ensures((),false))},
+{
+    let Some(value)=parsed else {return Retention::Invalid;};
+    if negative || value==0 {return Retention::NonPositive;}
+    if count<309 || finite() {Retention::Sweep(Some(value))} else {Retention::Sweep(None)}
+}
+
+pub fn decimal_digit<F:Fn(u32)->bool>(ch:u32,decimal:F) -> (out:(Option<u8>,Ghost<u32>))
+    requires forall|c:u32| c<=ch ==> decimal.requires((c,)),
+    ensures out.0.is_none() ==> decimal.ensures((ch,),false),
+        out.0.is_some() ==> out.0.unwrap()<10 && out.1@<=ch
+            && out.0.unwrap() as int == (ch-out.1@)%10
+            && (out.1@==0 || decimal.ensures((((out.1@-1) as u32),),false))
+            && forall|i:u32| out.1@<=i<=ch ==> decimal.ensures((i,),true),
+{
+    if !decimal(ch) {return (None,Ghost(ch));}
+    let mut start=ch;
+    while start>0
+        invariant start<=ch,forall|c:u32| c<=ch ==> decimal.requires((c,)),
+            forall|i:u32| start<=i<=ch ==> decimal.ensures((i,),true),
+        decreases start,
+    {
+        if !decimal(start-1) {return (Some(((ch-start)%10) as u8),Ghost(start));}
+        start-=1;
+    }
+    (Some(((ch-start)%10) as u8),Ghost(start))
+}
+
+pub fn allow_maintenance<M,T,P,E,L,B,G>(seconds:Option<u64>,invalid:E,lock:L,business:B,git:G)
+    -> (out:Result<Option<(M,T,P)>,E>)
+    where L:FnOnce()->Result<M,E>,B:FnOnce()->Result<Option<T>,E>,G:FnOnce()->Result<P,E>,
+    requires lock.requires(()),business.requires(()),git.requires(()),
+    ensures if seconds==Some(0u64) {out==Err(invalid)}
+        else {match out {
+            Ok(Some((m,t,p)))=>lock.ensures((),Ok::<M,E>(m)) && business.ensures((),Ok::<Option<T>,E>(Some(t)))
+                && git.ensures((),Ok::<P,E>(p)),
+            Ok(None)=>(exists|m:M| #[trigger] lock.ensures((),Ok::<M,E>(m))) && business.ensures((),Ok::<Option<T>,E>(None)),
+            Err(e)=>lock.ensures((),Err::<M,E>(e)) ||
+                ((exists|m:M| #[trigger] lock.ensures((),Ok::<M,E>(m))) &&
+                (business.ensures((),Err::<Option<T>,E>(e)) ||
+                ((exists|t:T| #[trigger] business.ensures((),Ok::<Option<T>,E>(Some(t)))) && git.ensures((),Err::<P,E>(e))))),
+        }},
+{
+    if let Some(0)=seconds {return Err(invalid);}
+    let machine=lock()?;
+    let dir=business()?;
+    let Some(held)=dir else { return Ok(None); };
+    assert(business.ensures((),Ok::<Option<T>,E>(Some(held))));
+    Ok(Some((machine,held,git()?)))
+}
+
 pub fn descriptor(raw:Option<i32>) -> (fd:Option<i32>)
     ensures fd==match raw {Some(n) if n>=3=>Some(n),_=>None},
 {
@@ -570,6 +658,7 @@ fn tracked(root: &Path, git: &OsStr, business: &str) -> io::Result<HashSet<OsStr
 
 /// Parse the former runner's positional integer and its argparse diagnostics.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 54929ef1d3beb3ada774a7f6611fd8f8dfb10a625435a41429d8d3b51dde6dbe Decode OS arguments, Unicode decimal groups and the platform digit limit for maintenance_argument, limited_magnitude and retention; render the legacy diagnostics.
 pub fn legacy_cli(root: &Path, argument: &OsStr, git: &OsStr) -> io::Result<u8> {
     use crate::verified_bindings::development::quoted_arg;
     const USAGE: &str = "usage: native-check.py [-h] seconds";
@@ -585,45 +674,47 @@ pub fn legacy_cli(root: &Path, argument: &OsStr, git: &OsStr) -> io::Result<u8> 
     let (option, inline) = text
         .split_once('=')
         .map_or((text, None), |(key, value)| (key, Some(value)));
-    if help(option)
+    let wants_help = help(option)
         || text
             .strip_prefix('-')
-            .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c == 'h'))
-    {
-        if let Some(value) = inline {
+            .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c == 'h'));
+    let negative_number = || {
+        text.strip_prefix('-').is_some_and(|tail| {
+            let decimal = |part: &str| part.chars().all(|c| legacy_decimal(c).is_some());
+            !tail.is_empty()
+                && (decimal(tail)
+                    || tail.split_once('.').is_some_and(|(whole, fraction)| {
+                        !fraction.is_empty() && decimal(whole) && decimal(fraction)
+                    }))
+        })
+    };
+    match maintenance_argument(
+        wants_help,
+        inline,
+        text.strip_prefix("-h"),
+        text == "--",
+        text.len() > 1 && text.starts_with('-') && !text.contains(' '),
+        negative_number,
+    ) {
+        Argument::Unexpected(value) => {
             return error(&format!(
                 "argument -h/--help: ignored explicit argument {}",
                 quoted_arg(OsStr::new(value))
             ));
         }
-        let heading = if cfg!(target_os = "macos") {
-            "optional arguments"
-        } else {
-            "options"
-        };
-        println!(
-            "{USAGE}\n\nCollect native-check Cargo originals and maintain previously allocated check\ndirectories.\n\npositional arguments:\n  seconds\n\n{heading}:\n  -h, --help  show this help message and exit"
-        );
-        return Ok(0);
-    }
-    if let Some(tail) = text.strip_prefix("-h") {
-        return error(&format!(
-            "argument -h/--help: ignored explicit argument {}",
-            quoted_arg(OsStr::new(tail))
-        ));
-    }
-    let negative_number = text.strip_prefix('-').is_some_and(|tail| {
-        let decimal = |part: &str| part.chars().all(|c| legacy_decimal(c).is_some());
-        !tail.is_empty()
-            && (decimal(tail)
-                || tail.split_once('.').is_some_and(|(whole, fraction)| {
-                    !fraction.is_empty() && decimal(whole) && decimal(fraction)
-                }))
-    });
-    if text == "--"
-        || (text.len() > 1 && text.starts_with('-') && !text.contains(' ') && !negative_number)
-    {
-        return error("the following arguments are required: seconds");
+        Argument::Missing => return error("the following arguments are required: seconds"),
+        Argument::Seconds => (),
+        Argument::Help => {
+            let heading = if cfg!(target_os = "macos") {
+                "optional arguments"
+            } else {
+                "options"
+            };
+            println!(
+                "{USAGE}\n\nCollect native-check Cargo originals and maintain previously allocated check\ndirectories.\n\npositional arguments:\n  seconds\n\n{heading}:\n  -h, --help  show this help message and exit"
+            );
+            return Ok(0);
+        }
     }
     let digits = text.trim();
     let magnitude = digits.strip_prefix(['+', '-']).unwrap_or(digits);
@@ -644,31 +735,31 @@ pub fn legacy_cli(root: &Path, argument: &OsStr, git: &OsStr) -> io::Result<u8> 
         .and_then(|limit| limit.parse::<usize>().ok())
         .unwrap_or(if cfg!(target_os = "linux") { 4300 } else { 0 });
     let digits_in_input = normalized.iter().filter(|ch| ch.is_ascii_digit()).count();
-    let parsed = if digit_limit != 0 && digits_in_input > digit_limit {
-        None
-    } else {
-        native_policy::retention_magnitude(&normalized)
+    let seconds = match retention(
+        limited_magnitude(digits_in_input, digit_limit, || {
+            native_policy::retention_magnitude(&normalized)
+        }),
+        digits.starts_with('-'),
+        digits_in_input,
+        || {
+            let decimal: String = normalized
+                .iter()
+                .filter(|ch| ch.is_ascii_digit())
+                .map(|&ch| char::from(ch))
+                .collect();
+            decimal.parse::<f64>().is_ok_and(|n| n.is_finite())
+        },
+    ) {
+        Retention::Invalid => {
+            return error(&format!(
+                "argument seconds: invalid int value: {}",
+                quoted_arg(argument)
+            ));
+        }
+        Retention::NonPositive => return error("retention must be positive"),
+        Retention::Sweep(seconds) => seconds,
     };
-    let Some(value) = parsed else {
-        return error(&format!(
-            "argument seconds: invalid int value: {}",
-            quoted_arg(argument)
-        ));
-    };
-    if value == 0 || digits.starts_with('-') {
-        return error("retention must be positive");
-    }
-    let finite = if digits_in_input < 309 {
-        true
-    } else {
-        let decimal: String = normalized
-            .iter()
-            .filter(|ch| ch.is_ascii_digit())
-            .map(|&ch| char::from(ch))
-            .collect();
-        decimal.parse::<f64>().is_ok_and(|n| n.is_finite())
-    };
-    let completed = sweep_legacy(root, finite.then_some(value), git, &mut io::stdout().lock())?;
+    let completed = sweep_legacy(root, seconds, git, &mut io::stdout().lock())?;
     if !completed {
         let file = root.join(".chrono-harness/native-check.py");
         let file = file.display();
@@ -685,27 +776,22 @@ pub fn legacy_cli(root: &Path, argument: &OsStr, git: &OsStr) -> io::Result<u8> 
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a0005168282861bf8eb81a1c07521efa3c1e852af6e6823e0c1549bea9387f30 Supply Unicode general category observations to decimal_digit with the ASCII digit fast path.
 fn legacy_decimal(c: char) -> Option<u8> {
     use unicode_general_category::{GeneralCategory::DecimalNumber, get_general_category};
     if c.is_ascii_digit() {
         return Some(c as u8 - b'0');
     }
-    if get_general_category(c) != DecimalNumber {
-        return None;
-    }
-    // Unicode stores decimal digits as contiguous groups of ten. Several adjacent
-    // styles share one Nd range, so use the position modulo ten.
-    let mut start = c as u32;
-    while char::from_u32(start - 1)
-        .is_some_and(|prior| get_general_category(prior) == DecimalNumber)
-    {
-        start -= 1;
-    }
-    Some(((c as u32 - start) % 10) as u8)
+    // Adjacent Unicode Nd styles occupy groups of ten.
+    decimal_digit(c as u32, |code| {
+        char::from_u32(code).is_some_and(|c| get_general_category(c) == DecimalNumber)
+    })
+    .0
 }
 
 /// Sweep only the layout used by runner's former allocator, under its directory locks.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 81836006c47b21f652c2c74599b2e27259f2dca22ac429599358d61c6c363aa2 Pass the native root, Git executable, stream and finite seconds to sweep_legacy and discard its overflow flag.
 pub fn maintain_legacy(
     root: &Path,
     seconds: u64,
@@ -718,22 +804,27 @@ pub fn maintain_legacy(
 /// None denotes a positive Python integer too large to compute a float cutoff.
 /// The legacy entry reaches that conversion only after acquiring the gate and Git inputs.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3c2fcde0a4277a54944bd14a367717c9c448ea8949da4e32aa5dafbc84eb333c Bind filesystem, Git and lock observations to allow_maintenance, sweep_result and sweep_count and write removed paths to the caller.
 fn sweep_legacy(
     root: &Path,
     seconds: Option<u64>,
     git: &OsStr,
     output: &mut impl io::Write,
 ) -> io::Result<bool> {
-    if seconds == Some(0) {
-        return Err(io::Error::other("retention must be positive"));
-    }
-    let _machine = maintenance_lock()?;
-    let (business, _gate) = match directory(root, BUSINESS, false) {
-        Ok(value) => value,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
-        Err(e) => return Err(e),
+    let held = allow_maintenance(
+        seconds,
+        io::Error::other("retention must be positive"),
+        maintenance_lock,
+        || match directory(root, BUSINESS, false) {
+            Ok(value) => Ok(Some(value)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        },
+        || tracked(root, git, BUSINESS),
+    )?;
+    let Some((_machine, (business, _gate), protected)) = held else {
+        return Ok(true);
     };
-    let protected = tracked(root, git, BUSINESS)?;
     let Some(seconds) = seconds else {
         return Ok(false);
     };
@@ -743,9 +834,9 @@ fn sweep_legacy(
         let name = entry.file_name();
         let generated =
             crate::verified_bindings::artifact_identity::legacy_run_name(name.as_bytes());
-        if !native_policy::candidate(generated, protected.contains(&name))
-            || !entry.file_type()?.is_dir()
-        {
+        if !sweep_result(generated, protected.contains(&name), || {
+            entry.file_type().map(|file| file.is_dir())
+        })? {
             continue;
         }
         let path = entry.path();
@@ -760,10 +851,9 @@ fn sweep_legacy(
             }
         }
     }
-    if !failures.is_empty() {
-        return Err(io::Error::other(failures.join("; ")));
-    }
-    Ok(true)
+    sweep_count(true, failures.len(), || {
+        io::Error::other(failures.join("; "))
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]

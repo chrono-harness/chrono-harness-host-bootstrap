@@ -7,6 +7,13 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn maintenance_exit<E,F:FnOnce(E)>(result:Result<u8,E>,report:F) -> (exit:u8)
+    requires forall|error:E| report.requires((error,)),
+    ensures match result { Ok(code)=>exit==code, Err(e)=>exit==1 && report.ensures((e,),()) },
+{
+    match result { Ok(code)=>code,Err(e)=>{report(e);1} }
+}
+
 /// The offline entry accepts the original first argument only when it is the sole argument.
 pub fn retention_argument<T>(first: Option<T>, has_extra: bool) -> (argument: Option<T>)
     ensures argument == (if has_extra { Option::None } else { first }),
@@ -21,6 +28,7 @@ use std::ffi::OsStr;
 use std::process::ExitCode;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a7670d1f173b3c857ecbaf46218a0f068dde42334b155c8b34f47f628898bb13 Bind native argv, working directory and stderr to retention_argument, legacy_cli and maintenance_exit.
 fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
     let Some(seconds) = retention_argument(arguments.next(), arguments.next().is_some()) else {
@@ -33,11 +41,7 @@ fn main() -> ExitCode {
         .and_then(|root| {
             chrono_host_bootstrap::native_scratch::legacy_cli(&root, &seconds, OsStr::new("git"))
         });
-    match result {
-        Ok(code) => ExitCode::from(code),
-        Err(error) => {
-            eprintln!("native scratch: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    ExitCode::from(maintenance_exit(result, |error| {
+        eprintln!("native scratch: {error}")
+    }))
 }

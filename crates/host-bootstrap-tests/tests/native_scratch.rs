@@ -514,3 +514,73 @@ fn maintenance_inheritance_does_not_mask_descriptor_and_lock_failures() {
     assert_eq!(sweep_count(3, 1, || "one preserved"), Err("one preserved"));
     assert_eq!(sweep_result::<()>(true, true, || panic!()), Ok(false));
 }
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn legacy_overflow_and_missing_directory_keep_maintenance_order() {
+    use chrono_host_bootstrap::native_scratch::*;
+    assert_eq!(limited_magnitude(310, 309, || panic!()), None);
+    assert_eq!(limited_magnitude(309, 309, || Some(9)), Some(9));
+    assert_eq!(decimal_digit(29, |c| c >= 10).0, Some(9));
+    assert_eq!(decimal_digit(7, |_| true).0, Some(7));
+    assert_eq!(decimal_digit(7, |_| false).0, None);
+    assert_eq!(
+        retention(Some(0), false, 1, || panic!()),
+        Retention::NonPositive
+    );
+    assert_eq!(
+        retention(Some(1), true, 1, || panic!()),
+        Retention::NonPositive
+    );
+    assert_eq!(retention(None, false, 310, || panic!()), Retention::Invalid);
+    assert_eq!(
+        retention(Some(1), false, 308, || panic!()),
+        Retention::Sweep(Some(1))
+    );
+    assert_eq!(
+        retention(Some(u64::MAX), false, 309, || false),
+        Retention::Sweep(None)
+    );
+    assert_eq!(
+        allow_maintenance::<(), (), (), _, _, _, _>(
+            Some(0),
+            7,
+            || panic!(),
+            || panic!(),
+            || panic!()
+        ),
+        Err(7)
+    );
+    assert_eq!(
+        allow_maintenance::<_, (), (), _, _, _, _>(None, 7, || Ok(1), || Ok(None), || panic!()),
+        Ok(None)
+    );
+    assert_eq!(
+        allow_maintenance::<_, _, (), _, _, _, _>(None, 7, || Ok(1), || Ok(Some(2)), || Err(3)),
+        Err(3)
+    );
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn maintenance_options_preserve_help_errors_and_negative_numbers() {
+    use chrono_host_bootstrap::native_scratch::{Argument::*, maintenance_argument as argument};
+    assert_eq!(
+        argument(true, Some("x"), Some("=x"), false, true, || panic!()),
+        Unexpected("x")
+    );
+    assert_eq!(
+        argument(true, None, None::<u8>, false, true, || panic!()),
+        Help
+    );
+    assert_eq!(
+        argument(false, None, None::<u8>, true, true, || panic!()),
+        Missing
+    );
+    assert_eq!(
+        argument(false, None, None::<u8>, false, true, || true),
+        Seconds
+    );
+    assert_eq!(
+        argument(false, None, None::<u8>, false, true, || false),
+        Missing
+    );
+}
