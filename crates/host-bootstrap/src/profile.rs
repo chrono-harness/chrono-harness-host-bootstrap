@@ -5,11 +5,91 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::artifact_identity::equal_text;
+use super::{self as policy, artifact_identity::equal_text};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::artifact_identity::equal_text;
 
 verus! {
+
+pub fn configuration(schema:&str, bound:bool, upgrade:bool, stage:bool, sequence:&Vec<String>,
+    reuse:&Vec<String>, operations:&Vec<String>) -> (result:Result<(),&'static str>)
+    ensures if schema@ != "chrono-bootstrap/v1"@ || !bound || (upgrade && stage) || (reuse.len()>0 && !upgrade) {
+        result.is_err() && result->Err_0@ == "invalid bootstrap schema, bindings or owner mode"@
+    } else {
+        &&& result.is_ok() == (policy::unique_names(sequence@) && policy::unique_names(reuse@)
+            && forall|i:int| 0<=i<reuse.len() ==> policy::name_member(operations@,(#[trigger] reuse@[i])@))
+        &&& result.is_err() ==> result->Err_0@ == "invalid bootstrap operation sequence or owner reuse"@
+    },
+{
+    if !policy::profile_options(schema,bound,upgrade,stage,reuse.len()==0) {
+        return Err("invalid bootstrap schema, bindings or owner mode");
+    }
+    if !policy::valid_names(sequence) || !policy::valid_names(reuse) || !policy::names_subset(reuse,operations) {
+        return Err("invalid bootstrap operation sequence or owner reuse");
+    }
+    Ok(())
+}
+
+pub fn report_required<E,F:FnOnce()->Result<(),E>>(declared:bool,upgrade:bool,stage:bool,validate:F)
+    -> (out:Result<(),E>)
+    requires validate.requires(()),
+    ensures if declared || upgrade || stage { validate.ensures((),out) } else { out == Ok(()) },
+{ if declared || upgrade || stage { validate() } else { Ok(()) } }
+
+pub fn participation(coordinator:&str,absolute:bool) -> (out:Result<(),&'static str>)
+    ensures out.is_ok() == (coordinator@ == "git-main-worktree"@ && absolute),
+        out.is_err() ==> out->Err_0@ == "unsupported bootstrap participation declaration"@,
+{
+    if policy::participation_mode(coordinator,absolute) { Ok(()) }
+    else { Err("unsupported bootstrap participation declaration") }
+}
+
+pub fn unique_installations(destinations:&Vec<String>) -> (out:Result<(),&'static str>)
+    ensures out.is_ok() == policy::unique_names(destinations@),
+        out.is_err() ==> out->Err_0@ == "duplicate bootstrap installation destination"@,
+{
+    if policy::valid_names(destinations) { Ok(()) }
+    else { Err("duplicate bootstrap installation destination") }
+}
+
+pub fn method_for<T>(name:&str, rows:Option<Vec<T>>) -> (out:Result<T,String>)
+    ensures match rows {
+        None => out.is_err() && out->Err_0@ == "unknown bootstrap operation: "@ + name@,
+        Some(v) => if v.len()==1 { out == Ok(v@[0]) }
+            else { out.is_err() && out->Err_0@ == "ambiguous bootstrap operation: "@ + name@ },
+    },
+{
+    let mut message=match rows {
+        None => "unknown bootstrap operation: ".to_string(),
+        Some(mut methods) => {
+            if policy::unique_method(methods.len()) {
+                return Ok(methods.pop().unwrap());
+            }
+            "ambiguous bootstrap operation: ".to_string()
+        }
+    };
+    message.push_str(name);
+    Err(message)
+}
+
+pub fn tool_available<F:FnOnce()->bool>(name:&str,prerequisite:bool,tool:&str,configured:F)
+    -> (out:Result<(),String>)
+    requires configured.requires(()),
+    ensures if !prerequisite && (tool@ == "cargo"@ || tool@ == "rustc"@) { out == Ok(()) }
+        else { configured.ensures((),out.is_ok()) && (out.is_err() ==>
+            out->Err_0@ == "bootstrap operation requires a configured tool: "@ + name@ + ": "@ + tool@) },
+{
+    if policy::needs_configured_tool(prerequisite,tool) && !configured() {
+        let mut msg="bootstrap operation requires a configured tool: ".to_string();
+        msg.push_str(name);
+        msg.push_str(": ");
+        msg.push_str(tool);
+        return Err(msg);
+    }
+    Ok(())
+}
+
+
 pub fn guarded_input(named_owner: bool, state_input: bool) -> (guard: bool)
     ensures guard == (named_owner || state_input),
 {
@@ -181,29 +261,25 @@ pub(crate) fn read_original(
 #[cfg(not(verus_keep_ghost))]
 impl Profile {
     /// 解析固定 producer 数据时不查询当前工作树，也不选择其可写环境。
+    // verus-boundary 78e8e14d7f70a976523b258a69142ca04064c9462eeab8959ed319d8dc1e7799 Decode the JSON profile and pass the ordered prerequisite and operation names to configuration.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let profile: Self =
             serde_json::from_value(json(bytes)?).map_err(|error| error.to_string())?;
-        if !policy::profile_options(
+        let mut sequence = profile.prerequisites.clone();
+        sequence.extend(profile.operations.iter().cloned());
+        configuration(
             &profile.schema,
             profile.require_tool_bindings,
             profile.owner_upgrade.is_some(),
             profile.owner_stage.is_some(),
-            profile.reuse_owner_operations.is_empty(),
-        ) {
-            return Err("invalid bootstrap schema, bindings or owner mode".into());
-        }
-        let mut sequence = profile.prerequisites.clone();
-        sequence.extend(profile.operations.iter().cloned());
-        if !policy::valid_names(&sequence)
-            || !policy::valid_names(&profile.reuse_owner_operations)
-            || !policy::names_subset(&profile.reuse_owner_operations, &profile.operations)
-        {
-            return Err("invalid bootstrap operation sequence or owner reuse".into());
-        }
+            &sequence,
+            &profile.reuse_owner_operations,
+            &profile.operations,
+        )?;
         Ok(profile)
     }
 
+    // verus-boundary cda87dd52e9618010e0b30a1e90b973b19072c24550f4fe1978bbbd9d193298d Supply native profile path checks and destination lists to report_required, participation and unique_installations.
     pub fn decode(root: &Path, bytes: &[u8]) -> Result<Self, String> {
         let profile = Self::parse(bytes)?;
         path(root, &profile.projects, b".chrono-harness/")?;
@@ -213,21 +289,19 @@ impl Profile {
             b".chrono-harness/ci/",
         )?;
         path(root, &profile.entrypoint.script, b".chrono-harness/ci/")?;
-        if profile.report_path.is_some()
-            || profile.owner_upgrade.is_some()
-            || profile.owner_stage.is_some()
-        {
-            profile.report_destination(root)?;
-        }
-        let participation = &profile.participation;
-        if !policy::participation_mode(
-            &participation.coordinator_root,
-            Path::new(&participation.git).is_absolute(),
-        ) {
-            return Err("unsupported bootstrap participation declaration".into());
-        }
-        path(root, &participation.program, b".chrono-harness/bin/")?;
-        path(root, &participation.config, b".chrono-harness/")?;
+        report_required(
+            profile.report_path.is_some(),
+            profile.owner_upgrade.is_some(),
+            profile.owner_stage.is_some(),
+            || profile.report_destination(root).map(|_| ()),
+        )?;
+        let participant = &profile.participation;
+        participation(
+            &participant.coordinator_root,
+            Path::new(&participant.git).is_absolute(),
+        )?;
+        path(root, &participant.program, b".chrono-harness/bin/")?;
+        path(root, &participant.config, b".chrono-harness/")?;
         if let Some(upgrade) = &profile.owner_upgrade {
             path(root, upgrade, b".chrono-harness/ci/")?;
         }
@@ -240,9 +314,7 @@ impl Profile {
             .iter()
             .map(|item| item.destination.clone())
             .collect();
-        if !policy::valid_names(&destinations) {
-            return Err("duplicate bootstrap installation destination".into());
-        }
+        unique_installations(&destinations)?;
         for item in &profile.install {
             path(root, &item.source, b"")?;
             path(root, &item.destination, b".chrono-harness/bin/")?;
@@ -286,6 +358,7 @@ pub struct Loaded {
 
 #[cfg(not(verus_keep_ghost))]
 impl Loaded {
+    // verus-boundary e8eb067356595e21c57239dd8e78e6f5fe34f8c221ec7ec8fc21ed3c15268008 Load the declared files, resolve registered rows through method_for and tool_available and hash registered_bytes.
     pub fn read(
         root: &Path,
         config: &str,
@@ -308,21 +381,10 @@ impl Loaded {
         for (names, prerequisite) in [(&profile.prerequisites, true), (&profile.operations, false)]
         {
             for name in names {
-                let mut rows = registered
-                    .remove(name)
-                    .ok_or_else(|| format!("unknown bootstrap operation: {name}"))?;
-                if !policy::unique_method(rows.len()) {
-                    return Err(format!("ambiguous bootstrap operation: {name}"));
-                }
-                let method = rows.pop().ok_or("missing registered method")?;
-                if policy::needs_configured_tool(prerequisite, &method.tool)
-                    && !profile.tools.contains_key(&method.tool)
-                {
-                    return Err(format!(
-                        "bootstrap operation requires a configured tool: {name}: {}",
-                        method.tool
-                    ));
-                }
+                let method = method_for(name, registered.remove(name))?;
+                tool_available(name, prerequisite, &method.tool, || {
+                    profile.tools.contains_key(&method.tool)
+                })?;
                 operations.insert(name.clone(), method);
             }
         }

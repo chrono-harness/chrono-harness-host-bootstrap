@@ -1,6 +1,6 @@
 //! 在现有生命周期所有者的限时／限量内执行登记操作，保留并实时转交原字节。
 #[cfg(verus_keep_ghost)]
-use super::artifact_identity::equal_text;
+use super::{self as policy, artifact_identity::equal_text};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::artifact_identity::equal_text;
 #[cfg(not(verus_keep_ghost))]
@@ -9,6 +9,29 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+
+pub fn terminal<T>(wait:Result<(Option<i32>,Option<i32>),String>,
+    stdout:Result<T,String>,stderr:Result<T,String>) -> (out:Result<(i32,T,T),String>)
+    ensures match (wait,stdout,stderr) {
+        (Err(e),_,_) => out == Err(e),
+        (_,Err(e),_) => out == Err(e),
+        (_,_,Err(e)) => out == Err(e),
+        (Ok((code,signal)),Ok(a),Ok(b)) => match code {
+            Some(c) => out == Ok((c,a,b)),
+            None => if signal.is_some() && signal.unwrap()>0 {
+                out.is_ok() && out->Ok_0.0 == -signal.unwrap() && out->Ok_0.1 == a && out->Ok_0.2 == b
+            } else { out.is_err() && out->Err_0@ == "missing terminal operation status"@ }
+        }
+    },
+{
+    let ((code,signal),a,b)=joined_operation(wait,stdout,stderr)?;
+    match policy::process_exit(code,signal) {
+        Some(c)=>Ok((c,a,b)),
+        None=>Err("missing terminal operation status".to_string()),
+    }
+}
+
+
 /// Registration treats a writer panic as a transport failure. The runner
 /// reports it as a write failure after waiting for the child.
 pub fn query_result<O, E, W>(wait: Result<O,E>, writer: Result<W,E>)
@@ -231,6 +254,7 @@ pub(crate) fn operation_argv(
 /// 调用方供应当前宿主输出；测试使用标准 Write 接口观察同一条转交链。
 /// 返回前等待原 Child 和两条流结束；这里不另造调度、限额或租约协议。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 6f4f3ce6217c5231bc09078c2adc6e062c3f50c4943f0efd562b616f43fe644b Spawn the configured child, join both stream workers and feed their raw outcomes and Unix status to terminal for the process receipt.
 pub fn run_operation(
     root: &Path,
     directory: &Path,
@@ -266,13 +290,13 @@ pub fn run_operation(
         // 两个 worker 都必须加入，再传播任一流或等待失败。
         (status, output.join(), errors.join())
     });
-    let (status, stdout, stderr) = joined_operation(
-        status.map_err(|error| error.to_string()),
+    let (exit_code, stdout, stderr) = terminal(
+        status
+            .map(|s| (s.code(), s.signal()))
+            .map_err(|error| error.to_string()),
         output.unwrap_or_else(|_| Err("operation stdout worker panicked".into())),
         errors.unwrap_or_else(|_| Err("operation stderr worker panicked".into())),
     )?;
-    let exit_code = policy::process_exit(status.code(), status.signal())
-        .ok_or("missing terminal operation status")?;
     Ok(Operation {
         operation: method.operation.clone(),
         tool: method.tool.clone(),

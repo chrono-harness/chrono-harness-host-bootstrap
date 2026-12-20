@@ -197,3 +197,424 @@ fn a_full_chunk_may_end_exactly_at_the_limit() {
 }
 
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn probe_admission_rejects_path_redirects_and_preserves_command_failure() {
+    use chrono_host_bootstrap::bindings::{
+        absolute_tool, admit_compiler, declarations, probe_result, registry_tools,
+    };
+    use policy::DeclarationSource;
+    assert_eq!(
+        declarations::<u8, _, _>(DeclarationSource::Unbound, || panic!(), || panic!()),
+        Ok(None)
+    );
+    assert!(declarations::<u8, _, _>(DeclarationSource::Reject, || panic!(), || panic!()).is_err());
+    assert_eq!(
+        declarations(DeclarationSource::Direct, || Ok(3), || panic!()),
+        Ok(Some(3))
+    );
+    assert_eq!(
+        declarations::<u8, _, _>(
+            DeclarationSource::Registry,
+            || panic!(),
+            || Err("registry".into())
+        ),
+        Err("registry".into())
+    );
+    assert_eq!(
+        registry_tools::<u8, _, _>("v1", || panic!(), || "invalid".into()),
+        Err("invalid".into())
+    );
+    assert!(absolute_tool::<(), _>(false, "cargo", || panic!()).is_err());
+    assert!(admit_compiler(1, 2, "/a", Some("/b"), None, None).is_err());
+    assert!(admit_compiler(1, 2, "/a", None, None, Some("wrapper")).is_err());
+    assert_eq!(
+        admit_compiler(1, 2, "/a", Some("/a"), Some(""), None),
+        Ok((1, 2))
+    );
+    assert_eq!(
+        probe_result("a".into(), "b", Err("command".into()), "tool", None).unwrap_err(),
+        "command"
+    );
+    assert_eq!(
+        probe_result("a".into(), "b", Ok("v".into()), "tool", None).unwrap_err(),
+        "tool changed during version probe"
+    );
+    let e = probe_result("a".into(), "a", Ok("v".into()), "tool", Some("/tool")).unwrap();
+    assert_eq!(
+        (e.path.as_str(), e.sha256.as_str(), e.version.as_str()),
+        ("/tool", "a", "v")
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn a_receipt_requires_both_workers_and_a_terminal_exit_or_signal() {
+    use chrono_host_bootstrap::execution::terminal;
+    let status = Ok((None, Some(9)));
+    assert_eq!(terminal(status.clone(), Ok(1), Ok(2)), Ok((-9, 1, 2)));
+    assert_eq!(
+        terminal(Ok((Some(7), Some(9))), Ok(1), Ok(2)),
+        Ok((7, 1, 2))
+    );
+    assert!(terminal(Ok((None, Some(0))), Ok(1), Ok(2)).is_err());
+    assert_eq!(
+        terminal::<u8>(Err("wait".into()), Err("out".into()), Err("err".into())),
+        Err("wait".into())
+    );
+    assert_eq!(
+        terminal::<u8>(status.clone(), Err("out".into()), Err("err".into())),
+        Err("out".into())
+    );
+    assert_eq!(
+        terminal(status, Ok(1), Err("err".into())),
+        Err("err".into())
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn local_dispatch_skips_runner_and_failed_git_never_decodes_stdout() {
+    use policy::development::*;
+    assert_eq!(dispatch::<u8, _, _>(Err("git"), || panic!()), Err("git"));
+    assert_eq!(dispatch::<u8, (), _>(Ok(None), || panic!()), Ok(None));
+    assert_eq!(
+        dispatch::<u8, _, _>(Ok(Some(("a".into(), "b".into()))), || Err("missing")),
+        Err("missing")
+    );
+    assert_eq!(
+        dispatch::<_, (), _>(Ok(Some(("a".into(), "b".into()))), || Ok(8)),
+        Ok(Some((8, "a".into(), "b".into())))
+    );
+    assert_eq!(
+        find_runner::<u8, _, _>(true, true, || panic!(), || panic!()),
+        None
+    );
+    assert_eq!(
+        find_runner::<u8, _, _>(false, true, || None, || panic!()),
+        None
+    );
+    assert_eq!(find_runner(false, false, || panic!(), || Some(7)), Some(7));
+    assert_eq!(
+        git_result::<u8, _, _, _>(false, || panic!(), || "status"),
+        Err("status")
+    );
+    assert_eq!(
+        git_result::<u8, _, _, _>(true, || Err("decode"), || panic!()),
+        Err("decode")
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn git_diagnostics_distinguish_status_signals_and_encoding_failures() {
+    use policy::development::*;
+    assert_eq!(
+        termination(Some(1), Some(9), Some("KILL")),
+        Termination::Code(1)
+    );
+    assert_eq!(
+        termination(None, Some(9), Some("KILL")),
+        Termination::Signal(9, "KILL")
+    );
+    assert_eq!(termination(None, None, None), Termination::Unknown(0));
+    assert_eq!(encoding_failure(true, 0xc2), "unexpected end of data");
+    assert_eq!(encoding_failure(false, 0xf4), "invalid continuation byte");
+    assert_eq!(encoding_failure(false, 0xf5), "invalid start byte");
+    assert_eq!(diagnostic_quote(true, false), 34);
+    assert_eq!(diagnostic_quote(true, true), 39);
+    for (code, width) in [(255, 2), (256, 4), (65535, 4), (65536, 8)] {
+        assert_eq!(escape_width(code), width);
+    }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn profile_rejects_missing_ambiguous_or_unconfigured_operations_before_launch() {
+    use chrono_host_bootstrap::profile::*;
+    assert!(
+        method_for::<u8>("build", None)
+            .unwrap_err()
+            .contains("unknown")
+    );
+    assert!(
+        method_for::<u8>("build", Some(vec![]))
+            .unwrap_err()
+            .contains("ambiguous")
+    );
+    assert!(method_for("build", Some(vec![1, 2])).is_err());
+    assert_eq!(method_for("build", Some(vec![7])), Ok(7));
+    assert!(tool_available("build", false, "cargo", || panic!()).is_ok());
+    assert!(tool_available("build", true, "cargo", || false).is_err());
+    assert!(tool_available("build", false, "other", || false).is_err());
+    assert_eq!(
+        report_required::<(), _>(false, false, false, || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        report_required(false, true, false, || Err("report")),
+        Err("report")
+    );
+    let ops = vec!["install".to_string()];
+    let repeats = vec!["install".to_string(); 2];
+    assert!(configuration("chrono-bootstrap/v1", true, true, false, &ops, &ops, &ops).is_ok());
+    assert!(
+        configuration(
+            "chrono-bootstrap/v1",
+            true,
+            true,
+            false,
+            &repeats,
+            &ops,
+            &ops
+        )
+        .is_err()
+    );
+    assert!(
+        configuration(
+            "chrono-bootstrap/v1",
+            true,
+            true,
+            false,
+            &ops,
+            &ops,
+            &vec![]
+        )
+        .is_err()
+    );
+    assert!(unique_installations(&repeats).is_err());
+    assert!(participation("git-main-worktree", false).is_err());
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn bootstrap_environment_rejects_bad_keys_before_install_and_preserves_selected_versions() {
+    use chrono_host_bootstrap::environment::*;
+    assert!(assignment(b"CHRONO_X", b"1").is_err());
+    assert!(assignment(b"TMP", b"a\0b").is_err());
+    assert!(assignment(b"TMP", b"").is_ok());
+    assert_eq!(incremental_value(None), None);
+    assert_eq!(incremental_value(Some(false)), Some("0"));
+    assert_eq!(incremental_value(Some(true)), Some("1"));
+    assert_eq!(
+        version_text::<(), _>(Some("bound"), || panic!()),
+        Ok("bound".into())
+    );
+    assert_eq!(version_text(None, || Err("probe")), Err("probe"));
+    assert_eq!(compiler_environment(None), None);
+    assert_eq!(
+        compiler_environment(Some("compiler")),
+        Some([
+            ("RUSTC", "compiler"),
+            ("RUSTC_WRAPPER", ""),
+            ("RUSTC_WORKSPACE_WRAPPER", "")
+        ])
+    );
+    for (declarations, expected) in [
+        (Err("bindings".to_string()), "bindings"),
+        (Ok(()), "config"),
+    ] {
+        let result = activate_after_parse::<_, (), (), (), _, _>(
+            declarations,
+            || {
+                assert_eq!(expected, "config");
+                Err("config".into())
+            },
+            |_, _| panic!(),
+        );
+        assert!(matches!(result,Err(SetupError::Selection(e)) if e==expected));
+    }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn failed_or_mismatched_download_never_publishes() {
+    use chrono_host_bootstrap::download::{obtain, publish_archive};
+    assert_eq!(
+        obtain::<u8, _, _, _>(Err("metadata"), || panic!(), || panic!()),
+        Err("metadata")
+    );
+    assert_eq!(
+        obtain::<_, (), _, _>(Ok(true), || Ok(1), || panic!()),
+        Ok(1)
+    );
+    assert_eq!(
+        obtain::<u8, _, _, _>(Ok(false), || panic!(), || Err("network")),
+        Err("network")
+    );
+    let digest = "a".repeat(64);
+    assert_eq!(
+        publish_archive(
+            false,
+            "status",
+            digest.as_bytes(),
+            || panic!(),
+            || panic!(),
+            "wrong"
+        ),
+        Err("status")
+    );
+    assert_eq!(
+        publish_archive(
+            true,
+            "status",
+            digest.as_bytes(),
+            || Ok("b".repeat(64)),
+            || panic!(),
+            "wrong"
+        ),
+        Err("wrong")
+    );
+    assert_eq!(
+        publish_archive(
+            true,
+            "status",
+            digest.as_bytes(),
+            || Ok(digest.clone()),
+            || Err("persist"),
+            "wrong"
+        ),
+        Err("persist")
+    );
+    assert_eq!(
+        publish_archive(
+            true,
+            "status",
+            digest.as_bytes(),
+            || Ok(digest.clone()),
+            || Ok(()),
+            "wrong"
+        ),
+        Ok(digest)
+    );
+}
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn hosted_packages_stop_at_the_failed_operation() {
+    use policy::hosted_setup::*;
+    assert_eq!(
+        linux_packages("macos-arm64", || panic!(), || panic!(), || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        linux_packages("linux-x64", || Err(42), || panic!(), || panic!()),
+        Err(42)
+    );
+    assert_eq!(
+        linux_packages(
+            "linux-x64",
+            || Ok(true),
+            || after_success(Err(17), || panic!()),
+            || panic!()
+        ),
+        Err(17)
+    );
+    assert_eq!(
+        linux_packages(
+            "linux-x64",
+            || Ok(false),
+            || panic!(),
+            || upgrade_package(b"1", b"1", || panic!())
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        upgrade_package(b"1", b"2", || after_success(Err(19), || panic!())),
+        Err(19)
+    );
+    assert_eq!(
+        upgrade_package(b"1", b"", || after_success(Ok(()), || Err(23))),
+        Err(23)
+    );
+    assert_eq!(platform_config("linux-x64", true), None);
+    assert_eq!(platform_config("linux-x64", false), Some("linux-x86_64"));
+    assert_eq!(platform_config("macos-arm64", false), Some("macos-aarch64"));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn hosted_selection_and_check_keep_lookup_errors_and_order() {
+    use policy::hosted_setup::*;
+    assert_eq!(shell_bytes(b"\0a\0\xff\n\0"), b"a\xff\n");
+    assert_eq!(
+        select_programs(true, || panic!(), || panic!(), || panic!(), 1),
+        Err(None)
+    );
+    assert_eq!(
+        select_programs(false, || 12, || panic!(), || panic!(), 1),
+        Err(Some(12))
+    );
+    assert_eq!(
+        select_programs(false, || 0, || Err(13), || panic!(), 1),
+        Err(Some(13))
+    );
+    assert_eq!(
+        select_programs(false, || 0, || Ok(vec![2]), || false, 1),
+        Ok(vec![2])
+    );
+    assert_eq!(
+        select_programs(false, || 0, || Ok(vec![2]), || true, 1),
+        Ok(vec![2, 1])
+    );
+    assert_eq!(check_steps(0), [0]);
+    assert_eq!(check_steps(2), [0, 1, 2]);
+    assert_eq!(
+        check_step(0, || link_status(b"old", b"new"), |_| panic!()),
+        1
+    );
+    assert_eq!(
+        check_step(2, || panic!(), |position| [11, 22][position]),
+        22
+    );
+}
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn broken_installation_request_never_reaches_the_first_check() {
+    assert_eq!(
+        policy::hosted_setup::check_request(Err(15), |_: ()| panic!()),
+        15
+    );
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn storage_rejection_precedes_flags_and_stops_at_the_first_conflict() {
+    use policy::ci_batch::{RequestState::*, admit_request, storage_conflict};
+    assert_eq!(
+        storage_conflict(|i| match i {
+            0 => Ok(("data", false)),
+            1 => Ok(("install", true)),
+            _ => Err("late"),
+        }),
+        Ok(Some("install"))
+    );
+    assert_eq!(
+        storage_conflict(|i| match i {
+            0 | 1 => Ok((i, false)),
+            2 => Err("cycle"),
+            _ => panic!(),
+        }),
+        Err("cycle")
+    );
+    assert_eq!(
+        storage_conflict::<_, (), _>(|i| Ok((i, i == 3))),
+        Ok(Some(3))
+    );
+    assert_eq!(storage_conflict::<_, (), _>(|i| Ok((i, false))), Ok(None));
+    assert!(matches!(
+        admit_request::<(), (), (), _>(false, || panic!(), 1, b"?"),
+        Ok(Invalid)
+    ));
+    assert!(matches!(
+        admit_request::<_, _, (), _>(true, || Ok((1, Some("data"))), 1, b"?"),
+        Ok(Storage("data", _))
+    ));
+    assert!(matches!(
+        admit_request::<_, (), (), _>(true, || Ok((1, None)), 1, b"?"),
+        Ok(Flags(_))
+    ));
+    assert!(matches!(
+        admit_request::<_, (), (), _>(true, || Ok((1, None)), 1, b"--with-rust"),
+        Ok(Ready(1, true))
+    ));
+}
