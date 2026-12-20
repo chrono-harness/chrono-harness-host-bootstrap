@@ -18,6 +18,41 @@ use serde::Serialize;
 use std::{fs, io, os::unix::process::ExitStatusExt, path::Path};
 
 verus! {
+
+pub fn obtain<T,E,F:FnOnce()->Result<T,E>,G:FnOnce()->Result<T,E>>(cached:Result<bool,E>,reuse:F,fetch:G)
+    -> (out:Result<T,E>)
+    requires reuse.requires(()),fetch.requires(()),
+    ensures match cached {
+        Err(e)=>out==Err(e), Ok(true)=>reuse.ensures((),out),Ok(false)=>fetch.ensures((),out),
+    },
+{
+    if cached? {reuse()} else {fetch()}
+}
+
+const CHECKSUM_ERROR: &str = "downloaded archive checksum mismatch";
+
+pub fn publish_archive<E,H,W>(success:bool, failure:E, expected:&[u8], hash:H, persist:W, mismatch:E)
+    -> (out:Result<String,E>)
+    where H:FnOnce()->Result<String,E>, W:FnOnce()->Result<(),E>,
+    requires hash.requires(()),persist.requires(()),
+    ensures if !success { out == Err(failure) }
+        else { (out.is_err() && hash.ensures((),out)) ||
+            exists|digest:String| #[trigger] hash.ensures((),Ok::<String,E>(digest)) &&
+                if expected.len()==64 && (forall|i:int| 0<=i<expected.len() ==> hash_byte(expected@[i]))
+                    && vstd::utf8::encode_utf8(digest@)==expected@ {
+                    match out { Ok(text)=>text==digest && persist.ensures((),Ok::<(),E>(())),
+                        Err(e)=>persist.ensures((),Err::<(),E>(e)) }
+                } else { out == Err(mismatch) }
+        },
+{
+    if !success {return Err(failure);}
+    let digest=hash()?;
+    if check_download(digest.as_str().as_bytes(),expected).is_err() { return Err(mismatch); }
+    persist()?;
+    Ok(digest)
+}
+
+
 pub fn cached_archive<E>(observed: Result<Option<&[u8]>, E>, expected: &[u8])
     -> (out: Result<bool, E>)
     ensures match observed {
@@ -44,7 +79,7 @@ pub fn check_download(digest: &[u8], expected: &[u8]) -> (out: Result<(), &'stat
     if archive_matches(digest, expected) {
         Ok(())
     } else {
-        Err("downloaded archive checksum mismatch")
+        Err(CHECKSUM_ERROR)
     }
 }
 
@@ -67,6 +102,7 @@ pub struct Archive {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9c4d614e939fc45bb339b27ee6ec4536eba840ae04a0c42d86cd2c757876e543 Supply local cache metadata, the HTTPS command, Unix status, file digest and atomic persistence to obtain and publish_archive.
 pub fn prepare(
     root: &Path,
     checksum: &str,
@@ -95,61 +131,78 @@ pub fn prepare(
     let observed = existing
         .as_ref()
         .map(|digest| digest.as_deref().map(str::as_bytes));
-    if cached_archive(observed, expected.as_bytes()).map_err(String::from)? {
-        return Ok(Archive {
-            status: "cache-hit",
-            path: archive.into(),
-            sha256: expected.into(),
-        });
-    }
-    let parent = destination.parent().ok_or("missing archive parent")?;
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    fs::create_dir_all(header_path.parent().ok_or("missing headers parent")?)
-        .map_err(|error| error.to_string())?;
-    // 正式 profile 将 TMPDIR 交给已有可回收目录；保留包目录不收容中断残留。
-    let temporary = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-    let output = temporary
-        .path()
-        .to_str()
-        .ok_or("non UTF-8 archive temporary path")?;
-    let headers = header_path.to_str().ok_or("non UTF-8 headers path")?;
-    let status = bindings::command(
-        root,
-        curl,
-        &[
-            "--fail",
-            "--location",
-            "--silent",
-            "--show-error",
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "--header",
-            "Accept: application/octet-stream",
-            "--dump-header",
-            headers,
-            "--output",
-            output,
-            url,
-        ],
-        environment,
-    )?
-    .status()
-    .map_err(|error| error.to_string())?;
-    if !status.success() {
-        return Err(BuildFailure {
-            message: format!("archive download failed: {status}"),
-            exit_code: process_exit(status.code(), status.signal()),
-        });
-    }
-    let digest = file_identity(temporary.path())?.0;
-    check_download(digest.as_bytes(), expected.as_bytes()).map_err(String::from)?;
-    temporary
-        .persist(&destination)
-        .map_err(|error| error.to_string())?;
-    Ok(Archive {
-        status: "downloaded",
-        path: archive.into(),
-        sha256: digest,
-    })
+    let cached =
+        cached_archive(observed, expected.as_bytes()).map_err(|e| BuildFailure::from(e.clone()));
+    obtain(
+        cached,
+        || {
+            Ok(Archive {
+                status: "cache-hit",
+                path: archive.into(),
+                sha256: expected.into(),
+            })
+        },
+        || {
+            let parent = destination.parent().ok_or("missing archive parent")?;
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            fs::create_dir_all(header_path.parent().ok_or("missing headers parent")?)
+                .map_err(|error| error.to_string())?;
+            // 正式 profile 将 TMPDIR 交给已有可回收目录；保留包目录不收容中断残留。
+            let temporary = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+            let output = temporary
+                .path()
+                .to_str()
+                .ok_or("non UTF-8 archive temporary path")?;
+            let headers = header_path.to_str().ok_or("non UTF-8 headers path")?;
+            let status = bindings::command(
+                root,
+                curl,
+                &[
+                    "--fail",
+                    "--location",
+                    "--silent",
+                    "--show-error",
+                    "--proto",
+                    "=https",
+                    "--tlsv1.2",
+                    "--header",
+                    "Accept: application/octet-stream",
+                    "--dump-header",
+                    headers,
+                    "--output",
+                    output,
+                    url,
+                ],
+                environment,
+            )?
+            .status()
+            .map_err(|error| error.to_string())?;
+            let file = temporary.path().to_owned();
+            let digest = publish_archive(
+                status.success(),
+                BuildFailure {
+                    message: format!("archive download failed: {status}"),
+                    exit_code: process_exit(status.code(), status.signal()),
+                },
+                expected.as_bytes(),
+                || {
+                    file_identity(&file)
+                        .map(|v| v.0)
+                        .map_err(BuildFailure::from)
+                },
+                || {
+                    temporary
+                        .persist(&destination)
+                        .map(|_| ())
+                        .map_err(|e| BuildFailure::from(e.to_string()))
+                },
+                BuildFailure::from(CHECKSUM_ERROR),
+            )?;
+            Ok(Archive {
+                status: "downloaded",
+                path: archive.into(),
+                sha256: digest,
+            })
+        },
+    )
 }

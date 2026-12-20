@@ -386,3 +386,106 @@ fn profile_rejects_missing_ambiguous_or_unconfigured_operations_before_launch() 
     assert!(unique_installations(&repeats).is_err());
     assert!(participation("git-main-worktree", false).is_err());
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn bootstrap_environment_rejects_bad_keys_before_install_and_preserves_selected_versions() {
+    use chrono_host_bootstrap::environment::*;
+    assert!(assignment(b"CHRONO_X", b"1").is_err());
+    assert!(assignment(b"TMP", b"a\0b").is_err());
+    assert!(assignment(b"TMP", b"").is_ok());
+    assert_eq!(incremental_value(None), None);
+    assert_eq!(incremental_value(Some(false)), Some("0"));
+    assert_eq!(incremental_value(Some(true)), Some("1"));
+    assert_eq!(
+        version_text::<(), _>(Some("bound"), || panic!()),
+        Ok("bound".into())
+    );
+    assert_eq!(version_text(None, || Err("probe")), Err("probe"));
+    assert_eq!(compiler_environment(None), None);
+    assert_eq!(
+        compiler_environment(Some("compiler")),
+        Some([
+            ("RUSTC", "compiler"),
+            ("RUSTC_WRAPPER", ""),
+            ("RUSTC_WORKSPACE_WRAPPER", "")
+        ])
+    );
+    for (declarations, expected) in [
+        (Err("bindings".to_string()), "bindings"),
+        (Ok(()), "config"),
+    ] {
+        let result = activate_after_parse::<_, (), (), (), _, _>(
+            declarations,
+            || {
+                assert_eq!(expected, "config");
+                Err("config".into())
+            },
+            |_, _| panic!(),
+        );
+        assert!(matches!(result,Err(SetupError::Selection(e)) if e==expected));
+    }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn failed_or_mismatched_download_never_publishes() {
+    use chrono_host_bootstrap::download::{obtain, publish_archive};
+    assert_eq!(
+        obtain::<u8, _, _, _>(Err("metadata"), || panic!(), || panic!()),
+        Err("metadata")
+    );
+    assert_eq!(
+        obtain::<_, (), _, _>(Ok(true), || Ok(1), || panic!()),
+        Ok(1)
+    );
+    assert_eq!(
+        obtain::<u8, _, _, _>(Ok(false), || panic!(), || Err("network")),
+        Err("network")
+    );
+    let digest = "a".repeat(64);
+    assert_eq!(
+        publish_archive(
+            false,
+            "status",
+            digest.as_bytes(),
+            || panic!(),
+            || panic!(),
+            "wrong"
+        ),
+        Err("status")
+    );
+    assert_eq!(
+        publish_archive(
+            true,
+            "status",
+            digest.as_bytes(),
+            || Ok("b".repeat(64)),
+            || panic!(),
+            "wrong"
+        ),
+        Err("wrong")
+    );
+    assert_eq!(
+        publish_archive(
+            true,
+            "status",
+            digest.as_bytes(),
+            || Ok(digest.clone()),
+            || Err("persist"),
+            "wrong"
+        ),
+        Err("persist")
+    );
+    assert_eq!(
+        publish_archive(
+            true,
+            "status",
+            digest.as_bytes(),
+            || Ok(digest.clone()),
+            || Ok(()),
+            "wrong"
+        ),
+        Ok(digest)
+    );
+}

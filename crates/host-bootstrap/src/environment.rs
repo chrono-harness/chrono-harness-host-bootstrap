@@ -4,8 +4,6 @@ use super::{ProbeAction, construction::BuildFailure, probe_action, process_exit}
 #[cfg(verus_keep_ghost)]
 use super::{environment_key, environment_value, host_variable, valid_environment_key};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_bindings as policy;
-#[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::{environment_key, environment_value, host_variable};
 #[cfg(not(verus_keep_ghost))]
 use crate::{
@@ -15,6 +13,60 @@ use crate::{
 use vstd::prelude::*;
 
 verus! {
+
+pub fn assignment(key:&[u8],value:&[u8]) -> (out:Result<(),&'static str>)
+    ensures out.is_ok() == (valid_environment_key(key@) &&
+        forall|i:int| 0<=i<value.len() ==> value@[i]!=0),
+        out.is_err() ==> out->Err_0@ == "invalid bootstrap environment selection"@,
+{
+    if explicit_binding(key,value) { Ok(()) } else { Err("invalid bootstrap environment selection") }
+}
+
+pub fn incremental_value(enable:Option<bool>) -> (out:Option<&'static str>)
+    ensures out == match enable { None=>None,Some(true)=>Some("1"),Some(false)=>Some("0") },
+{
+    match enable { None=>None,Some(true)=>Some("1"),Some(false)=>Some("0") }
+}
+
+pub fn version_text<E,F:FnOnce()->Result<String,E>>(selected:Option<&str>,probe:F) -> (out:Result<String,E>)
+    requires probe.requires(()),
+    ensures match selected {
+        Some(version)=>out.is_ok() && out->Ok_0@ == version@,
+        None=>probe.ensures((),out),
+    },
+{
+    match selected { Some(version)=>Ok(version.to_string()),None=>probe() }
+}
+
+pub fn compiler_environment<'a>(compiler:Option<&'a str>) -> (out:Option<[(&'static str,&'a str);3]>)
+    ensures out.is_some() == compiler.is_some(),
+        out.is_some() ==> out.unwrap()@[0] == ("RUSTC",compiler.unwrap())
+            && out.unwrap()@[1] == ("RUSTC_WRAPPER","")
+            && out.unwrap()@[2] == ("RUSTC_WORKSPACE_WRAPPER",""),
+{
+    match compiler {
+        Some(path)=>Some([("RUSTC",path),("RUSTC_WRAPPER",""),("RUSTC_WORKSPACE_WRAPPER","")]),
+        None=>None,
+    }
+}
+
+pub fn activate_after_parse<D,T,V,S,P,A>(declarations:Result<D,String>,parse:P,activate:A)
+    -> (out:Result<V,SetupError<S>>)
+    where P:FnOnce()->Result<T,String>, A:FnOnce(T,D)->Result<V,SetupError<S>>,
+    requires parse.requires(()), forall|t:T,d:D| activate.requires((t,d)),
+    ensures match declarations {
+        Err(e)=>out==Err(SetupError::Selection(e)),
+        Ok(d)=>(exists|e:String| #[trigger] parse.ensures((),Err::<T,String>(e)) &&
+                out==Err(SetupError::Selection(e))) ||
+            (exists|t:T| #[trigger] parse.ensures((),Ok::<T,String>(t)) && activate.ensures((t,d),out)),
+    },
+{
+    let bindings=declarations?;
+    let prepared=parse()?;
+    activate(prepared,bindings)
+}
+
+
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub enum SetupError<S> {
     Selection(String),
@@ -207,6 +259,7 @@ use std::{
 pub type Failure = SetupError<ExitStatus>;
 #[cfg(not(verus_keep_ghost))]
 impl From<&str> for Failure {
+    // verus-boundary 226fecd2483509421f94e6121fda0fd487d72ba8304b8b3be208b188d5f07621 Convert borrowed text to String for the verified SetupError selection conversion.
     fn from(message: &str) -> Self {
         Self::from(message.to_owned())
     }
@@ -241,6 +294,7 @@ pub struct Selected {
 #[cfg(not(verus_keep_ghost))]
 impl Prepared {
     /// 只解析与观察声明的构建环境；不创建目录或启动进程。
+    // verus-boundary 59ec05490e105511e3541faa4a302d833bb384f3153485c05aefe7e3a8873e2e Decode JSON and translate assignment and host_paths results to the native OS environment map.
     pub fn parse(root: &Path, bytes: &[u8], inherited: &Environment) -> Result<Self, String> {
         let config = json(bytes)?;
         let toolchain: String = typed(&config["rust_toolchain"])?;
@@ -255,9 +309,7 @@ impl Prepared {
             .transpose()?
             .unwrap_or_default();
         for (key, value) in &explicit {
-            if !explicit_binding(key.as_bytes(), value.as_bytes()) {
-                return Err("invalid bootstrap environment selection".into());
-            }
+            assignment(key.as_bytes(), value.as_bytes())?;
             environment.insert(key.into(), value.into());
         }
         let host = config
@@ -298,6 +350,7 @@ impl Prepared {
 
     /// 调用方先完成显式 prerequisites，再选择工具链及补齐缺少的组件。
     /// 不创建 host_directories；目录建立仍由源码构建调用方负责。
+    // verus-boundary 8bbf4fbb457ce4e3983f0ea497e60092c71de5090f12493e1915dd36854581a1 Adapt Rustup commands and OS environment entries to prepare_sdk, incremental_value, version_text and compiler_environment.
     pub fn activate(
         self,
         root: &Path,
@@ -354,11 +407,8 @@ impl Prepared {
         )?;
         environment.insert("RUSTUP_TOOLCHAIN".into(), self.toolchain.clone().into());
         environment.insert("CARGO_TERM_COLOR".into(), "never".into());
-        if let Some(incremental) = self.incremental {
-            environment.insert(
-                "CARGO_INCREMENTAL".into(),
-                if incremental { "1" } else { "0" }.into(),
-            );
+        if let Some(value) = incremental_value(self.incremental) {
+            environment.insert("CARGO_INCREMENTAL".into(), value.into());
         }
         let bindings = declarations
             .map(|declared| declared.select(root, &rustup, &self.toolchain, &environment))
@@ -368,23 +418,24 @@ impl Prepared {
                 .get(OsStr::new("PATH"))
                 .map(|v| v.to_str().ok_or("non UTF-8 PATH"))
                 .transpose()?;
-            if let Some(value) = selected {
-                return Ok(value.version.clone());
-            }
-            let executable = resolve_program(root, name, path)?;
-            bindings::output_text(
-                bindings::capture(root, &executable, &["--version"], &environment)?,
-                name,
-            )
+            version_text(selected.map(|e| e.version.as_str()), || {
+                let executable = resolve_program(root, name, path)?;
+                bindings::output_text(
+                    bindings::capture(root, &executable, &["--version"], &environment)?,
+                    name,
+                )
+            })
         };
         let versions = Tools {
             cargo: version("cargo", bindings.as_ref().map(|value| &value.cargo))?,
             rustc: version("rustc", bindings.as_ref().map(|value| &value.rustc))?,
         };
-        if let Some(selected) = &bindings {
-            environment.insert("RUSTC".into(), selected.rustc.path.clone().into());
-            environment.insert("RUSTC_WRAPPER".into(), "".into());
-            environment.insert("RUSTC_WORKSPACE_WRAPPER".into(), "".into());
+        if let Some(settings) =
+            compiler_environment(bindings.as_ref().map(|b| b.rustc.path.as_str()))
+        {
+            for (key, value) in settings {
+                environment.insert(key.into(), value.into());
+            }
         }
         Ok(Selected {
             environment,
@@ -396,6 +447,7 @@ impl Prepared {
 
 /// 先解释绑定和全部环境，再允许安装；固定注册表字节由调用方提供。
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 470d947f894aa5e9b0c82e0b0063f1374017e4e6044897d48a7a402cf966305d Pass the typed declaration parser, environment reader and native activator to activate_after_parse.
 pub fn select(
     root: &Path,
     config: &[u8],
@@ -403,6 +455,9 @@ pub fn select(
     registry: Option<&[u8]>,
     inherited: &Environment,
 ) -> Result<Selected, Failure> {
-    let declarations = Declarations::parse(config, native, registry)?;
-    Prepared::parse(root, config, inherited)?.activate(root, declarations.as_ref())
+    activate_after_parse(
+        Declarations::parse(config, native, registry),
+        || Prepared::parse(root, config, inherited),
+        |prepared, declarations| prepared.activate(root, declarations.as_ref()),
+    )
 }
