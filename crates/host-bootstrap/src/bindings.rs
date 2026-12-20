@@ -155,13 +155,11 @@ impl Declarations {
                 return Err(format!("rustup selected non-absolute {name} path"));
             }
             physical_file(&selected_path)?;
-            if !crate::verified_bindings::artifact_identity::equal_text(
-                &file_identity(&selected_path)?.0,
-                &binding.sha256,
-            ) {
-                return Err(format!("bound {name} identity mismatch"));
-            }
-            let selected = executable(root, &selected_path, name, environment)?;
+            let selected =
+                probe_bound_tool(&file_identity(&selected_path)?.0, &binding.sha256, || {
+                    executable(root, &selected_path, name, environment)
+                })
+                .ok_or_else(|| format!("bound {name} identity mismatch"))??;
             let expected = Executable {
                 path: binding
                     .path
@@ -319,6 +317,18 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+/// A mismatch stops before execution. A matching file preserves the
+/// version probe's output, including any launch or decoding failure.
+pub fn probe_bound_tool<T, F: FnOnce() -> T>(digest: &str, expected: &str, probe: F)
+    -> (observed: Option<T>)
+    requires probe.requires(()),
+    ensures
+        observed.is_some() == (digest@ == expected@),
+        observed.is_some() ==> probe.ensures((), observed.unwrap()),
+{
+    if equal_text(digest, expected) { Some(probe()) } else { None }
+}
+
 pub fn native_platform_names<'a>(os: &'a str, arch: &'a str)
     -> (platform: Result<(&'static str, &'a str), &'a str>)
     ensures platform == if os@ == "macos"@ {

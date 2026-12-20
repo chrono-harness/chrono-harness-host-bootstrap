@@ -4,7 +4,104 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::{
+    all_successful, artifact_identity::equal_text, execution::Operation, same_name_list,
+    text_list_equal,
+};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_bindings::{all_successful, artifact_identity::equal_text, text_list_equal};
+
 verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
+pub struct BuildFailure {
+    pub message: String,
+    pub exit_code: Option<i32>,
+}
+#[cfg(verus_keep_ghost)]
+impl vstd::std_specs::convert::FromSpecImpl<String> for BuildFailure {
+    open spec fn obeys_from_spec() -> bool { true }
+    open spec fn from_spec(message: String) -> Self {
+        Self { message, exit_code: None }
+    }
+}
+impl From<String> for BuildFailure {
+    fn from(message: String) -> (out: Self)
+        ensures out.message@ == message@, out.exit_code == None,
+    {
+        Self {
+            message,
+            exit_code: None,
+        }
+    }
+}
+
+/// Keep the original operation in the report even for a failing exit.
+pub fn record_operation<F: FnOnce(&Operation) -> String>(
+    records: &mut Vec<Operation>, record: Operation, describe: F,
+) -> (out: Result<(), BuildFailure>)
+    requires describe.requires((&record,)),
+    ensures
+        final(records)@ == old(records)@.push(record),
+        out.is_ok() == (record.exit_code == 0),
+        out.is_err() ==> out.unwrap_err().exit_code == Some(record.exit_code)
+            && describe.ensures((&record,), out.unwrap_err().message),
+{
+    let exit_code = record.exit_code;
+    let out = if exit_code == 0 {
+        Ok(())
+    } else {
+        Err(BuildFailure { message: describe(&record), exit_code: Some(exit_code) })
+    };
+    records.push(record);
+    out
+}
+
+/// Consume the one-shot SDK preparation only after all prerequisites ran in order.
+pub fn take_prepared<T>(
+    expected: &Vec<String>, names: &Vec<String>, codes: &Vec<i32>, prepared: &mut Option<T>,
+) -> (result: Result<T, &'static str>)
+    ensures ({
+        let ready = same_name_list(expected@, names@) && names@.len() == codes@.len()
+            && forall|i: int| 0 <= i < codes@.len() ==> codes@[i] == 0;
+        if ready {
+            *final(prepared) == None && match *old(prepared) {
+                Some(sdk) => result == Ok(sdk),
+                None => result == Err("bootstrap SDK selection already attempted"),
+            }
+        } else {
+            *final(prepared) == *old(prepared)
+                && result == Err("bootstrap prerequisites have not succeeded")
+        }
+    }),
+{
+    if !text_list_equal(expected, names) || names.len() != codes.len() || !all_successful(codes) {
+        return Err("bootstrap prerequisites have not succeeded");
+    }
+    match prepared.take() {
+        Some(sdk) => Ok(sdk),
+        None => Err("bootstrap SDK selection already attempted"),
+    }
+}
+
+/// Only the participation program may inherit an adopted owner source.
+pub fn install_source<T>(destination: &str, program: &str, built: T, adopted: Option<T>)
+    -> (choice: (T, bool))
+    ensures
+        choice.1 == (destination@ == program@),
+        choice.0 == if destination@ == program@ && adopted.is_some() {
+            adopted.unwrap()
+        } else {
+            built
+        },
+{
+    if equal_text(destination, program) {
+        match adopted { Some(source) => (source, true), None => (built, true) }
+    } else {
+        (built, false)
+    }
+}
+
 /// Preserve the operation failure before diagnosing an incomplete successful build.
 pub fn complete_outcome<E>(outcome: Result<(), E>, complete: bool) -> (result: Result<(), Option<E>>)
     ensures result == match outcome {
@@ -53,23 +150,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Debug)]
-#[cfg(not(verus_keep_ghost))]
-pub struct BuildFailure {
-    pub message: String,
-    pub exit_code: Option<i32>,
-}
-#[cfg(not(verus_keep_ghost))]
-impl From<String> for BuildFailure {
-    fn from(message: String) -> Self {
-        Self {
-            message,
-            exit_code: None,
-        }
-    }
-}
 #[cfg(not(verus_keep_ghost))]
 impl From<&str> for BuildFailure {
+    // verus-boundary b56e1cc9ddc781f714f5aa8b59ec559a2d48dc7b063e24b23dd5ef9e16519632 Borrowed text forwards to the verified owned conversion.
     fn from(message: &str) -> Self {
         message.to_owned().into()
     }
@@ -198,23 +281,12 @@ fn execute(
         stdout,
         stderr,
     )?;
-    let exit_code = record.exit_code;
-    let failure = if exit_code != 0 {
-        Some(BuildFailure {
-            message: format!(
-                "bootstrap operation {} failed with exit {exit_code}: {:?}",
-                method.operation, record.argv
-            ),
-            exit_code: Some(exit_code),
-        })
-    } else {
-        None
-    };
-    report.operations.push(record);
-    if let Some(failure) = failure {
-        return Err(failure);
-    }
-    Ok(())
+    record_operation(&mut report.operations, record, |operation| {
+        format!(
+            "bootstrap operation {} failed with exit {}: {:?}",
+            method.operation, operation.exit_code, operation.argv
+        )
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -330,15 +402,12 @@ impl<'a> Construction<'a> {
             .iter()
             .map(|row| row.exit_code)
             .collect();
-        if !policy::text_list_equal(&self.profile.prerequisites, &names)
-            || !policy::all_successful(&codes)
-        {
-            return Err("bootstrap prerequisites have not succeeded".into());
-        }
-        let prepared = self
-            .prepared
-            .take()
-            .ok_or("bootstrap SDK selection already attempted")?;
+        let prepared = take_prepared(
+            &self.profile.prerequisites,
+            &names,
+            &codes,
+            &mut self.prepared,
+        )?;
         for directory in &prepared.host_directories {
             fs::create_dir_all(directory).map_err(|error| error.to_string())?;
         }
@@ -473,15 +542,16 @@ impl<'a> Construction<'a> {
     /// 调用方先执行现役所有者的安装判定，再传入实际采用的 source。
     pub fn install_tool(&mut self, source: &Path, destination: &str) -> Result<(), BuildFailure> {
         let target = path(self.root, destination, b".chrono-harness/bin/")?;
-        let source = if destination == self.profile.participation.program {
-            self.owner_source.as_deref().unwrap_or(source)
-        } else {
-            source
-        };
+        let (source, owner) = install_source(
+            destination,
+            &self.profile.participation.program,
+            source,
+            self.owner_source.as_deref(),
+        );
         if !source.is_file() {
             return Err(format!("missing built tool: {}", source.display()).into());
         }
-        if destination == self.profile.participation.program {
+        if owner {
             crate::owner::check_shared_install(
                 self.root,
                 &self.inherited,
