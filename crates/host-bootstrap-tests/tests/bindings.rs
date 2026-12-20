@@ -489,3 +489,90 @@ fn failed_or_mismatched_download_never_publishes() {
         Ok(digest)
     );
 }
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn hosted_packages_stop_at_the_failed_operation() {
+    use policy::hosted_setup::*;
+    assert_eq!(
+        linux_packages("macos-arm64", || panic!(), || panic!(), || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        linux_packages("linux-x64", || Err(42), || panic!(), || panic!()),
+        Err(42)
+    );
+    assert_eq!(
+        linux_packages(
+            "linux-x64",
+            || Ok(true),
+            || after_success(Err(17), || panic!()),
+            || panic!()
+        ),
+        Err(17)
+    );
+    assert_eq!(
+        linux_packages(
+            "linux-x64",
+            || Ok(false),
+            || panic!(),
+            || upgrade_package(b"1", b"1", || panic!())
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        upgrade_package(b"1", b"2", || after_success(Err(19), || panic!())),
+        Err(19)
+    );
+    assert_eq!(
+        upgrade_package(b"1", b"", || after_success(Ok(()), || Err(23))),
+        Err(23)
+    );
+    assert_eq!(platform_config("linux-x64", true), None);
+    assert_eq!(platform_config("linux-x64", false), Some("linux-x86_64"));
+    assert_eq!(platform_config("macos-arm64", false), Some("macos-aarch64"));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn hosted_selection_and_check_keep_lookup_errors_and_order() {
+    use policy::hosted_setup::*;
+    assert_eq!(shell_bytes(b"\0a\0\xff\n\0"), b"a\xff\n");
+    assert_eq!(
+        select_programs(true, || panic!(), || panic!(), || panic!(), 1),
+        Err(None)
+    );
+    assert_eq!(
+        select_programs(false, || 12, || panic!(), || panic!(), 1),
+        Err(Some(12))
+    );
+    assert_eq!(
+        select_programs(false, || 0, || Err(13), || panic!(), 1),
+        Err(Some(13))
+    );
+    assert_eq!(
+        select_programs(false, || 0, || Ok(vec![2]), || false, 1),
+        Ok(vec![2])
+    );
+    assert_eq!(
+        select_programs(false, || 0, || Ok(vec![2]), || true, 1),
+        Ok(vec![2, 1])
+    );
+    assert_eq!(check_steps(0), [0]);
+    assert_eq!(check_steps(2), [0, 1, 2]);
+    assert_eq!(
+        check_step(0, || link_status(b"old", b"new"), |_| panic!()),
+        1
+    );
+    assert_eq!(
+        check_step(2, || panic!(), |position| [11, 22][position]),
+        22
+    );
+}
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn broken_installation_request_never_reaches_the_first_check() {
+    assert_eq!(
+        policy::hosted_setup::check_request(Err(15), |_: ()| panic!()),
+        15
+    );
+}
