@@ -5,6 +5,83 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+
+pub fn git_result<T,E,D:FnOnce()->Result<T,E>,F:FnOnce()->E>(success:bool, decode:D, failure:F)
+    -> (out:Result<T,E>)
+    requires decode.requires(()),failure.requires(()),
+    ensures if success { decode.ensures((),out) } else { out.is_err() && failure.ensures((),out->Err_0) },
+{
+    if success { decode() } else { Err(failure()) }
+}
+
+pub fn find_runner<T,D:FnOnce()->Option<T>,S:FnOnce()->Option<T>>(empty:bool, explicit:bool, direct:D, search:S)
+    -> (out:Option<T>)
+    requires direct.requires(()),search.requires(()),
+    ensures if empty { out.is_none() }
+        else if explicit { direct.ensures((),out) } else { search.ensures((),out) },
+{
+    if empty { return None; }
+    if explicit { direct() } else { search() }
+}
+
+pub fn dispatch<T,E,F:FnOnce()->Result<T,E>>(revisions:Result<Option<(String,String)>,E>,runner:F)
+    -> (out:Result<Option<(T,String,String)>,E>)
+    requires runner.requires(()),
+    ensures match revisions {
+        Err(e) => out == Err(e), Ok(None) => out == Ok(None),
+        Ok(Some((base,head))) => match out {
+            Ok(Some((path,a,b))) => a == base && b == head && runner.ensures((),Ok::<T,E>(path)),
+            Err(e) => runner.ensures((),Err::<T,E>(e)),
+            _ => false,
+        }
+    },
+{
+    match revisions? {
+        None => Ok(None),
+        Some((base,head)) => Ok(Some((runner()?,base,head))),
+    }
+}
+
+pub fn encoding_failure(truncated:bool,byte:u8) -> (why:&'static str)
+    ensures why@ == if truncated { "unexpected end of data"@ }
+        else if byte < 194 || byte > 244 { "invalid start byte"@ }
+        else { "invalid continuation byte"@ },
+{
+    if truncated { "unexpected end of data" }
+    else if byte < 194 || byte > 244 { "invalid start byte" }
+    else { "invalid continuation byte" }
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum Termination<'a> { Code(i32), Signal(i32,&'a str), Unknown(i32) }
+
+pub fn termination<'a>(code:Option<i32>,signal:Option<i32>,label:Option<&'a str>) -> (out:Termination<'a>)
+    ensures out == match code {
+        Some(c) => Termination::Code(c),
+        None => {
+            let raw = match signal {Some(s)=>s,None=>0i32};
+            match label {Some(name)=>Termination::Signal(raw,name),None=>Termination::Unknown(raw)}
+        },
+    },
+{
+    if let Some(c)=code { return Termination::Code(c); }
+    let raw=match signal {Some(s)=>s,None=>0i32};
+    match label { Some(name)=>Termination::Signal(raw,name), None=>Termination::Unknown(raw) }
+}
+
+pub fn diagnostic_quote(single:bool,double:bool) -> (quote:u8)
+    ensures quote == if single && !double { 34u8 } else { 39u8 },
+{
+    if single && !double { 34 } else { 39 }
+}
+
+pub fn escape_width(value:u32) -> (width:u8)
+    ensures width == if value<=255 {2u8} else if value<=65535 {4u8} else {8u8},
+{
+    if value<=255 {2} else if value<=65535 {4} else {8}
+}
+
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Baseline<T> { Explicit(T), MergeBase }
 
@@ -128,14 +205,11 @@ pub fn revisions(
 
 /// Match the argument list emitted by the deployed development command on Git errors.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 11e43a9bbfef1a4d285d7749200076446cf8bdbd774d2aae4c6f956e8459fc90 Iterate OS string UTF-8 chunks and Unicode categories and render diagnostic_quote and escape_width choices.
 pub(crate) fn quoted_arg(arg: &OsStr) -> String {
     use std::fmt::Write;
     let bytes = arg.as_bytes();
-    let quote = if bytes.contains(&39) && !bytes.contains(&34) {
-        '"'
-    } else {
-        char::from(39)
-    };
+    let quote = char::from(diagnostic_quote(bytes.contains(&39), bytes.contains(&34)));
     let mut out = String::from(quote);
     for chunk in bytes.utf8_chunks() {
         for c in chunk.valid().chars() {
@@ -154,12 +228,10 @@ pub(crate) fn quoted_arg(arg: &OsStr) -> String {
                     ) =>
                 {
                     let value = u32::from(c);
-                    if value <= 255 {
-                        write!(&mut out, r"\x{value:02x}").unwrap();
-                    } else if value <= 65535 {
-                        write!(&mut out, r"\u{value:04x}").unwrap();
-                    } else {
-                        write!(&mut out, r"\U{value:08x}").unwrap();
+                    match escape_width(value) {
+                        2 => write!(&mut out, r"\x{value:02x}").unwrap(),
+                        4 => write!(&mut out, r"\u{value:04x}").unwrap(),
+                        _ => write!(&mut out, r"\U{value:08x}").unwrap(),
                     }
                 }
                 c => out.push(c),
@@ -174,6 +246,7 @@ pub(crate) fn quoted_arg(arg: &OsStr) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c6f69eaaeb9d8d788a8c1b2c5f97677685f8f44239b6e7598bcbb20a2716e9e1 Format native io::Error numbers, OS messages and optional file names.
 fn launch_error(error: std::io::Error, file: Option<&OsStr>) -> String {
     let Some(code) = error.raw_os_error() else {
         return error.to_string();
@@ -191,6 +264,7 @@ fn launch_error(error: std::io::Error, file: Option<&OsStr>) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a14e3e0786a1aba40e3cb7e13228ff970dc24e89ecd0ee00392f60b2abaa4283 Supply native code and signal labels to termination and render the quoted argument list.
 fn git_failure(args: &[&OsStr], status: std::process::ExitStatus) -> String {
     let list = std::iter::once(OsStr::new("git"))
         .chain(args.iter().copied())
@@ -198,21 +272,21 @@ fn git_failure(args: &[&OsStr], status: std::process::ExitStatus) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     let command = format!("Command '[{list}]'");
-    if let Some(code) = status.code() {
-        return format!("{command} returned non-zero exit status {code}.");
-    }
-    let raw = status.signal().unwrap_or(0);
-    // Darwin and Linux both expose signal mnemonics through the native status Display.
     let description = status.to_string();
-    if let Some((_, tail)) = description.split_once("(SIG") {
-        if let Some(name) = tail.split(')').next() {
-            return format!("{command} died with <Signals.SIG{name}: {raw}>.");
+    let label = description
+        .split_once("(SIG")
+        .and_then(|(_, tail)| tail.split(')').next());
+    match termination(status.code(), status.signal(), label) {
+        Termination::Code(code) => format!("{command} returned non-zero exit status {code}."),
+        Termination::Signal(raw, name) => {
+            format!("{command} died with <Signals.SIG{name}: {raw}>.")
         }
+        Termination::Unknown(raw) => format!("{command} died with unknown signal {raw}."),
     }
-    format!("{command} died with unknown signal {raw}.")
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1aa352fe7f649961673e3d192b9642648b6e2ffcf4114475b1ba06fa39584a35 Decode UTF-8 and normalize line endings, formatting encoding_failure with the decoder error span.
 fn git_text(bytes: &[u8]) -> Result<String, String> {
     let text = std::str::from_utf8(bytes).map_err(|error| {
         let start = error.valid_up_to();
@@ -223,13 +297,7 @@ fn git_text(bytes: &[u8]) -> Result<String, String> {
         } else {
             format!("bytes in position {start}-{}", start + width - 1)
         };
-        let why = if error.error_len().is_none() {
-            "unexpected end of data"
-        } else if !(0xc2..=0xf4).contains(&value) {
-            "invalid start byte"
-        } else {
-            "invalid continuation byte"
-        };
+        let why = encoding_failure(error.error_len().is_none(), value);
         format!("'utf-8' codec can't decode {culprit}: {why}")
     })?;
     Ok(text
@@ -240,6 +308,7 @@ fn git_text(bytes: &[u8]) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d7abe096657df15002b6751845e130864203691d0adda0dd2400813de05d0ace Capture Git output and status for git_result with native text and failure decoders.
 fn git_observation(root: &Path, args: &[&OsStr]) -> Result<String, String> {
     let result = Command::new("git")
         .current_dir(root)
@@ -247,30 +316,34 @@ fn git_observation(root: &Path, args: &[&OsStr]) -> Result<String, String> {
         .stderr(Stdio::inherit())
         .output()
         .map_err(|error| launch_error(error, Some(OsStr::new("git"))))?;
-    if !result.status.success() {
-        return Err(git_failure(args, result.status));
-    }
-    git_text(&result.stdout)
+    git_result(
+        result.status.success(),
+        || git_text(&result.stdout),
+        || git_failure(args, result.status),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 086f345d410c442a5910623342d11e0526437cde0e0eac8d77f86f72b9a0e38e Supply PATH components, regular file and EXEC_OK probes to find_runner.
 pub(crate) fn executable(program: &OsStr) -> Option<PathBuf> {
     let search = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/bin:/usr/bin"));
-    if search.is_empty() {
-        return None;
-    }
     let usable =
         |p: &Path| p.is_file() && rustix::fs::access(p, rustix::fs::Access::EXEC_OK).is_ok();
     let path = Path::new(program);
-    if std::os::unix::ffi::OsStrExt::as_bytes(program).contains(&b'/') {
-        return usable(path).then(|| path.to_owned());
-    }
-    std::env::split_paths(&search)
-        .map(|dir| dir.join(program))
-        .find(|path| usable(path))
+    find_runner(
+        search.is_empty(),
+        program.as_bytes().contains(&b'/'),
+        || usable(path).then(|| path.to_owned()),
+        || {
+            std::env::split_paths(&search)
+                .map(|dir| dir.join(program))
+                .find(|path| usable(path))
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e61343051dfb9d81313dfe4308c8617016f816050b50e97a4a10b62d92a21f19 Construct native argv from dispatch and replace the Unix process image.
 pub fn run(
     entry: &OsStr,
     target_ref: &OsStr,
@@ -279,17 +352,22 @@ pub fn run(
 ) -> Result<(), String> {
     let root = std::env::current_dir().map_err(|error| error.to_string())?;
     let mut command = Command::new(root.join(entry));
-    match revisions(target_ref, base, |args| git_observation(&root, args))? {
-        None => {
-            command.arg("--native");
-        }
-        Some((base, head)) => {
-            let path = executable(runner).ok_or_else(|| {
+    let choice = dispatch(
+        revisions(target_ref, base, |args| git_observation(&root, args)),
+        || {
+            executable(runner).ok_or_else(|| {
                 format!(
                     "{} is required on PATH for the fixed DELTA",
                     runner.to_string_lossy()
                 )
-            })?;
+            })
+        },
+    )?;
+    match choice {
+        None => {
+            command.arg("--native");
+        }
+        Some((path, base, head)) => {
             command.arg("--scoped").arg(path).arg(base).arg(head);
         }
     }

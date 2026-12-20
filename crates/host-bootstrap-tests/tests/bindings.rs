@@ -272,3 +272,59 @@ fn a_receipt_requires_both_workers_and_a_terminal_exit_or_signal() {
         Err("err".into())
     );
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn local_dispatch_skips_runner_and_failed_git_never_decodes_stdout() {
+    use policy::development::*;
+    assert_eq!(dispatch::<u8, _, _>(Err("git"), || panic!()), Err("git"));
+    assert_eq!(dispatch::<u8, (), _>(Ok(None), || panic!()), Ok(None));
+    assert_eq!(
+        dispatch::<u8, _, _>(Ok(Some(("a".into(), "b".into()))), || Err("missing")),
+        Err("missing")
+    );
+    assert_eq!(
+        dispatch::<_, (), _>(Ok(Some(("a".into(), "b".into()))), || Ok(8)),
+        Ok(Some((8, "a".into(), "b".into())))
+    );
+    assert_eq!(
+        find_runner::<u8, _, _>(true, true, || panic!(), || panic!()),
+        None
+    );
+    assert_eq!(
+        find_runner::<u8, _, _>(false, true, || None, || panic!()),
+        None
+    );
+    assert_eq!(find_runner(false, false, || panic!(), || Some(7)), Some(7));
+    assert_eq!(
+        git_result::<u8, _, _, _>(false, || panic!(), || "status"),
+        Err("status")
+    );
+    assert_eq!(
+        git_result::<u8, _, _, _>(true, || Err("decode"), || panic!()),
+        Err("decode")
+    );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn git_diagnostics_distinguish_status_signals_and_encoding_failures() {
+    use policy::development::*;
+    assert_eq!(
+        termination(Some(1), Some(9), Some("KILL")),
+        Termination::Code(1)
+    );
+    assert_eq!(
+        termination(None, Some(9), Some("KILL")),
+        Termination::Signal(9, "KILL")
+    );
+    assert_eq!(termination(None, None, None), Termination::Unknown(0));
+    assert_eq!(encoding_failure(true, 0xc2), "unexpected end of data");
+    assert_eq!(encoding_failure(false, 0xf4), "invalid continuation byte");
+    assert_eq!(encoding_failure(false, 0xf5), "invalid start byte");
+    assert_eq!(diagnostic_quote(true, false), 34);
+    assert_eq!(diagnostic_quote(true, true), 39);
+    for (code, width) in [(255, 2), (256, 4), (65535, 4), (65536, 8)] {
+        assert_eq!(escape_width(code), width);
+    }
+}
