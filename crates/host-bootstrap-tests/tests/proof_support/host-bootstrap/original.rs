@@ -77,6 +77,66 @@ fn original_sdk_requires_exact_shape_and_selected_compiler() {
     assert!(!valid(true, 4, tc, cargo, rustc, None));
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn original_stream_rejects_bad_paths_and_duplicates_before_reading() {
+    use chrono_host_bootstrap::original::original_stream;
+    for path in [
+        ".chrono-harness/state/../other",
+        ".chrono-harness/state//stdout",
+        ".chrono-harness/cache/stdout",
+        ".chrono-harness/state/",
+    ] {
+        assert_eq!(
+            original_stream(
+                path,
+                "hash",
+                0,
+                |_| panic!("reserved an invalid path"),
+                |_| panic!("read an invalid path")
+            ),
+            Err(format!("invalid original producer input path: {path}"))
+        );
+    }
+    let path = ".chrono-harness/state/0.stdout";
+    assert_eq!(
+        original_stream(path, "hash", 0, |_| false, |_| panic!("duplicate read")),
+        Err("duplicate original producer process stream".into())
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn original_stream_preserves_failures_and_checks_both_identity_fields() {
+    use chrono_host_bootstrap::original::original_stream;
+    let path = ".chrono-harness/state/记录/0.stderr";
+    let check = |observed| {
+        let claimed = std::cell::Cell::new(false);
+        original_stream(
+            path,
+            "hash",
+            0,
+            |name| {
+                assert_eq!(name, path);
+                !claimed.replace(true)
+            },
+            |name| {
+                assert!(claimed.get());
+                assert_eq!(name, path);
+                observed
+            },
+        )
+    };
+    assert_eq!(check(Ok(("hash".into(), 0))), Ok(()));
+    assert_eq!(check(Err("I/O".into())), Err("I/O".into()));
+    for observation in [("other", 0), ("hash", 1)] {
+        assert_eq!(
+            check(Ok((observation.0.into(), observation.1))),
+            Err("original producer process stream differs".into())
+        );
+    }
+}
+
 verus! {
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn only_the_declared_argument_uses_the_current_attempt_output() {

@@ -1,16 +1,71 @@
 //! 原始构建报告的候选校验器；只读取 producer 声明和原字节，不启动其工具或选择可写环境。
 #[cfg(verus_keep_ghost)]
-use super::{artifact_identity::equal_text, same_name_list, text_list_equal};
+use super::{artifact_identity::equal_text, bad_path_byte, host_path, same_name_list, stream_matches, text_list_equal};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::artifact_identity::equal_text;
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_bindings::text_list_equal;
+use crate::verified_bindings::{host_path, stream_matches, text_list_equal};
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 verus! {
+pub open spec fn declared_input(bytes: Seq<u8>, prefix: Seq<u8>) -> bool {
+    bytes.len() > 0 && prefix.len() <= bytes.len()
+        && (forall|i: int| 0 <= i < prefix.len() ==> bytes[i] == prefix[i])
+        && forall|i: int| 0 <= i < bytes.len() ==> !bad_path_byte(bytes, i)
+}
+
+fn declared(path: &str, prefix: &[u8]) -> (out: Result<(), String>)
+    ensures
+        out.is_ok() == declared_input(path.spec_bytes(), prefix@),
+        out.is_err() ==> out.unwrap_err()@ == "invalid original producer input path: "@ + path@,
+{
+    if !host_path(path.as_bytes(), prefix) {
+        let mut message = "invalid original producer input path: ".to_string();
+        message.push_str(path);
+        return Err(message);
+    }
+    Ok(())
+}
+
+/// Reject aliases before reading. The caller owns the set of paths, source bytes and hashing.
+pub fn original_stream<'a, C, R>(
+    path: &'a str, expected_digest: &str, expected_size: u64, claim: C, read: R,
+) -> (out: Result<(), String>)
+    where C: FnOnce(&'a str) -> bool, R: FnOnce(&'a str) -> Result<(String, u64), String>
+    requires claim.requires((path,)), read.requires((path,)),
+    ensures
+        if !declared_input(path.spec_bytes(), ".chrono-harness/state/".spec_bytes()) {
+            out.is_err() && out.unwrap_err()@ == "invalid original producer input path: "@ + path@
+        } else {
+            (claim.ensures((path,), false) && out.is_err()
+                && out.unwrap_err()@ == "duplicate original producer process stream"@)
+            || (claim.ensures((path,), true)
+                && exists|observed: Result<(String, u64), String>|
+                    #[trigger] read.ensures((path,), observed) && match observed {
+                        Err(message) => out == Err(message),
+                        Ok((digest, size)) =>
+                            if digest@ == expected_digest@ && size == expected_size {
+                                out == Ok(())
+                            } else {
+                                out.is_err() && out.unwrap_err()@ == "original producer process stream differs"@
+                            },
+                    })
+        },
+{
+    declared(path, ".chrono-harness/state/".as_bytes())?;
+    if !claim(path) {
+        return Err("duplicate original producer process stream".to_string());
+    }
+    let (digest, size) = read(path)?;
+    if !stream_matches(digest.as_str(), expected_digest, size, expected_size) {
+        return Err("original producer process stream differs".to_string());
+    }
+    Ok(())
+}
+
 pub fn recorded_value(actual: Option<&str>, expected: &str) -> (matches: bool)
     ensures matches == match actual { Some(text) => text@ == expected@, None => false },
 {
@@ -104,14 +159,6 @@ pub struct Producer {
     declarations: Declarations,
     registrations: BTreeMap<String, String>,
     methods: BTreeMap<String, Method>,
-}
-
-#[cfg(not(verus_keep_ghost))]
-fn declared(path: &str, prefix: &[u8]) -> Result<(), String> {
-    if !policy::host_path(path.as_bytes(), prefix) {
-        return Err(format!("invalid original producer input path: {path}"));
-    }
-    Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -354,19 +401,16 @@ impl Producer {
                 ));
             }
             for descriptor in [&row.stdout, &row.stderr] {
-                declared(&descriptor.path, b".chrono-harness/state/")?;
-                if !paths.insert(&descriptor.path) {
-                    return Err("duplicate original producer process stream".into());
-                }
-                let bytes = stream(&descriptor.path)?;
-                if !policy::stream_matches(
-                    &sha256(&bytes),
+                original_stream(
+                    &descriptor.path,
                     &descriptor.sha256,
-                    bytes.len() as u64,
                     descriptor.size,
-                ) {
-                    return Err("original producer process stream differs".into());
-                }
+                    |path| paths.insert(path),
+                    |path| {
+                        let bytes = stream(path)?;
+                        Ok((sha256(&bytes), bytes.len() as u64))
+                    },
+                )?;
             }
         }
         Ok(report)
