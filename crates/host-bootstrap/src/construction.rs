@@ -527,7 +527,7 @@ fn configured(
 }
 
 #[cfg(not(verus_keep_ghost))]
-struct NativeSteps<F>(F);
+pub(crate) struct NativeSteps<F>(pub(crate) F);
 
 #[cfg(not(verus_keep_ghost))]
 impl<E, F: FnMut(usize) -> Result<(), E>> ConstructionSteps<E> for NativeSteps<F> {
