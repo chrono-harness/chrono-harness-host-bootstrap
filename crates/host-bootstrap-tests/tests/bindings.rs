@@ -328,3 +328,61 @@ fn git_diagnostics_distinguish_status_signals_and_encoding_failures() {
         assert_eq!(escape_width(code), width);
     }
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn profile_rejects_missing_ambiguous_or_unconfigured_operations_before_launch() {
+    use chrono_host_bootstrap::profile::*;
+    assert!(
+        method_for::<u8>("build", None)
+            .unwrap_err()
+            .contains("unknown")
+    );
+    assert!(
+        method_for::<u8>("build", Some(vec![]))
+            .unwrap_err()
+            .contains("ambiguous")
+    );
+    assert!(method_for("build", Some(vec![1, 2])).is_err());
+    assert_eq!(method_for("build", Some(vec![7])), Ok(7));
+    assert!(tool_available("build", false, "cargo", || panic!()).is_ok());
+    assert!(tool_available("build", true, "cargo", || false).is_err());
+    assert!(tool_available("build", false, "other", || false).is_err());
+    assert_eq!(
+        report_required::<(), _>(false, false, false, || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        report_required(false, true, false, || Err("report")),
+        Err("report")
+    );
+    let ops = vec!["install".to_string()];
+    let repeats = vec!["install".to_string(); 2];
+    assert!(configuration("chrono-bootstrap/v1", true, true, false, &ops, &ops, &ops).is_ok());
+    assert!(
+        configuration(
+            "chrono-bootstrap/v1",
+            true,
+            true,
+            false,
+            &repeats,
+            &ops,
+            &ops
+        )
+        .is_err()
+    );
+    assert!(
+        configuration(
+            "chrono-bootstrap/v1",
+            true,
+            true,
+            false,
+            &ops,
+            &ops,
+            &vec![]
+        )
+        .is_err()
+    );
+    assert!(unique_installations(&repeats).is_err());
+    assert!(participation("git-main-worktree", false).is_err());
+}
