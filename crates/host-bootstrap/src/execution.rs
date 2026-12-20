@@ -85,18 +85,17 @@ use std::{
     time::Instant,
 };
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Deserialize, Serialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
 pub struct Stream {
     pub path: String,
     pub sha256: String,
     pub size: u64,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Deserialize, Serialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
 pub struct Operation {
     pub operation: String,
     pub tool: String,
@@ -108,16 +107,16 @@ pub struct Operation {
     pub stdout: Stream,
     pub stderr: Stream,
     pub duration_seconds: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(verus_keep_ghost), serde(skip_serializing_if = "Option::is_none"))]
     pub reused_from: Option<StreamOrigin>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Deserialize, Serialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
 pub struct StreamOrigin {
     pub path: String,
     pub sha256: String,
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
