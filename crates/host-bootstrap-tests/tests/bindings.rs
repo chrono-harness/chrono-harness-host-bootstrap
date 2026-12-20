@@ -618,3 +618,185 @@ fn storage_rejection_precedes_flags_and_stops_at_the_first_conflict() {
         Ok(Ready(1, true))
     ));
 }
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn construction_stops_on_the_recorded_failure_before_later_operations() {
+    use chrono_host_bootstrap::construction::*;
+    struct Steps(Vec<usize>);
+    impl ConstructionSteps<u8> for Steps {
+        fn run(&mut self, i: usize) -> Result<(), u8> {
+            self.0.push(i);
+            match i {
+                0 => Ok(()),
+                1 => Err(24),
+                _ => panic!(),
+            }
+        }
+    }
+    let mut steps = Steps(vec![]);
+    assert_eq!(execute_ordered(0, &mut steps), Ok(()));
+    assert_eq!(execute_ordered(3, &mut steps), Err(24));
+    assert_eq!(steps.0, [0, 1]);
+    assert!(prerequisite_start(1).is_err());
+    assert_eq!(reuse_or_lookup::<_, u8, _>(Some(1), || panic!()), Err(1));
+    assert_eq!(reuse_or_lookup(None::<u8>, || 2), Ok(2));
+    assert!(matches!(step_source("rustc", false), Source::Unbound));
+    assert!(matches!(step_source("cargo", true), Source::Cargo));
+    assert!(matches!(step_source("rustc", true), Source::Rustc));
+    assert!(matches!(step_source("other", true), Source::Configured));
+    assert!(check_selected(false, || panic!()).is_err());
+    assert!(check_selected(true, || false).is_err());
+    assert!(check_selected(true, || true).is_ok());
+    assert_eq!(
+        configured_path::<u8, _, _, _>(None, || 1, |_| panic!()),
+        Err(1)
+    );
+}
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn publication_does_not_lose_an_earlier_build_or_completion_failure() {
+    use chrono_host_bootstrap::construction::*;
+    assert_eq!(
+        keep_installed(false, true, || 1, || panic!(), || panic!()),
+        Err(1)
+    );
+    assert_eq!(
+        keep_installed(true, true, || 1, || Err(2), || panic!()),
+        Err(2)
+    );
+    assert_eq!(
+        keep_installed(true, false, || 1, || panic!(), || panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        keep_installed(true, true, || 1, || Ok(()), || Ok(true)),
+        Ok(true)
+    );
+    assert_eq!(
+        protect_report(false, Some(4), |_| panic!(), || Err(3)),
+        Ok(())
+    );
+    assert_eq!(
+        protect_report(true, None::<u8>, |_| panic!(), || Err(3)),
+        Err(3)
+    );
+    assert_eq!(
+        protect_report(true, Some(4), |slot| Err(slot), || panic!()),
+        Err(4)
+    );
+    assert_eq!(
+        publish_selected(Some(2), true, |_| Err(8), |_| panic!()),
+        Err(8)
+    );
+    assert_eq!(
+        publish_selected(Some(2), true, |_| Ok(()), |slot| Err(slot)),
+        Err(2)
+    );
+    assert_eq!(completion_diagnostic(false, Ok(()), || panic!()), Ok(()));
+    assert_eq!(
+        completion_diagnostic(true, Ok(()), || Some("diag".into())),
+        Err("diag".into())
+    );
+    assert_eq!(
+        completion_diagnostic(false, Err("publish".into()), || Some("diag".into())),
+        Err("publish; diagnostic retention: diag".into())
+    );
+    let original = BuildFailure {
+        message: "build".into(),
+        exit_code: Some(48),
+    };
+    let failed = publication_failure(Some(&original), "report".into());
+    assert_eq!(failed.exit_code, Some(48));
+    assert_eq!(failed.message, "build; report");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn construction_effects_preserve_admission_and_stage_failures() {
+    use chrono_host_bootstrap::construction::*;
+    assert_eq!(report_parent(true, || Err::<u8, _>(1), || panic!()), Err(1));
+    assert_eq!(report_parent(false, || panic!(), || Ok::<_, u8>(4)), Ok(4));
+    assert_eq!(apply_if(Err(1), || panic!()), Err(1));
+    assert_eq!(apply_if(Ok(false), || panic!()), Ok::<_, u8>(()));
+    assert_eq!(apply_if(Ok(true), || Err(2)), Err(2));
+    assert_eq!(reuse_target(false, || panic!()), Ok::<_, u8>(false));
+    assert_eq!(reuse_target(true, || Err(8)), Err(8));
+    assert_eq!(
+        reuse_target(true, || Ok(("same".into(), "same".into()))),
+        Ok::<_, u8>(true)
+    );
+    assert_eq!(
+        reuse_target(true, || Ok(("old".into(), "new".into()))),
+        Ok::<_, u8>(false)
+    );
+    let mut slot = Some(7);
+    assert_eq!(
+        store_stage(&mut slot, Err::<u8, _>(3), |_| panic!()),
+        Err(3)
+    );
+    assert_eq!(slot, Some(7));
+    assert_eq!(store_stage(&mut slot, Ok(4), |x| Err(x)), Err(4));
+    assert_eq!(slot, Some(7));
+    assert_eq!(
+        store_stage(&mut slot, Ok(5), |x| Ok::<_, u8>(x + 1)),
+        Ok(())
+    );
+    assert_eq!(slot, Some(6));
+}
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn fixed_producer_rejects_ambiguous_methods_and_changed_executables() {
+    use chrono_host_bootstrap::original::*;
+    assert_eq!(
+        fixed_source(false, None),
+        Err("fixed original producer belongs to another host")
+    );
+    assert_eq!(
+        fixed_source(true, None),
+        Err("fixed original producer source is missing")
+    );
+    assert_eq!(
+        producer_method::<u8>("build", None),
+        Err("unknown original producer operation: build".into())
+    );
+    assert!(producer_method("build", Some(vec![1, 2])).is_err());
+    assert_eq!(producer_method("build", Some(vec![2])), Ok(2));
+    let hash = "a".repeat(64);
+    let h = hash.as_bytes();
+    assert!(producer_bindings(3, (true, true), h, h).is_err());
+    assert!(producer_bindings(2, (true, false), h, h).is_err());
+    assert!(producer_bindings(2, (true, true), &h[..63], h).is_err());
+    assert!(producer_bindings(2, (true, true), h, h).is_ok());
+    let tool = policy::Executable {
+        path: "/bound".into(),
+        sha256: hash.clone(),
+        version: "1".into(),
+    };
+    assert!(producer_executable(Some(&tool), "wrong", || panic!()).is_err());
+    assert_eq!(
+        producer_executable(Some(&tool), &hash, || panic!()),
+        Ok("/bound".into())
+    );
+    assert_eq!(
+        producer_executable(None, &hash, || Err("missing".into())),
+        Err("missing".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn original_header_source_and_registered_bytes_are_all_required() {
+    use chrono_host_bootstrap::original::admit_original;
+    assert_eq!(
+        admit_original(false, false, false, false, false),
+        Err("original producer header differs")
+    );
+    assert_eq!(
+        admit_original(true, false, false, false, false),
+        Err("original producer source is missing")
+    );
+    assert!(admit_original(true, true, false, true, true).is_err());
+    assert!(admit_original(true, true, true, false, true).is_err());
+    assert!(admit_original(true, true, true, true, false).is_err());
+    assert_eq!(admit_original(true, true, true, true, true), Ok(()));
+}

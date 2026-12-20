@@ -13,6 +13,230 @@ use super::{
 use crate::verified_bindings::{all_successful, artifact_identity::equal_text, text_list_equal};
 
 verus! {
+pub fn reuse_target<E,F:FnOnce()->Result<(String,String),E>>(exists:bool,observe:F) -> (out:Result<bool,E>)
+    requires observe.requires(()),
+    ensures if !exists {out==Ok(false)} else {match out {
+        Err(e)=>observe.ensures((),Err::<(String,String),E>(e)),
+        Ok(keep)=>exists|ids:(String,String)| #[trigger] observe.ensures((),Ok::<(String,String),E>(ids))
+            && keep==(ids.0@==ids.1@),
+    }},
+{
+    if !exists {return Ok(false);}
+    let ids=observe()?;
+    assert(observe.ensures((),Ok::<(String,String),E>(ids)));
+    Ok(equal_text(ids.0.as_str(),ids.1.as_str()))
+}
+
+/// Conditional filesystem effects never consume a failed admission.
+pub fn apply_if<E,F:FnOnce()->Result<(),E>>(needed:Result<bool,E>,effect:F) -> (out:Result<(),E>)
+    requires effect.requires(()),
+    ensures match needed {Err(e)=>out==Err(e),Ok(false)=>out==Ok(()),Ok(true)=>effect.ensures((),out)},
+{
+    if needed? {effect()} else {Ok(())}
+}
+
+pub fn report_parent<T,E,F:FnOnce()->Result<T,E>,G:FnOnce()->Result<T,E>>(
+    declared:bool,configured:F,state:G) -> (out:Result<T,E>)
+    requires configured.requires(()),state.requires(()),
+    ensures if declared {configured.ensures((),out)} else {state.ensures((),out)},
+{
+    if declared {configured()} else {state()}
+}
+
+pub fn store_stage<T,U,E,F:FnOnce(T)->Result<U,E>>(slot:&mut Option<U>,stage:Result<T,E>,encode:F)
+    -> (out:Result<(),E>)
+    requires forall|value:T| encode.requires((value,)),
+    ensures out.is_err() ==> *final(slot)==*old(slot),
+        match stage {
+            Err(e)=>out==Err(e),
+            Ok(value)=>match out {
+                Err(e)=>encode.ensures((value,),Err::<U,E>(e)),
+                Ok(())=>final(slot).is_some() && encode.ensures((value,),Ok::<U,E>(final(slot)->Some_0)),
+            },
+        },
+{
+    let encoded=encode(stage?)?;
+    *slot=Some(encoded);
+    Ok(())
+}
+
+
+pub fn keep_installed<E,F,C,S>(file:bool,owner:bool,missing:F,check:C,same:S) -> (out:Result<bool,E>)
+    where F:FnOnce()->E,C:FnOnce()->Result<(),E>,S:FnOnce()->Result<bool,E>,
+    requires missing.requires(()),check.requires(()),same.requires(()),
+    ensures if !file {out.is_err() && missing.ensures((),out->Err_0)}
+        else if !owner {out==Ok(false)}
+        else { (out.is_err() && check.ensures((),Err::<(),E>(out->Err_0)))
+            || (check.ensures((),Ok::<(),E>(())) && same.ensures((),out)) },
+{
+    if !file {return Err(missing());}
+    if !owner {return Ok(false);}
+    check()?;
+    same()
+}
+
+pub fn completion_diagnostic<F:FnOnce()->Option<String>>(
+    failed:bool,completion:Result<(),String>,diagnose:F) -> (out:Result<(),String>)
+    requires diagnose.requires(()),
+    ensures if !failed && completion.is_ok() {out==Ok(())}
+        else if completion.is_ok() {match out {
+            Ok(())=>diagnose.ensures((),None::<String>),
+            Err(e)=>diagnose.ensures((),Some(e)),
+        }}
+        else {out.is_err() && (
+            (diagnose.ensures((),None::<String>) && out==completion)
+            || exists|secondary:String| #[trigger] diagnose.ensures((),Some(secondary)) &&
+                out->Err_0@==completion->Err_0@+"; diagnostic retention: "@+secondary@
+        )},
+{
+    if !failed && completion.is_ok() { return Ok(()); }
+    let Some(secondary)=diagnose() else {return completion;};
+    assert(diagnose.ensures((),Some(secondary)));
+    if let Err(mut primary)=completion {
+        primary.push_str("; diagnostic retention: ");
+        primary.push_str(secondary.as_str());
+        return Err(primary);
+    }
+    Err(secondary)
+}
+
+pub fn publish_selected<T:Copy,E,W:FnOnce(T)->Result<(),E>,S:FnOnce(T)->Result<(),E>>(
+    slot:Option<T>,adopted:bool,write:W,settle:S) -> (out:Result<(),E>)
+    requires forall|t:T| write.requires((t,)),forall|t:T| settle.requires((t,)),
+    ensures match slot {
+        None=>out==Ok(()),
+        Some(t)=>(out.is_err() && write.ensures((t,),out)) ||
+            (write.ensures((t,),Ok::<(),E>(())) && (if adopted { settle.ensures((t,),out) } else {out==Ok(())})),
+    },
+{
+    if let Some(t)=slot {
+        write(t)?;
+        if adopted {return settle(t);}
+    }
+    Ok(())
+}
+
+pub fn protect_report<T:Copy,E,R,D>(adopted:bool,slot:Option<T>,reference:R,dependencies:D)
+    -> (out:Result<(),E>)
+    where R:FnOnce(T)->Result<(),E>, D:FnOnce()->Result<(),E>,
+    requires forall|t:T| reference.requires((t,)),dependencies.requires(()),
+    ensures if !adopted {out==Ok(())} else {match slot {
+        Some(t)=>reference.ensures((t,),out), None=>dependencies.ensures((),out),
+    }},
+{
+    if !adopted {return Ok(());}
+    match slot {Some(t)=>reference(t),None=>dependencies()}
+}
+
+pub fn publication_failure(failure:Option<&BuildFailure>,explanation:String) -> (out:BuildFailure)
+    ensures match failure {
+        Some(original)=>out.exit_code==original.exit_code && out.message@==original.message@+"; "@+explanation@,
+        None=>out.exit_code.is_none() && out.message==explanation,
+    },
+{
+    match failure {
+        Some(original)=>{
+            let mut message=original.message.clone();
+            message.push_str("; ");
+            message.push_str(explanation.as_str());
+            BuildFailure{exit_code:original.exit_code,message}
+        },
+        None=>BuildFailure{exit_code:None,message:explanation},
+    }
+}
+
+pub trait ConstructionSteps<E> {
+    spec fn trace(&self) -> Seq<(usize,Result<(),E>)>;
+    fn run(&mut self,index:usize) -> (result:Result<(),E>)
+        ensures final(self).trace()==old(self).trace().push((index,result));
+}
+
+pub open spec fn completed_prefix<E>(before:Seq<(usize,Result<(),E>)>,trace:Seq<(usize,Result<(),E>)>,n:int) -> bool {
+    &&& 0<=n && before.len()+n<=trace.len() && trace.take(before.len() as int)==before
+    &&& forall|i:int| 0<=i<n ==> (#[trigger] trace[before.len()+i]).0==i &&
+        trace[before.len()+i].1.is_ok()
+}
+
+/// Only the failing operation can terminate a nonempty execution prefix early.
+pub fn execute_ordered<E,T:ConstructionSteps<E>>(count:usize,steps:&mut T) -> (out:Result<(),E>)
+    ensures ({
+        let before=old(steps).trace();
+        let trace=final(steps).trace();
+        let n=trace.len()-before.len();
+        if out.is_ok() { n==count && completed_prefix(before,trace,n) }
+        else { 0<n<=count && completed_prefix(before,trace,n-1) && trace.last().0==n-1 && trace.last().1==out }
+    }),
+{
+    let ghost before=steps.trace();
+    assert(before.take(before.len() as int) =~= before);
+    let mut i=0;
+    while i<count
+        invariant i<=count, before==old(steps).trace(), steps.trace().len()==before.len()+i,
+            completed_prefix(before,steps.trace(),i as int),
+        decreases count-i,
+    {
+        let ghost prior=steps.trace();
+        let result=steps.run(i);
+        assert(steps.trace()==prior.push((i,result)));
+        assert(steps.trace().take(before.len() as int) =~= prior.take(before.len() as int));
+        assert(completed_prefix(before,steps.trace(),i as int));
+        assert(steps.trace().last()==(i,result));
+        if let Err(error)=result {
+            assert(steps.trace().last().1==Err::<(),E>(error));
+            return Err(error);
+        }
+        i+=1;
+    }
+    Ok(())
+}
+
+pub enum Source { Cargo,Rustc,Configured,Unbound }
+
+pub fn reuse_or_lookup<T,M,F:FnOnce()->M>(original:Option<T>,lookup:F) -> (action:Result<M,T>)
+    requires lookup.requires(()),
+    ensures match original {
+        Some(row)=>action==Err(row),
+        None=>action.is_ok() && lookup.ensures((),action->Ok_0),
+    },
+{
+    match original {Some(row)=>Err(row),None=>Ok(lookup())}
+}
+
+pub fn step_source(tool:&str,bound:bool) -> (action:Source)
+    ensures action==if !bound { Source::Unbound } else if tool@=="cargo"@ { Source::Cargo }
+            else if tool@=="rustc"@ { Source::Rustc } else { Source::Configured },
+{
+    if !bound {return Source::Unbound;}
+    if equal_text(tool,"cargo"){Source::Cargo}
+    else if equal_text(tool,"rustc"){Source::Rustc} else {Source::Configured}
+}
+
+pub fn check_selected<F:FnOnce()->bool>(cargo:bool,rustc:F) -> (out:Result<(),&'static str>)
+    requires rustc.requires(()),
+    ensures out.is_ok() ==> cargo && rustc.ensures((),true),
+        out.is_err() ==> (!cargo || rustc.ensures((),false)) && out->Err_0@=="bound executable changed during bootstrap"@,
+{
+    if !cargo || !rustc() {Err("bound executable changed during bootstrap")} else {Ok(())}
+}
+
+pub fn prerequisite_start(count:usize) -> (out:Result<(),&'static str>)
+    ensures out==if count==0 { Ok(()) } else { Err("bootstrap prerequisites already started") },
+{
+    if count==0 {Ok(())} else {Err("bootstrap prerequisites already started")}
+}
+
+pub fn configured_path<'a,T,E,F:FnOnce(&'a str)->Result<T,E>,M:FnOnce()->E>(program:Option<&'a str>,missing:M,resolve:F)
+    -> (out:Result<T,E>)
+    requires missing.requires(()), forall|name:&'a str| resolve.requires((name,)),
+    ensures match program {
+        Some(name)=>resolve.ensures((name,),out),
+        None=>out.is_err() && missing.ensures((),out->Err_0),
+    },
+{
+    match program {None=>Err(missing()),Some(name)=>resolve(name)}
+}
+
+
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct BuildFailure {
     pub message: String,
@@ -282,20 +506,35 @@ fn environment_text(environment: &Environment, key: &str) -> Result<Option<Strin
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 763aed84fe4a7ef198af4cb199dcba2a1cc67f7c46a05fee38ef2c62be11235b Read the configured program and native PATH and supply resolve_program to configured_path.
 fn configured(
     root: &Path,
     name: &str,
     tools: &BTreeMap<String, String>,
     environment: &Environment,
 ) -> Result<PathBuf, String> {
-    let program = tools
-        .get(name)
-        .ok_or_else(|| format!("missing configured bootstrap tool: {name}"))?;
-    let search = environment
-        .get(OsStr::new("PATH"))
-        .map(|value| value.to_str().ok_or("non UTF-8 PATH"))
-        .transpose()?;
-    resolve_program(root, program, search)
+    configured_path(
+        tools.get(name).map(String::as_str),
+        || format!("missing configured bootstrap tool: {name}"),
+        |program| {
+            let search = environment
+                .get(OsStr::new("PATH"))
+                .map(|value| value.to_str().ok_or("non UTF-8 PATH"))
+                .transpose()?;
+            resolve_program(root, program, search)
+        },
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct NativeSteps<F>(F);
+
+#[cfg(not(verus_keep_ghost))]
+impl<E, F: FnMut(usize) -> Result<(), E>> ConstructionSteps<E> for NativeSteps<F> {
+    // verus-boundary c5c2d2b7932cf6dda0a6397ab2402c9e55b88ef5e7bdc65ccec0441d06cd3176 Invoke one mutable native callback for the index selected by execute_ordered and return its unmodified result.
+    fn run(&mut self, index: usize) -> Result<(), E> {
+        (self.0)(index)
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -330,6 +569,7 @@ fn execute(
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Construction<'a> {
+    // verus-boundary f0f0b3134450cdb04ed6f38f11bd9c333644ab7ab97ebec1e2e6297aaf853909 Observe the host source, create the report directory chosen by report_parent and supply its native retention diagnostic to apply_if.
     pub fn begin(
         root: &'a Path,
         loaded: Loaded,
@@ -337,15 +577,18 @@ impl<'a> Construction<'a> {
     ) -> Result<Self, BuildFailure> {
         let host_root = root.to_str().ok_or("non UTF-8 host root")?.to_owned();
         let before = source::observe(root, inherited);
-        let parent = match &loaded.profile.report_path {
-            Some(_) => loaded
-                .profile
-                .report_destination(root)?
-                .parent()
-                .ok_or("missing bootstrap report parent")?
-                .to_owned(),
-            None => crate::files::checked_path(root, ".chrono-harness/state")?,
-        };
+        let parent = report_parent(
+            loaded.profile.report_path.is_some(),
+            || {
+                Ok(loaded
+                    .profile
+                    .report_destination(root)?
+                    .parent()
+                    .ok_or("missing bootstrap report parent")?
+                    .to_owned())
+            },
+            || crate::files::checked_path(root, ".chrono-harness/state"),
+        )?;
         fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
         let inputs = retention::scope(root)?;
         let (directory, publication) = inputs.create(
@@ -355,15 +598,15 @@ impl<'a> Construction<'a> {
             "check-original",
             json!({"publication":"started","completion":"not-established"}),
         )?;
-        if publication.is_some() {
+        apply_if(Ok(publication.is_some()), || {
             inputs.diagnostic(
                 directory
                     .strip_prefix(root)
                     .map_err(|e| e.to_string())?
                     .to_str()
                     .ok_or("non UTF-8 bootstrap directory")?,
-            )?;
-        }
+            )
+        })?;
         let report = Report {
             schema: "chrono-bootstrap-result/v1".into(),
             config: loaded.config,
@@ -398,36 +641,39 @@ impl<'a> Construction<'a> {
         })
     }
 
+    // verus-boundary 21749a1a4378736c3c81fa32fb47b9be708a9817af1e2194584e04a203173d5c Adapt configured tool paths and process streams to prerequisite_start and execute_ordered.
     pub fn prerequisites(
         &mut self,
         stdout: &mut (impl Write + Send),
         stderr: &mut (impl Write + Send),
     ) -> Result<(), BuildFailure> {
-        if !self.report.operations.is_empty() {
-            return Err("bootstrap prerequisites already started".into());
-        }
-        for name in &self.profile.prerequisites {
-            let method = &self.operations[name];
-            let executable = configured(
-                self.root,
-                &method.tool,
-                &self.profile.tools,
-                &self.inherited,
-            )?;
-            execute(
-                self.root,
-                &self.directory,
-                &mut self.report,
-                method,
-                &executable,
-                &self.inherited,
-                stdout,
-                stderr,
-            )?;
-        }
-        Ok(())
+        prerequisite_start(self.report.operations.len())?;
+        execute_ordered(
+            self.profile.prerequisites.len(),
+            &mut NativeSteps(|index: usize| {
+                let name = &self.profile.prerequisites[index];
+                let method = &self.operations[name];
+                let executable = configured(
+                    self.root,
+                    &method.tool,
+                    &self.profile.tools,
+                    &self.inherited,
+                )?;
+                execute(
+                    self.root,
+                    &self.directory,
+                    &mut self.report,
+                    method,
+                    &executable,
+                    &self.inherited,
+                    stdout,
+                    stderr,
+                )
+            }),
+        )
     }
 
+    // verus-boundary b2e16469c939bf5e3cbccf73fe0cdc5ce3fe8497961d4ed92e5964ee48d98b05 Feed prerequisite records to take_prepared and mkdir to execute_ordered, then activate the SDK and transcribe its native environment and bindings.
     pub fn select(&mut self) -> Result<(), BuildFailure> {
         let names = self
             .report
@@ -447,9 +693,13 @@ impl<'a> Construction<'a> {
             &codes,
             &mut self.prepared,
         )?;
-        for directory in &prepared.host_directories {
-            fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-        }
+        execute_ordered(
+            prepared.host_directories.len(),
+            &mut NativeSteps(|index: usize| {
+                fs::create_dir_all(&prepared.host_directories[index])
+                    .map_err(|error| error.to_string())
+            }),
+        )?;
         let selected = prepared.activate(self.root, Some(&self.declarations))?;
         self.report
             .versions
@@ -487,6 +737,7 @@ impl<'a> Construction<'a> {
         Ok(())
     }
 
+    // verus-boundary 1411ea95521f46775f5dd409422e3048663a6d918ba18fcc28fd7e9fe44000ad Provide the empty native reuse table to operations_with_reuse for the direct build.
     pub fn operations(
         &mut self,
         stdout: &mut (impl Write + Send),
@@ -495,6 +746,7 @@ impl<'a> Construction<'a> {
         self.operations_with_reuse(&BTreeMap::new(), stdout, stderr)
     }
 
+    // verus-boundary 3ee67e68a7c709db58ffe74e011561fbd4b19e229ec8d1a4465cbf617aaf2d01 Obtain the owner reuse table and selected source for operations_with_reuse.
     pub fn operations_reusing_owner(
         &mut self,
         native: &crate::bindings::NativePlatform,
@@ -513,6 +765,7 @@ impl<'a> Construction<'a> {
         self.operations_with_reuse(&reuse.operations, stdout, stderr)
     }
 
+    // verus-boundary f75c7143dffd4e2e56dcd13c1b42261e4fbd801df4c4994856aab95dbe268ecc Adapt SDK bindings, retained operation records and process observations to execute_ordered, reuse_or_lookup, step_source and check_selected.
     fn operations_with_reuse(
         &mut self,
         reused: &BTreeMap<String, Operation>,
@@ -523,37 +776,43 @@ impl<'a> Construction<'a> {
             .selected
             .as_ref()
             .ok_or("bootstrap SDK has not been selected")?;
-        for name in &self.profile.operations {
-            if let Some(original) = reused.get(name) {
-                self.report.operations.push(original.clone());
-                continue;
-            }
-            let method = &self.operations[name];
-            let bindings = selected
-                .bindings
-                .as_ref()
-                .ok_or("bootstrap executable bindings missing")?;
-            let executable = match method.tool.as_str() {
-                "cargo" => PathBuf::from(&bindings.cargo.path),
-                "rustc" => PathBuf::from(&bindings.rustc.path),
-                _ => configured(
+        execute_ordered(
+            self.profile.operations.len(),
+            &mut NativeSteps(|index: usize| {
+                let name = &self.profile.operations[index];
+                let method = match reuse_or_lookup(reused.get(name), || &self.operations[name]) {
+                    Ok(method) => method,
+                    Err(row) => {
+                        self.report.operations.push(row.clone());
+                        return Ok(());
+                    }
+                };
+                let bindings = selected.bindings.as_ref();
+                let executable = match step_source(&method.tool, bindings.is_some()) {
+                    Source::Unbound => {
+                        return Err(BuildFailure::from("bootstrap executable bindings missing"));
+                    }
+                    Source::Cargo => PathBuf::from(&bindings.expect("bound Cargo").cargo.path),
+                    Source::Rustc => PathBuf::from(&bindings.expect("bound rustc").rustc.path),
+                    Source::Configured => configured(
+                        self.root,
+                        &method.tool,
+                        &self.profile.tools,
+                        &selected.environment,
+                    )?,
+                };
+                execute(
                     self.root,
-                    &method.tool,
-                    &self.profile.tools,
+                    &self.directory,
+                    &mut self.report,
+                    method,
+                    &executable,
                     &selected.environment,
-                )?,
-            };
-            execute(
-                self.root,
-                &self.directory,
-                &mut self.report,
-                method,
-                &executable,
-                &selected.environment,
-                stdout,
-                stderr,
-            )?;
-        }
+                    stdout,
+                    stderr,
+                )
+            }),
+        )?;
         let current = self.declarations.select(
             self.root,
             &resolve_program(
@@ -568,15 +827,15 @@ impl<'a> Construction<'a> {
             .bindings
             .as_ref()
             .ok_or("bootstrap executable bindings missing")?;
-        if !policy::selected_matches(&current.cargo, &original.cargo, false)
-            || !policy::selected_matches(&current.rustc, &original.rustc, false)
-        {
-            return Err("bound executable changed during bootstrap".into());
-        }
+        check_selected(
+            policy::selected_matches(&current.cargo, &original.cargo, false),
+            || policy::selected_matches(&current.rustc, &original.rustc, false),
+        )?;
         Ok(())
     }
 
     /// 调用方先执行现役所有者的安装判定，再传入实际采用的 source。
+    // verus-boundary 483963a95f52f17ef97c04a027aba062151d7b949acf64845ec3340ad5b82554 Pass owner admission, file identities and temporary file persistence to install_source, keep_installed, reuse_target and apply_if.
     pub fn install_tool(&mut self, source: &Path, destination: &str) -> Result<(), BuildFailure> {
         let target = path(self.root, destination, b".chrono-harness/bin/")?;
         let (source, owner) = install_source(
@@ -585,33 +844,36 @@ impl<'a> Construction<'a> {
             source,
             self.owner_source.as_deref(),
         );
-        if !source.is_file() {
-            return Err(format!("missing built tool: {}", source.display()).into());
-        }
-        if owner {
-            crate::owner::check_shared_install(
-                self.root,
-                &self.inherited,
-                &self.profile,
-                source,
-                &target,
-            )?;
-            if target.exists() && file_identity(source)?.0 == file_identity(&target)?.0 {
-                self.report.installed.push(Installed {
-                    path: destination.into(),
-                    sha256: file_identity(&target)?.0,
-                });
-                return Ok(());
-            }
-        }
-        let parent = target.parent().ok_or("missing install parent")?;
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        let temporary =
-            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-        fs::copy(source, temporary.path()).map_err(|error| error.to_string())?;
-        temporary
-            .persist(&target)
-            .map_err(|error| error.to_string())?;
+        let keep = keep_installed(
+            source.is_file(),
+            owner,
+            || format!("missing built tool: {}", source.display()),
+            || {
+                crate::owner::check_shared_install(
+                    self.root,
+                    &self.inherited,
+                    &self.profile,
+                    source,
+                    &target,
+                )
+            },
+            || {
+                reuse_target(target.exists(), || {
+                    Ok((file_identity(source)?.0, file_identity(&target)?.0))
+                })
+            },
+        );
+        apply_if(keep.map(|reused| !reused), || {
+            let parent = target.parent().ok_or("missing install parent")?;
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            let temporary =
+                tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+            fs::copy(source, temporary.path()).map_err(|error| error.to_string())?;
+            temporary
+                .persist(&target)
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })?;
         self.report.installed.push(Installed {
             path: destination.into(),
             sha256: file_identity(&target)?.0,
@@ -620,6 +882,7 @@ impl<'a> Construction<'a> {
     }
 
     /// 成功还须具备全部原操作、安装和 owner stage，调用方的 Ok 不能代替完成事实。
+    // verus-boundary 86f0cc0435ae9e1cbdbd1293b94bb7a61abc11dadb01c9048f07014494b91fc7 Relativize the native path and pass the owner stage and its JSON encoder to store_stage.
     pub fn stage_owner(&mut self, previous: &crate::owner::Binding) -> Result<(), BuildFailure> {
         let report_directory = self
             .directory
@@ -633,12 +896,14 @@ impl<'a> Construction<'a> {
             &self.profile,
             previous,
             report_directory,
-        )?;
-        self.report.owner_stage =
-            Some(serde_json::to_value(stage).map_err(|error| error.to_string())?);
+        );
+        store_stage(&mut self.report.owner_stage, stage, |value| {
+            serde_json::to_value(value).map_err(|error| error.to_string())
+        })?;
         Ok(())
     }
 
+    // verus-boundary cdcbb12d973f0065ea34bbf95ae88f4caecc14ac4cb568d69e9dc38f39f1133c Serialize the observed report and stream paths and supply retention and synced file IO to protect_report, completion_diagnostic and publish_selected, preserving publication_failure.
     pub fn finish(mut self, outcome: Result<(), BuildFailure>) -> Result<Published, BuildFailure> {
         let mut expected = self.profile.prerequisites.clone();
         expected.extend(self.profile.operations.iter().cloned());
@@ -726,60 +991,47 @@ impl<'a> Construction<'a> {
                 .collect();
             // Protect both generations and all explicitly reused originals before
             // releasing the producer or replacing the selected report bytes.
-            if adopted {
-                if let Some(slot) = slot {
-                    self.inputs.reference(slot, directory, &dependencies)?;
-                } else {
-                    self.inputs.dependencies(directory, &dependencies)?;
-                }
-            }
+            protect_report(
+                adopted,
+                slot,
+                |slot| self.inputs.reference(slot, directory, &dependencies),
+                || self.inputs.dependencies(directory, &dependencies),
+            )?;
             if let Some(publication) = self.publication.take() {
                 let completion = publication
                     .complete(json!({"status":self.report.status,"error":self.report.error}));
-                let diagnostic = if outcome.is_err() || completion.is_err() {
-                    self.inputs.diagnostic(directory)
-                } else {
+                completion_diagnostic(outcome.is_err(), completion, || {
+                    self.inputs.diagnostic(directory).err()
+                })?;
+            }
+            publish_selected(
+                slot,
+                adopted,
+                |_| {
+                    let mut selected = OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .write(true)
+                        .open(self.profile.report_destination(self.root)?)
+                        .map_err(|error| error.to_string())?;
+                    selected
+                        .write_all(&raw)
+                        .and_then(|_| selected.write_all(b"\n"))
+                        .and_then(|_| selected.sync_all())
+                        .map_err(|error| error.to_string())?;
                     Ok(())
-                };
-                match (completion, diagnostic) {
-                    (Err(primary), Err(secondary)) => {
-                        return Err(format!("{primary}; diagnostic retention: {secondary}"));
-                    }
-                    (Err(error), _) | (_, Err(error)) => return Err(error),
-                    _ => (),
-                }
-            }
-            if let Some(slot) = slot {
-                let mut selected = OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(self.profile.report_destination(self.root)?)
-                    .map_err(|error| error.to_string())?;
-                selected
-                    .write_all(&raw)
-                    .and_then(|_| selected.write_all(b"\n"))
-                    .and_then(|_| selected.sync_all())
-                    .map_err(|error| error.to_string())?;
-                if adopted {
-                    self.inputs.settle(slot, directory)?;
-                }
-            }
-            Ok(())
+                },
+                |slot| self.inputs.settle(slot, directory),
+            )
         })();
         if let Err(error) = publish {
-            return Err(BuildFailure {
-                message: format!(
-                    "{}cannot publish bootstrap report {}: {error}",
-                    outcome
-                        .as_ref()
-                        .err()
-                        .map(|error| format!("{}; ", error.message))
-                        .unwrap_or_default(),
+            return Err(publication_failure(
+                outcome.as_ref().err(),
+                format!(
+                    "cannot publish bootstrap report {}: {error}",
                     original.display()
                 ),
-                exit_code: outcome.as_ref().err().and_then(|error| error.exit_code),
-            });
+            ));
         }
         Ok(Published {
             original,
