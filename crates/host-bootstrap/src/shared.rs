@@ -50,6 +50,59 @@ pub fn declared_profiles(selected: &Vec<String>, available: &Vec<String>) -> (va
     !selected.is_empty() && valid_names(selected) && names_subset(selected, available)
 }
 
+
+pub fn observed_original<B, E>(input: Result<B, (bool, E)>) -> (result: Result<Option<B>, E>)
+    ensures result == match input {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err((true, _)) => Ok(None),
+        Err((false, e)) => Err(e),
+    },
+{
+    match input {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err((true, _)) => Ok(None),
+        Err((false, e)) => Err(e),
+    }
+}
+
+pub fn retain_original<E, F: FnOnce() -> Result<(), E>>(
+    existing: Result<Option<&[u8]>, E>, expected: &[u8], create: F,
+) -> (result: Result<bool, E>)
+    requires create.requires(()),
+    ensures match existing {
+        Err(error) => result == Err(error),
+        Ok(Some(bytes)) => result == Ok(bytes@ == expected@),
+        Ok(None) => match result {
+            Ok(kept) => kept && create.ensures((), Ok::<(), E>(())),
+            Err(error) => create.ensures((), Err::<(), E>(error)),
+        },
+    },
+{
+    let missing = matches!(&existing, Ok(None));
+    let accepted = original_matches(existing, expected)?;
+    if missing { create()?; }
+    Ok(accepted)
+}
+
+pub enum Checkout<T> { Linked, Unclean(T, Ghost<Option<bool>>, Ghost<bool>), Clean(T) }
+
+pub fn checkout<T, F: FnOnce() -> (T, Option<bool>, bool)>(primary: bool, observe: F)
+    -> (out: Checkout<T>)
+    requires primary ==> observe.requires(()),
+    ensures match out {
+        Checkout::Linked => !primary,
+        Checkout::Clean(value) => primary && observe.ensures((), (value, Some(false), false)),
+        Checkout::Unclean(value, dirty, error) => primary && (dirty@ != Some(false) || error@)
+            && observe.ensures((), (value, dirty@, error@)),
+    },
+{
+    if !primary { return Checkout::Linked; }
+    let (value, dirty, error) = observe();
+    if dirty != Some(false) || error {
+        Checkout::Unclean(value, Ghost(dirty), Ghost(error))
+    } else { Checkout::Clean(value) }
+}
+
 /// Only an absent or identical original can be published. Keep the original IO error.
 pub fn original_matches<E>(observed: Result<Option<&[u8]>, E>, bytes: &[u8])
     -> (allowed: Result<bool, E>)
@@ -185,12 +238,14 @@ struct Validated {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 124a6b5a0fcf136da0e3c9069de349f55dc9064f71972d1b828e93e6675c37bb Encode a native serde value as pretty JSON with the required terminal LF.
 fn encode(value: &impl Serialize) -> Result<Vec<u8>, String> {
     let mut bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
     Ok(bytes)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3549d42a47cf86fdecb63382bac84da2168dda434f130129f3c4dda3701eccba Create parent directories and write bytes through an exclusive OS file handle.
 fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::create_dir_all(path.parent().ok_or("missing startup parent")?)
         .map_err(|e| e.to_string())?;
@@ -202,32 +257,30 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 847c19b8b12640eb31ac20c664dfcb055058334026d0bb62a43b07fcc8eb90ce Map the filesystem NotFound observation for observed_original.
 fn existing_original(path: &Path) -> Result<Option<Vec<u8>>, std::io::Error> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    observed_original(
+        fs::read(path).map_err(|error| (error.kind() == std::io::ErrorKind::NotFound, error)),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2fbe4e85be67aabc30e84ad83c70aa39aa84e92c5186009f436c7866ce16132e Supply observed file bytes and the exclusive file writer to retain_original.
 fn retain(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let existing = existing_original(path);
-    let absent = matches!(&existing, Ok(None));
-    if !original_matches(
+    if !retain_original(
         existing
             .as_ref()
             .map(|value| value.as_deref())
             .map_err(ToString::to_string),
         bytes,
+        || write_new(path, bytes),
     )? {
         return Err("startup original differs".into());
-    }
-    if absent {
-        write_new(path, bytes)?;
     }
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e2e274c6a89444c97c7eda74d2cb7c77e583d3a6f86cb71fd7ae65a2f70c4a29 Write, chmod and persist a tempfile on the destination filesystem.
 pub(crate) fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     let parent = path.parent().ok_or("missing startup destination parent")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -244,18 +297,21 @@ pub(crate) fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e61587603970e50bee6c924cf0bf9495f275d671e98bd2bc462bc11f1353b8ca Read .git metadata and supply native SourceObservation to checkout.
 fn source(root: &Path, environment: &Environment) -> Result<SourceObservation, String> {
     let metadata = fs::symlink_metadata(root.join(".git")).map_err(|e| e.to_string())?;
-    if !metadata.is_dir() {
-        return Err("shared startup requires a primary checkout".into());
-    }
-    let observed = source::observe(root, environment);
-    if observed.dirty != Some(false) || observed.error.is_some() {
-        return Err(format!(
+    match checkout(metadata.is_dir(), || {
+        let observed = source::observe(root, environment);
+        let dirty = observed.dirty;
+        let error = observed.error.is_some();
+        (observed, dirty, error)
+    }) {
+        Checkout::Linked => Err("shared startup requires a primary checkout".into()),
+        Checkout::Unclean(observed, _, _) => Err(format!(
             "shared startup requires clean source: {observed:?}"
-        ));
+        )),
+        Checkout::Clean(observed) => Ok(observed),
     }
-    Ok(observed)
 }
 #[cfg(not(verus_keep_ghost))]
 fn streams(report: &Report) -> impl Iterator<Item = &crate::execution::Stream> {
@@ -265,6 +321,7 @@ fn streams(report: &Report) -> impl Iterator<Item = &crate::execution::Stream> {
         .flat_map(|row| [&row.stdout, &row.stderr])
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4c68e47db8141f86978cc3957933a80c21d59abe1ac712d7da35454cee43397c Encode the shared-startup provenance field and the digest of the original JSON bytes.
 fn imported(original: &[u8], binding: &str) -> Result<Vec<u8>, String> {
     let mut value: Value = decode(original)?;
     value["provenance"] =

@@ -9,6 +9,44 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+/// Registration treats a writer panic as a transport failure. The runner
+/// reports it as a write failure after waiting for the child.
+pub fn query_result<O, E, W>(wait: Result<O,E>, writer: Result<W,E>)
+    -> (result: Result<(O,W),E>)
+    ensures result == match (wait, writer) {
+        (_, Err(panic)) => Err(panic),
+        (Err(error), _) => Err(error),
+        (Ok(output), Ok(written)) => Ok((output, written)),
+    },
+{
+    let written = writer?;
+    Ok((wait?, written))
+}
+
+pub fn runner_result<O,E>(wait: Result<O,E>, writer: Result<Result<(),E>,E>)
+    -> (result: Result<(O,Result<(),E>),E>)
+    ensures result == match (wait, writer) {
+        (Err(error), _) => Err(error),
+        (Ok(output), Err(panic)) => Ok((output, Err(panic))),
+        (Ok(output), Ok(written)) => Ok((output, written)),
+    },
+{
+    let output = wait?;
+    match writer {
+        Err(error) => Ok((output, Err(error))),
+        Ok(written) => Ok((output, written)),
+    }
+}
+
+/// Select the channel before UTF-8 or JSON decoding. A failed status
+/// always keeps the diagnostic bytes, including an empty stderr.
+pub fn output_bytes(success: bool, stdout: Vec<u8>, stderr: Vec<u8>)
+    -> (result: Result<Vec<u8>,Vec<u8>>)
+    ensures result == if success { Ok(stdout) } else { Err(stderr) },
+{
+    if success { Ok(stdout) } else { Err(stderr) }
+}
+
 /// Replay and launch must agree about executable, argument order and side files.
 pub fn bound_arguments(executable: String, declared: &[String], output: &str)
     -> (argv: Vec<String>)
@@ -35,6 +73,17 @@ pub fn bound_arguments(executable: String, declared: &[String], output: &str)
         i += 1;
     }
     argv
+}
+
+/// Never forward a failed write. A completed first write must preserve the
+/// second writer's result, including a flush failure.
+pub fn write_pair<E, F: FnOnce() -> Result<(), E>>(first: Result<(), E>, second: F)
+    -> (result: Result<(), E>)
+    requires first.is_ok() ==> second.requires(()),
+    ensures match first { Err(e) => result == Err(e), Ok(()) => second.ensures((), result) },
+{
+    first?;
+    second()
 }
 
 /// Both reader threads have already joined. Keep the original wait error first,
@@ -126,19 +175,21 @@ struct Tee<F: Write> {
 }
 #[cfg(not(verus_keep_ghost))]
 impl<F: Write> Write for Tee<F> {
+    // verus-boundary 45088e4a6222ee611d54deb03cb0213b6445d4e7453d2e8d4ddace6213e409ba Supply native file, forwarding and flush calls to write_pair.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.file.write_all(bytes)?;
-        self.forward.write_all(bytes)?;
-        self.forward.flush()?;
+        write_pair(self.file.write_all(bytes), || {
+            write_pair(self.forward.write_all(bytes), || self.forward.flush())
+        })?;
         Ok(bytes.len())
     }
+    // verus-boundary 32dbdad100694e80c5a2175505baf69136cf8d59939a7fa60f8e79dd699aaf0e Supply both native flush calls to write_pair.
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        self.forward.flush()
+        write_pair(self.file.flush(), || self.forward.flush())
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 061d645285467ab0193663dab08ed91a7f995a67a34f5f27c7a7c07634cb781e Create the native file and report the copy_hashed digest, size and relative OS path.
 fn stream(
     root: &Path,
     path: &Path,
@@ -165,6 +216,7 @@ fn stream(
 
 /// Bind a declared side file to the same attempt and operation as its stdout.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8ed75bc46dedac37f15e1f10aaaefa7d8297668ae827fcf4575ae2bb3c613587 Convert the output path for relative_path and bound_arguments.
 pub(crate) fn operation_argv(
     executable: String,
     method: &Method,

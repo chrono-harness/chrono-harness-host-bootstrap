@@ -1,6 +1,6 @@
 //! 工具绑定的 JSON 和原生 IO 适配；身份与选择判断复用同源证明内核。
 #[cfg(not(verus_keep_ghost))]
-use crate::codec::json;
+use crate::codec::{json, typed};
 #[cfg(not(verus_keep_ghost))]
 use crate::files::{file_identity, resolve_program};
 #[cfg(not(verus_keep_ghost))]
@@ -8,14 +8,12 @@ use crate::verified_bindings::{self as policy, ConfiguredAction, DeclarationSour
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
-use serde_json::Value;
-#[cfg(not(verus_keep_ghost))]
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 #[cfg(not(verus_keep_ghost))]
@@ -24,6 +22,7 @@ pub type Environment = BTreeMap<OsString, OsString>;
 pub use policy::NativePlatform;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 42018b5df974838a46fa05a79ac5288d5513ee210cae620c3e1fedd93cd4a1e7 Convert OS and architecture constants with native_platform_names and own the platform strings.
 pub fn native_platform() -> Result<NativePlatform, String> {
     let (system, machine) = native_platform_names(std::env::consts::OS, std::env::consts::ARCH)
         .map_err(|system| format!("unsupported bootstrap platform: {system}"))?;
@@ -56,11 +55,6 @@ pub struct Tools<T> {
 pub struct Declarations {
     pub tools: Tools<Binding>,
     registry: bool,
-}
-
-#[cfg(not(verus_keep_ghost))]
-fn typed<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
-    serde_json::from_value(value.clone()).map_err(|error| error.to_string())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -240,15 +234,15 @@ impl Declarations {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 51978b01a372302566f49542a8159319de519d0c8b313635a80f574891a9d572 Read symlink_metadata and format the diagnostic for physical.
 fn physical_file(path: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !metadata.file_type().is_file() {
-        return Err(format!(
+    crate::files::physical((), metadata.file_type().is_file()).ok_or_else(|| {
+        format!(
             "bound executable is not a physical regular file: {}",
             path.display()
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -272,16 +266,10 @@ fn executable(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn command(
-    root: &Path,
-    program: &Path,
-    args: &[&str],
-    environment: &Environment,
-) -> Result<Command, String> {
-    crate::descriptors::command(root, program, args, environment)
-}
+pub(crate) use crate::descriptors::command;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary bab3082e9b1cca1b1060b304072a396dcdbc94e9f8a364cfd4f6e80ef71cf639 Capture the command's OS exit status and byte streams.
 pub(crate) fn capture(
     root: &Path,
     program: &Path,
@@ -294,15 +282,18 @@ pub(crate) fn capture(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 71929f9b90baa26741d0d2fc86e20bbd8a49edb4dedc0f7cca42f08ec05c0b5e Convert the selected output_bytes channel from OS bytes to a UTF-8 value or a status diagnostic.
 pub(crate) fn output_text(output: Output, name: &str) -> Result<String, String> {
-    if !output.status.success() {
-        return Err(format!(
-            "{name} failed: {}; stderr: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    String::from_utf8(output.stdout)
+    let stdout =
+        crate::execution::output_bytes(output.status.success(), output.stdout, output.stderr)
+            .map_err(|stderr| {
+                format!(
+                    "{name} failed: {}; stderr: {}",
+                    output.status,
+                    String::from_utf8_lossy(&stderr)
+                )
+            })?;
+    String::from_utf8(stdout)
         .map(|text| text.trim().to_owned())
         .map_err(|error| error.to_string())
 }

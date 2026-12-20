@@ -4,7 +4,55 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::artifact_identity::equal_text;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_bindings::artifact_identity::equal_text;
+
 verus! {
+pub fn guarded_input(named_owner: bool, state_input: bool) -> (guard: bool)
+    ensures guard == (named_owner || state_input),
+{
+    ordinary_state_input(named_owner, state_input) || named_owner
+}
+
+pub fn inputs<'a>(config: &'a str, projects: &'a str, script: &'a str, registry: &'a str,
+    upgrade: Option<&'a str>) -> (paths: Vec<&'a str>)
+    ensures paths@ == match upgrade {
+        Some(extra) => seq![config, projects, script, registry, extra],
+        None => seq![config, projects, script, registry],
+    },
+{
+    let mut paths = Vec::new();
+    paths.push(config);
+    paths.push(projects);
+    paths.push(script);
+    paths.push(registry);
+    if let Some(extra) = upgrade { paths.push(extra); }
+    paths
+}
+
+pub enum RegisteredBytes { Config, Projects, Registry, Read }
+
+pub fn registered_bytes(path: &str, config: &str, projects: &str, registry: &str)
+    -> (source: RegisteredBytes)
+    ensures (source is Config) == (path@ == config@),
+        (source is Projects) == (path@ != config@ && path@ == projects@),
+        (source is Registry) == (path@ != config@ && path@ != projects@ && path@ == registry@),
+        (source is Read) == (path@ != config@ && path@ != projects@ && path@ != registry@),
+{
+    if equal_text(path, config) { RegisteredBytes::Config }
+    else if equal_text(path, projects) { RegisteredBytes::Projects }
+    else if equal_text(path, registry) { RegisteredBytes::Registry }
+    else { RegisteredBytes::Read }
+}
+
+fn default_report_path() -> (path: Option<String>)
+    ensures path.is_some() && path.unwrap()@ == ".chrono-harness/state/bootstrap.json"@,
+{
+    Some(".chrono-harness/state/bootstrap.json".to_string())
+}
+
 pub fn ordinary_state_input(named_owner: bool, state_input: bool) -> (required: bool)
     ensures required == (!named_owner && state_input),
 {
@@ -95,11 +143,7 @@ pub struct Profile {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn default_report_path() -> Option<String> {
-    Some(".chrono-harness/state/bootstrap.json".into())
-}
-
-#[cfg(not(verus_keep_ghost))]
+// verus-boundary 4f6354e4b72c18ed33099a09fa9982e5b9a6409666eff331223c76434ee2ae38 Convert a host_path admission into the checked native path or diagnostic.
 pub fn path(root: &Path, declared: &str, prefix: &[u8]) -> Result<PathBuf, String> {
     if !policy::host_path(declared.as_bytes(), prefix) {
         return Err(format!("invalid bootstrap path: {declared}"));
@@ -108,29 +152,29 @@ pub fn path(root: &Path, declared: &str, prefix: &[u8]) -> Result<PathBuf, Strin
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1d2cf840ce1610dae513fe70a546db42bbb6b08fa6fd9957a6112f6ebf518e35 Request the guarded native read_original operation without a named slot.
 pub fn read(root: &Path, declared: &str, prefix: &[u8]) -> Result<Vec<u8>, String> {
     read_original(root, declared, prefix, None)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4bbf31f4d0ccbaa0bf0d6c049b818d9b828549adeb390f7d0806196a807c9029 Acquire the guarded_input lease and read the physical OS file while the lease is live.
 pub(crate) fn read_original(
     root: &Path,
     declared: &str,
     prefix: &[u8],
     report_slot: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    let needs_guard =
-        ordinary_state_input(report_slot.is_some(), prefix == b".chrono-harness/state/")
-            || report_slot.is_some();
+    let needs_guard = guarded_input(report_slot.is_some(), prefix == b".chrono-harness/state/");
     let scope = needs_guard.then(|| retention::scope(root)).transpose()?;
     let _original = scope
         .as_ref()
         .map(|scope| scope.read(declared, report_slot))
         .transpose()?;
     let file = path(root, declared, prefix)?;
-    if !file.is_file() {
-        return Err(format!("bootstrap input is not a regular file: {declared}"));
-    }
+    let regular = file.is_file();
+    let file = crate::files::physical(file, regular)
+        .ok_or_else(|| format!("bootstrap input is not a regular file: {declared}"))?;
     fs::read(file).map_err(|error| error.to_string())
 }
 
@@ -206,6 +250,7 @@ impl Profile {
         Ok(profile)
     }
 
+    // verus-boundary 65218ccbeccfa4e5ce2d3da73206fe6bdea556048f29704d24711257c54c8463 Map an optional report declaration into the checked state directory path.
     pub fn report_destination(&self, root: &Path) -> Result<PathBuf, String> {
         path(
             root,
@@ -217,17 +262,15 @@ impl Profile {
     }
 
     /// 原生实现由完整 producer commit/tree 绑定；配置输入分别保留原摘要。
+    // verus-boundary 295e06b7599db646785f422a4d2c3edfd30fc6298c1b52412071da286375466c Borrow the native profile strings in the verified inputs order.
     pub fn registration_paths<'a>(&'a self, config: &'a str) -> Vec<&'a str> {
-        let mut paths = vec![
+        inputs(
             config,
-            self.projects.as_str(),
-            self.entrypoint.script.as_str(),
-            self.tool_bindings_registry.as_str(),
-        ];
-        if let Some(upgrade) = &self.owner_upgrade {
-            paths.push(upgrade);
-        }
-        paths
+            &self.projects,
+            &self.entrypoint.script,
+            &self.tool_bindings_registry,
+            self.owner_upgrade.as_deref(),
+        )
     }
 }
 
@@ -285,16 +328,18 @@ impl Loaded {
         }
         let mut registrations = BTreeMap::new();
         for declared in profile.registration_paths(config) {
-            let raw = if declared == config {
-                bytes.clone()
-            } else if declared == profile.projects {
-                projects.clone()
-            } else if declared == profile.tool_bindings_registry {
-                registry.clone()
-            } else {
-                read(root, declared, b".chrono-harness/ci/")?
+            let raw = match registered_bytes(
+                declared,
+                config,
+                &profile.projects,
+                &profile.tool_bindings_registry,
+            ) {
+                RegisteredBytes::Config => &bytes,
+                RegisteredBytes::Projects => &projects,
+                RegisteredBytes::Registry => &registry,
+                RegisteredBytes::Read => &read(root, declared, b".chrono-harness/ci/")?,
             };
-            registrations.insert(declared.into(), sha256(&raw));
+            registrations.insert(declared.into(), sha256(raw));
         }
         Ok(Self {
             profile,

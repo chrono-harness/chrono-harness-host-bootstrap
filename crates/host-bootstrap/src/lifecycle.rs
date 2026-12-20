@@ -4,7 +4,71 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::{artifact_identity::equal_text, construction::BuildFailure};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_bindings::artifact_identity::equal_text;
+
 verus! {
+pub fn supported_encoding(encoding: Option<&str>) -> (allowed: bool)
+    ensures allowed == match encoding {
+        Some(s) => s@ == "chrono-retained-process/v1"@ || s@ == "chrono-retained-process/v2"@,
+        None => false,
+    },
+{
+    match encoding {
+        Some(s) => equal_text(s, "chrono-retained-process/v1")
+            || equal_text(s, "chrono-retained-process/v2"),
+        None => false,
+    }
+}
+
+pub fn owner_original(schema: Option<&str>, consumer: Option<&str>, expected: &str,
+    report: Option<&str>, count: usize, original: Option<&str>) -> (accepted: bool)
+    ensures accepted == match (schema, consumer, report, original) {
+        (Some(s), Some(c), Some(path), Some(source)) =>
+            s@ == "chrono-retention-consumer/v1"@ && c@ == expected@
+            && count == 1 && path@ == source@,
+        _ => false,
+    },
+{
+    match (schema, consumer, report, original) {
+        (Some(s), Some(c), Some(path), Some(source)) =>
+            equal_text(s, "chrono-retention-consumer/v1") && equal_text(c, expected)
+            && count == 1 && equal_text(path, source),
+        _ => false,
+    }
+}
+
+/// Even a zero exit code is a failure if the producer recorded a failure.
+pub fn process_outcome<F: FnOnce() -> String>(failed: bool, code: i32, message: F)
+    -> (result: Result<(), BuildFailure>)
+    requires message.requires(()),
+    ensures result.is_ok() == (!failed && code == 0),
+        result.is_err() ==> result.unwrap_err().exit_code == Some(code)
+            && message.ensures((), result.unwrap_err().message),
+{
+    if failed || code != 0 {
+        Err(BuildFailure { message: message(), exit_code: Some(code) })
+    } else { Ok(()) }
+}
+
+pub fn write_destination<P, E, F: FnOnce(P) -> Result<(), E>, G: FnOnce() -> Result<(), E>>(
+    publication: Option<P>, retained: F, direct: G,
+) -> (result: Result<(), E>)
+    requires publication.is_some() ==> retained.requires((publication.unwrap(),)),
+        direct.requires(()),
+    ensures match publication {
+        Some(p) => retained.ensures((p,), result),
+        None => direct.ensures((), result),
+    },
+{
+    match publication {
+        Some(p) => retained(p),
+        None => direct(),
+    }
+}
+
 pub fn qualified_copy_matches(original_digest: bool, executable_digest: bool, length: u64, expected: u64)
     -> (matches: bool)
     ensures matches == (original_digest && executable_digest && length == expected),
@@ -36,6 +100,7 @@ use serde_json::Value;
 use std::{ffi::OsStr, fs, io::Write, os::unix::fs::PermissionsExt, path::Path};
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c0b4de604e090fbc9ece6eee30b772d49cb046645becad06b383c968b72cf2f4 Open the attempt output with create_new and write the original bytes.
 fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::OpenOptions::new()
         .write(true)
@@ -46,47 +111,35 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8942d7dcccbc18c834be73d442ebeb7065c0166201cf8ea32fd32e78bfecce23 Supply publication and create_new file writers to write_destination.
 fn write_attempt(
     publication: Option<&Publication>,
     path: &Path,
     bytes: &[u8],
 ) -> Result<(), String> {
-    match publication {
-        Some(publication) => publication.write_file(path, bytes),
-        None => write_new(path, bytes),
-    }
+    write_destination(
+        publication,
+        |p| p.write_file(path, bytes),
+        || write_new(path, bytes),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 6123b851003f7be15e171272d635b95bdb7139101364bf3e9086b59169e8656a Read the JSON encoding for supported_encoding before calling the runner decoder.
 fn retained_process(value: &Value) -> Result<ProcessResult, String> {
-    if !matches!(
-        value["encoding"].as_str(),
-        Some("chrono-retained-process/v1" | "chrono-retained-process/v2")
-    ) {
+    if !supported_encoding(value["encoding"].as_str()) {
         return Err("unsupported lifecycle process encoding".into());
     }
     crate::codec::expanded_process(value)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ae931d04061c7e610bf3ef321f774ddd59aba5d186f4e1afa9a08e1f9084496c Pass stdout and stderr byte writes to write_pair.
 fn forward(process: &ProcessResult) -> Result<(), String> {
-    std::io::stdout()
-        .write_all(&process.stdout_bytes)
-        .map_err(|error| error.to_string())?;
-    std::io::stderr()
-        .write_all(&process.stderr_bytes)
-        .map_err(|error| error.to_string())
-}
-
-#[cfg(not(verus_keep_ghost))]
-fn process_outcome(process: &ProcessResult) -> Result<(), BuildFailure> {
-    if process.failure.is_some() || process.exit_code != 0 {
-        return Err(BuildFailure {
-            message: format!("bootstrap process failed: {:?}", process.failure),
-            exit_code: Some(process.exit_code),
-        });
-    }
-    Ok(())
+    crate::execution::write_pair(std::io::stdout().write_all(&process.stdout_bytes), || {
+        std::io::stderr().write_all(&process.stderr_bytes)
+    })
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -147,12 +200,14 @@ pub fn run_owner(
     let originals = declaration["originals"]
         .as_array()
         .ok_or("owner phase report consumer originals are missing")?;
-    if declaration["schema"] != "chrono-retention-consumer/v1"
-        || declaration["consumer"] != consumer
-        || !report["report_path"].is_string()
-        || originals.len() != 1
-        || originals[0]["path"] != report["report_path"]
-    {
+    if !owner_original(
+        declaration["schema"].as_str(),
+        declaration["consumer"].as_str(),
+        &consumer,
+        report["report_path"].as_str(),
+        originals.len(),
+        originals.first().and_then(|entry| entry["path"].as_str()),
+    ) {
         return Err("owner phase report consumer differs from the original".into());
     }
     write_attempt(
@@ -166,7 +221,9 @@ pub fn run_owner(
     if let Some(value) = report.get("managed_process") {
         let process = retained_process(value)?;
         forward(&process)?;
-        process_outcome(&process)?;
+        process_outcome(process.failure.is_some(), process.exit_code, || {
+            format!("bootstrap process failed: {:?}", process.failure)
+        })?;
     }
     if !output.status.success() {
         return Err(BuildFailure {
@@ -529,7 +586,9 @@ pub fn participate(
     if report["status"] != "used" && report["managed_command_failed"] != true {
         return Err(format!("bootstrap lifecycle failed: {}", report["error"]).into());
     }
-    process_outcome(&process)?;
+    process_outcome(process.failure.is_some(), process.exit_code, || {
+        format!("bootstrap process failed: {:?}", process.failure)
+    })?;
     if !output.status.success() {
         return Err("bootstrap lifecycle wrapper failed".into());
     }

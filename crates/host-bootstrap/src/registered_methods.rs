@@ -48,6 +48,7 @@ pub struct Method {
 
 #[cfg(not(verus_keep_ghost))]
 /// Read the registration response through the supplied command transport.
+// verus-boundary f036a153185256bc7f3c10d0ebdd1f5a50ac809135bf9896d62ec8637160aec2 Adapt a supplied native Output transport to the registration query.
 pub fn read_methods(
     registry: &[u8],
     invoke: impl FnOnce(&str, &str, &[u8]) -> Result<Output, String>,
@@ -58,6 +59,7 @@ pub fn read_methods(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5ceddf348442b326a758d9ab94b7bc22da8aba302906d21cfc60b813ef1ae333 Decode OS output using compiler_output and truncate the diagnostic at diagnostic_length.
 fn query_methods(
     registry: &[u8],
     invoke: impl FnOnce(&str, &str, &[u8]) -> Result<(Output, std::io::Result<()>), String>,
@@ -84,6 +86,7 @@ fn query_methods(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2d82cd580048664b984ab388224e4668aa6d49fcd1f3689960c66853f50ab728 Spawn the registration command and join the stdin writer for query_result.
 pub(crate) fn methods(registry: &[u8]) -> Result<BTreeMap<String, Vec<Method>>, String> {
     query_methods(registry, |program, argument, input| {
         let executable = crate::files::resolve_program(std::path::Path::new("."), program, None)?;
@@ -101,11 +104,12 @@ pub(crate) fn methods(registry: &[u8]) -> Result<BTreeMap<String, Vec<Method>>, 
         thread::scope(|scope| {
             let writer = scope.spawn(move || stdin.write_all(input));
             let result = child.wait_with_output();
-            let written = writer
-                .join()
-                .map_err(|_| "registration input writer panicked")?;
-            let output = result.map_err(|error| error.to_string())?;
-            Ok((output, written))
+            crate::execution::query_result(
+                result.map_err(|error| error.to_string()),
+                writer
+                    .join()
+                    .map_err(|_| "registration input writer panicked".to_owned()),
+            )
         })
     })
 }

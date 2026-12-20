@@ -1650,3 +1650,300 @@ fn development_check_observes_only_the_selected_git_revisions() {
         );
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn runner_paths_reject_parent_components_before_filesystem_access() {
+    use chrono_host_bootstrap::files::{checked_path, relative_path};
+    use std::os::unix::fs::symlink;
+    for invalid in [
+        "", ".", "./x", "/", "/x", "..", "../a", "a/..", "a//../b", "a\\b", "a\0", "\n", "x\r",
+    ] {
+        assert!(relative_path(invalid).is_err(), "{invalid:?}");
+    }
+    for valid in [
+        "a", "a/", "...", "..x", ".a", "a/./b", "a//b", "a/b..", "abc/..d",
+    ] {
+        assert_eq!(relative_path(valid), Ok(()), "{valid}");
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    symlink("missing", root.join("link")).unwrap();
+    assert_eq!(checked_path(root, "a//./b").unwrap(), root.join("a/b"));
+    assert!(
+        checked_path(root, "link/data")
+            .unwrap_err()
+            .contains("symlink")
+    );
+    assert!(
+        checked_path(root, "link/..")
+            .unwrap_err()
+            .contains("invalid relative")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn executable_resolution_uses_the_first_file_or_an_explicit_path() {
+    use chrono_host_bootstrap::files::{file_identity, identity, resolve_program, sha256};
+    use std::{fs, os::unix::fs::symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for dir in ["first", "second"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("tool"), dir).unwrap();
+    }
+    let find = |name| resolve_program(root, name, Some("absent:first:second"));
+    let first = root.join("first/tool");
+    assert_eq!(find("tool").unwrap(), first);
+    assert_eq!(find("second/tool").unwrap(), root.join("second/tool"));
+    assert!(find("absent/tool").is_err());
+    assert!(find("missing").is_err());
+    assert_eq!(file_identity(&first).unwrap(), (sha256(b"first"), 5));
+    let link = root.join("alias");
+    symlink(&first, &link).unwrap();
+    assert!(identity(&link).is_err());
+    assert!(identity(&first).is_ok());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn copying_stops_on_write_failure_and_counts_each_short_write_once() {
+    use chrono_host_bootstrap::files::{copy_hashed, sha256};
+    let data = vec![42u8; 65537];
+    let mut complete = Vec::new();
+    assert_eq!(
+        copy_hashed(&data[..], &mut complete).unwrap(),
+        (sha256(&data), 65537)
+    );
+    assert_eq!(complete, data);
+    let mut short = [0u8; 5];
+    assert!(copy_hashed(&data[..], &mut short[..]).is_err());
+    assert_eq!(short, [42; 5]);
+    assert_eq!(
+        copy_hashed(&[][..], std::io::sink()).unwrap(),
+        (sha256(b""), 0)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retained_process_and_owner_report_must_agree_with_the_invocation() {
+    use chrono_host_bootstrap::lifecycle::{
+        owner_original, process_outcome, supported_encoding, write_destination,
+    };
+    assert!(!supported_encoding(None));
+    assert!(supported_encoding(Some("chrono-retained-process/v1")));
+    assert!(supported_encoding(Some("chrono-retained-process/v2")));
+    assert!(!supported_encoding(Some("chrono-retained-process/v20")));
+    let original = |count, consumer, path| {
+        owner_original(
+            Some("chrono-retention-consumer/v1"),
+            Some(consumer),
+            "bootstrap-owner:1:stage",
+            Some("report"),
+            count,
+            path,
+        )
+    };
+    assert!(original(1, "bootstrap-owner:1:stage", Some("report")));
+    assert!(!original(2, "bootstrap-owner:1:stage", Some("report")));
+    assert!(!original(1, "bootstrap-owner:1:stage", None));
+    assert!(!original(1, "bootstrap-owner:2:stage", Some("report")));
+    assert!(!original(1, "bootstrap-owner:1:stage", Some("other")));
+    assert!(process_outcome(false, 0, || panic!("success has no failure")).is_ok());
+    for (failed, code) in [(true, 0), (true, -9), (false, 7)] {
+        let error = process_outcome(failed, code, || "observed".into()).unwrap_err();
+        assert_eq!(error.exit_code, Some(code));
+        assert_eq!(error.message, "observed");
+    }
+    assert_eq!(
+        write_destination(Some(7), Err, || panic!("unexpected direct write")),
+        Err(7)
+    );
+    assert_eq!(
+        write_destination(None::<u8>, |_| panic!("no publication"), || Err(11)),
+        Err(11)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn forwarding_keeps_the_first_failed_write() {
+    use chrono_host_bootstrap::execution::write_pair;
+    assert_eq!(
+        write_pair(Err(3), || panic!("forward after failure")),
+        Err(3)
+    );
+    assert_eq!(write_pair(Ok(()), || Err(4)), Err(4));
+    assert_eq!(write_pair(Ok::<(), u8>(()), || Ok(())), Ok(()));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn query_writer_panic_and_failed_child_preserve_protocol_priority() {
+    use chrono_host_bootstrap::execution::{output_bytes, query_result, runner_result};
+    assert_eq!(query_result::<u8, _, ()>(Err(5), Err(9)), Err(9));
+    assert_eq!(runner_result::<u8, _>(Err(5), Err(9)), Err(5));
+    assert_eq!(runner_result(Ok(6), Err(9)), Ok((6, Err(9))));
+    assert_eq!(
+        query_result(Ok(6), Ok::<_, u8>(Err::<(), _>(7))),
+        Ok((6, Err(7)))
+    );
+    assert_eq!(output_bytes(false, vec![1], vec![0xff]), Err(vec![0xff]));
+    assert_eq!(output_bytes(true, vec![1], vec![0xff]), Ok(vec![1]));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn shared_originals_never_overwrite_a_conflict_or_a_read_error() {
+    use chrono_host_bootstrap::shared::{Checkout, checkout, observed_original, retain_original};
+    let missing = observed_original::<&[u8], _>(Err((true, 2)));
+    assert_eq!(retain_original(missing, b"new", || Err(17)), Err(17));
+    let denied = observed_original::<&[u8], _>(Err((false, 13)));
+    assert_eq!(retain_original(denied, b"new", || panic!()), Err(13));
+    for (bytes, same) in [(&b"old"[..], false), (&b"new"[..], true)] {
+        assert_eq!(
+            retain_original::<u8, _>(Ok(Some(bytes)), b"new", || panic!()),
+            Ok(same)
+        );
+    }
+    assert!(matches!(
+        checkout::<u8, _>(false, || panic!()),
+        Checkout::Linked
+    ));
+    for (dirty, error) in [(None, false), (Some(true), false), (Some(false), true)] {
+        assert!(matches!(
+            checkout(true, || (7, dirty, error)),
+            Checkout::Unclean(7, _, _)
+        ));
+    }
+    assert!(matches!(
+        checkout(true, || (9, Some(false), false)),
+        Checkout::Clean(9)
+    ));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn owner_inputs_keep_original_precedence_and_only_guard_state_or_named_reads() {
+    use chrono_host_bootstrap::profile::{
+        RegisteredBytes, guarded_input, inputs, registered_bytes,
+    };
+    assert_eq!(
+        inputs("c", "p", "s", "r", Some("u")),
+        ["c", "p", "s", "r", "u"]
+    );
+    assert_eq!(inputs("c", "p", "s", "r", None), ["c", "p", "s", "r"]);
+    assert!(matches!(
+        registered_bytes("c", "c", "c", "c"),
+        RegisteredBytes::Config
+    ));
+    assert!(matches!(
+        registered_bytes("p", "c", "p", "p"),
+        RegisteredBytes::Projects
+    ));
+    assert!(matches!(
+        registered_bytes("r", "c", "p", "r"),
+        RegisteredBytes::Registry
+    ));
+    assert!(matches!(
+        registered_bytes("s", "c", "p", "r"),
+        RegisteredBytes::Read
+    ));
+    assert!(!guarded_input(false, false));
+    assert!(guarded_input(false, true));
+    assert!(guarded_input(true, false));
+    assert!(guarded_input(true, true));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn hosted_link_requires_a_resolved_tool_and_replaceable_destination() {
+    use policy::hosted_setup::{
+        Install, LinkResult, bind_link, can_bind, install_source, launch_failure, link_status,
+    };
+    assert!(matches!(install_source(b"mise"), Install::Staged));
+    assert!(matches!(install_source(b"mise2"), Install::Download));
+    for name in [b"" as &[u8], b"..", b"../tool", b"dir/tool"] {
+        assert!(matches!(install_source(name), Install::Reject));
+    }
+    assert!(can_bind(false, || panic!("absent")));
+    assert!(can_bind(true, || true));
+    assert!(!can_bind(true, || false));
+    let missing = bind_link(|| Err(127), || panic!("unresolved"), |_: u8| panic!());
+    assert!(matches!(missing, LinkResult::Lookup(127)));
+    let occupied = bind_link(|| Ok::<_, u8>(4), || false, |_| panic!("occupied"));
+    assert!(matches!(occupied, LinkResult::Occupied(_)));
+    let failed = bind_link(|| Ok(7), || true, |path| Err(path));
+    assert!(matches!(failed, LinkResult::Attempt(_, Err(7))));
+    assert_eq!(link_status(b"bin", b"bin"), 0);
+    assert_eq!(link_status(b"bin", b"bins"), 1);
+    assert_eq!(launch_failure(true, false), 127);
+    assert_eq!(launch_failure(false, true), 126);
+    assert_eq!(launch_failure(false, false), 1);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn installer_rejects_the_first_bad_tool_before_launch() {
+    use policy::hosted_setup::{Install, plan_tools};
+    assert!(matches!(plan_tools(&[b"mise", b"a", b".", b".."]), Err(2)));
+    assert!(matches!(
+        plan_tools(&[b"mise", b"tool"]).unwrap().as_slice(),
+        [Install::Staged, Install::Download]
+    ));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn managed_compiler_requires_every_root_and_an_unmixed_recipe() {
+    use policy::managed_check::{
+        CheckPlan, collection_args, compatible, compiler_complete, covers,
+    };
+    assert!(!compiler_complete(false, true, 1, |_| panic!()));
+    assert!(!compiler_complete(true, false, 1, |_| panic!()));
+    assert!(!compiler_complete(true, true, 0, |_| panic!()));
+    assert!(!compiler_complete(true, true, 2, |i| (i == 0, 1)));
+    assert!(!compiler_complete(true, true, 2, |i| (true, 1 - i)));
+    assert!(compiler_complete(true, true, 2, |i| (true, i + 1)));
+    let split = || Some(CheckPlan::Split(true, true));
+    assert!(compatible(split(), false, false, false, 0, 1, None));
+    assert!(!compatible(split(), false, false, false, 1, 1, None));
+    assert!(!compatible(split(), false, false, false, 0, 0, None));
+    assert!(!compatible(
+        split(),
+        false,
+        false,
+        false,
+        0,
+        1,
+        Some((true, true))
+    ));
+    assert!(compatible(
+        Some(CheckPlan::Closure),
+        false,
+        false,
+        false,
+        0,
+        1,
+        Some((true, true))
+    ));
+    assert!(!compatible(
+        Some(CheckPlan::Bootstrap(true, false)),
+        false,
+        false,
+        false,
+        0,
+        1,
+        None
+    ));
+    assert_eq!(collection_args(vec!["program".into()]), Err(4));
+    assert_eq!(
+        collection_args(vec!["program".into(), "input".into()]).unwrap(),
+        ["input"]
+    );
+    assert!(covers(Some("test-execution"), Some("test:a"), "test:a"));
+    assert!(!covers(Some("runtime-input"), Some("test:a"), "test:a"));
+    assert!(!covers(Some("test-execution"), Some("test:b"), "test:a"));
+}

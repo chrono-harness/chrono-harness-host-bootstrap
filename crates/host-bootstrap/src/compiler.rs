@@ -20,6 +20,7 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7695f4e7a2f895e9bb4ad12160b9e94667eefcfafb07d2a7d88b971ef8d618d6 Run the installed child and its stdin writer, then decode the runner_result and compiler_output selection.
 pub fn query<T: DeserializeOwned>(operation: &str, input: &impl Serialize) -> Result<T, String> {
     let mut data = serde_json::to_vec(input).map_err(|e| e.to_string())?;
     data.push(b'\n');
@@ -36,10 +37,12 @@ pub fn query<T: DeserializeOwned>(operation: &str, input: &impl Serialize) -> Re
         let output = child.wait_with_output();
         (output, writer.join())
     });
-    let output = output.map_err(|e| e.to_string())?;
-    let written = written
-        .map_err(|_| String::from("runner stdin writer panicked"))
-        .and_then(|result| result.map_err(|error| error.to_string()));
+    let (output, written) = crate::execution::runner_result(
+        output.map_err(|e| e.to_string()),
+        written
+            .map_err(|_| String::from("runner stdin writer panicked"))
+            .map(|result| result.map_err(|error| error.to_string())),
+    )?;
     let stdout = compiler_output(
         output.status.success(),
         output.stdout,
@@ -58,11 +61,13 @@ pub fn query<T: DeserializeOwned>(operation: &str, input: &impl Serialize) -> Re
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0eb8e6773832c2ab7ee933753972962d0ef89b130530ced4c99d1e5d3abce3ee Transport the typed compiler-output-v1 request.
 pub fn compiler<T: DeserializeOwned>(input: Value) -> Result<T, String> {
     query("compiler-output-v1", &input)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d1ab60e05f30fa213b5a6d26afe67fc42fe946b34e2ab8bb7f8ad5130ab7deff Decode Cargo JSON from disk and report the verified select_native_library and native_dep_info_stem results.
 pub fn native_cargo_library(manifest: &str, original: &Path) -> Result<Vec<u8>, String> {
     use crate::verified_cargo::{NativeLibrary, native_dep_info_stem, select_native_library};
 
@@ -90,6 +95,7 @@ pub struct OutputContract {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9dab8dd64d3891c96d3a604afe2f5e6e95ff5ca6fdb3aa40f868e70fdbe0d180 Supply the compiler wire request and pass its replies to checked_proof_rows.
 pub fn proof_rows(contract: &OutputContract, rows: &[&str]) -> Result<Vec<Option<bool>>, String> {
     let result: Vec<Option<bool>> =
         compiler(json!({"operation":"proof-rows","contract":contract,"rows":rows}))?;

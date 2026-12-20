@@ -445,30 +445,29 @@ pub mod command {
     }
 
     impl Recipe {
+        // verus-boundary 8efa90b16f4a039d8eba34d9ecc164c400c04f4a09ffb404dec86b834658c5d0 Project deserialized recipe fields and compiler observations into compatible.
         fn accepts_managed(&self) -> bool {
-            let Some(plan) = &self.managed else {
-                return true;
-            };
-            if self.temporary.is_some()
-                || self.inner.is_some()
-                || self.dependencies.is_some()
-                || !self.proofs.is_empty()
-                || self.sources.is_empty()
-            {
-                return false;
-            }
-            match plan {
-                Managed::Closure(_) => self
-                    .consumers
-                    .as_ref()
-                    .is_some_and(|c| !c.required.is_empty() && !c.exports.is_empty()),
+            use crate::verified_bindings::managed_check::{CheckPlan, compatible};
+            let plan = self.managed.as_ref().map(|plan| match plan {
+                Managed::Closure(_) => CheckPlan::Closure,
                 Managed::Split(plan) => {
-                    self.consumers.is_none() && !plan.links.is_empty() && plan.compiler.complete()
+                    CheckPlan::Split(!plan.links.is_empty(), plan.compiler.complete())
                 }
                 Managed::Bootstrap(plan) => {
-                    self.consumers.is_none() && !plan.binary.is_empty() && plan.compiler.complete()
+                    CheckPlan::Bootstrap(!plan.binary.is_empty(), plan.compiler.complete())
                 }
-            }
+            });
+            compatible(
+                plan,
+                self.temporary.is_some(),
+                self.inner.is_some(),
+                self.dependencies.is_some(),
+                self.proofs.len(),
+                self.sources.len(),
+                self.consumers
+                    .as_ref()
+                    .map(|c| (!c.required.is_empty(), !c.exports.is_empty())),
+            )
         }
     }
 

@@ -113,7 +113,7 @@ pub fn host_paths<P, E, F>(entries: Option<&[(String, String, bool)]>, resolve: 
 }
 
 #[cfg(not(verus_keep_ghost))]
-use crate::codec::json;
+use crate::codec::{json, typed};
 #[cfg(not(verus_keep_ghost))]
 use crate::files::resolve_program;
 #[cfg(not(verus_keep_ghost))]
@@ -123,8 +123,6 @@ use crate::{
     bindings::{self, Declarations, Environment, NativePlatform, Tools},
     verified_bindings::Executable,
 };
-#[cfg(not(verus_keep_ghost))]
-use serde_json::Value;
 #[cfg(not(verus_keep_ghost))]
 use std::{
     collections::BTreeMap,
@@ -176,11 +174,6 @@ pub struct Selected {
     pub environment: Environment,
     pub versions: Tools<String>,
     pub bindings: Option<Tools<Executable>>,
-}
-
-#[cfg(not(verus_keep_ghost))]
-fn typed<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
-    serde_json::from_value(value.clone()).map_err(|error| error.to_string())
 }
 
 #[cfg(not(verus_keep_ghost))]
