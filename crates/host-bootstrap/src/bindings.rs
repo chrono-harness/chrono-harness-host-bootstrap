@@ -282,15 +282,18 @@ pub(crate) fn capture(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 71929f9b90baa26741d0d2fc86e20bbd8a49edb4dedc0f7cca42f08ec05c0b5e Convert the selected output_bytes channel from OS bytes to a UTF-8 value or a status diagnostic.
 pub(crate) fn output_text(output: Output, name: &str) -> Result<String, String> {
-    if !output.status.success() {
-        return Err(format!(
-            "{name} failed: {}; stderr: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    String::from_utf8(output.stdout)
+    let stdout =
+        crate::execution::output_bytes(output.status.success(), output.stdout, output.stderr)
+            .map_err(|stderr| {
+                format!(
+                    "{name} failed: {}; stderr: {}",
+                    output.status,
+                    String::from_utf8_lossy(&stderr)
+                )
+            })?;
+    String::from_utf8(stdout)
         .map(|text| text.trim().to_owned())
         .map_err(|error| error.to_string())
 }

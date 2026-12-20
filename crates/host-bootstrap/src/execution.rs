@@ -9,6 +9,44 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+/// Registration treats a writer panic as a transport failure. The runner
+/// reports it as a write failure after waiting for the child.
+pub fn query_result<O, E, W>(wait: Result<O,E>, writer: Result<W,E>)
+    -> (result: Result<(O,W),E>)
+    ensures result == match (wait, writer) {
+        (_, Err(panic)) => Err(panic),
+        (Err(error), _) => Err(error),
+        (Ok(output), Ok(written)) => Ok((output, written)),
+    },
+{
+    let written = writer?;
+    Ok((wait?, written))
+}
+
+pub fn runner_result<O,E>(wait: Result<O,E>, writer: Result<Result<(),E>,E>)
+    -> (result: Result<(O,Result<(),E>),E>)
+    ensures result == match (wait, writer) {
+        (Err(error), _) => Err(error),
+        (Ok(output), Err(panic)) => Ok((output, Err(panic))),
+        (Ok(output), Ok(written)) => Ok((output, written)),
+    },
+{
+    let output = wait?;
+    match writer {
+        Err(error) => Ok((output, Err(error))),
+        Ok(written) => Ok((output, written)),
+    }
+}
+
+/// Select the channel before UTF-8 or JSON decoding. A failed status
+/// always keeps the diagnostic bytes, including an empty stderr.
+pub fn output_bytes(success: bool, stdout: Vec<u8>, stderr: Vec<u8>)
+    -> (result: Result<Vec<u8>,Vec<u8>>)
+    ensures result == if success { Ok(stdout) } else { Err(stderr) },
+{
+    if success { Ok(stdout) } else { Err(stderr) }
+}
+
 /// Replay and launch must agree about executable, argument order and side files.
 pub fn bound_arguments(executable: String, declared: &[String], output: &str)
     -> (argv: Vec<String>)

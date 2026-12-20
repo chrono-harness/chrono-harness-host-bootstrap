@@ -20,6 +20,7 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7695f4e7a2f895e9bb4ad12160b9e94667eefcfafb07d2a7d88b971ef8d618d6 Run the installed child and its stdin writer, then decode the runner_result and compiler_output selection.
 pub fn query<T: DeserializeOwned>(operation: &str, input: &impl Serialize) -> Result<T, String> {
     let mut data = serde_json::to_vec(input).map_err(|e| e.to_string())?;
     data.push(b'\n');
@@ -36,10 +37,12 @@ pub fn query<T: DeserializeOwned>(operation: &str, input: &impl Serialize) -> Re
         let output = child.wait_with_output();
         (output, writer.join())
     });
-    let output = output.map_err(|e| e.to_string())?;
-    let written = written
-        .map_err(|_| String::from("runner stdin writer panicked"))
-        .and_then(|result| result.map_err(|error| error.to_string()));
+    let (output, written) = crate::execution::runner_result(
+        output.map_err(|e| e.to_string()),
+        written
+            .map_err(|_| String::from("runner stdin writer panicked"))
+            .map(|result| result.map_err(|error| error.to_string())),
+    )?;
     let stdout = compiler_output(
         output.status.success(),
         output.stdout,

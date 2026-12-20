@@ -1778,3 +1778,18 @@ fn forwarding_keeps_the_first_failed_write() {
     assert_eq!(write_pair(Ok(()), || Err(4)), Err(4));
     assert_eq!(write_pair(Ok::<(), u8>(()), || Ok(())), Ok(()));
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn query_writer_panic_and_failed_child_preserve_protocol_priority() {
+    use chrono_host_bootstrap::execution::{output_bytes, query_result, runner_result};
+    assert_eq!(query_result::<u8, _, ()>(Err(5), Err(9)), Err(9));
+    assert_eq!(runner_result::<u8, _>(Err(5), Err(9)), Err(5));
+    assert_eq!(runner_result(Ok(6), Err(9)), Ok((6, Err(9))));
+    assert_eq!(
+        query_result(Ok(6), Ok::<_, u8>(Err::<(), _>(7))),
+        Ok((6, Err(7)))
+    );
+    assert_eq!(output_bytes(false, vec![1], vec![0xff]), Err(vec![0xff]));
+    assert_eq!(output_bytes(true, vec![1], vec![0xff]), Ok(vec![1]));
+}
