@@ -2592,3 +2592,70 @@ fn scratch_exit_and_maintenance_do_not_erase_an_error() {
     assert_eq!(reported_exit(8, Err(12), |e| observed.set(Some(e))), 8);
     assert_eq!(observed.get(), Some(12));
 }
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn collection_requires_all_roots_and_stops_at_first_failure() {
+    use policy::{component_check::run_then_collect, hosted_setup::Operations};
+    use std::cell::RefCell;
+    struct Phase<'a> {
+        trace: &'a RefCell<Vec<usize>>,
+        base: usize,
+        failure: Option<usize>,
+    }
+    impl Operations<usize> for Phase<'_> {
+        fn apply(&mut self, i: usize) -> u8 {
+            self.trace.borrow_mut().push(self.base + i);
+            if Some(i) == self.failure { 19 } else { 0 }
+        }
+    }
+    for (native, proof, collect, wanted, order) in [
+        (7, None, None, 7, vec![]),
+        (0, Some(1), None, 19, vec![0, 1]),
+        (0, Some(2), None, 19, vec![0, 1, 2]),
+        (0, None, Some(1), 19, vec![0, 1, 2, 3, 4]),
+        (0, None, None, 0, vec![0, 1, 2, 3, 4, 5]),
+    ] {
+        let trace = RefCell::new(Vec::new());
+        let mut run = Phase {
+            trace: &trace,
+            base: 0,
+            failure: proof,
+        };
+        let mut gather = Phase {
+            trace: &trace,
+            base: 3,
+            failure: collect,
+        };
+        assert_eq!(run_then_collect(native, 3, &mut run, &mut gather), wanted);
+        assert_eq!(trace.into_inner(), order);
+    }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn proof_modes_preserve_engine_failure_and_reject_failed_projection() {
+    use policy::managed_check::{
+        Diagnostic, ProofMode::*, Receipt, projected, proof_mode, proof_outcome, receipt,
+    };
+    assert_eq!(proof_mode(true), CandidateRun);
+    assert_eq!(proof_mode(false), CacheRun);
+    assert_eq!(receipt(CandidateRun, true, None::<usize>), Receipt::Missing);
+    assert_eq!(receipt(CandidateRun, true, Some(7)), Receipt::Run(7));
+    assert_eq!(receipt(Collect, true, Some(7)), Receipt::Project);
+    assert_eq!(receipt(Collect, false, Some(7)), Receipt::Collect);
+    assert_eq!(projected(0, Err("malformed")), (1, Some("malformed")));
+    assert_eq!(projected(8, Err("malformed")), (1, None));
+    assert_eq!(projected(8, Ok::<_, ()>(())), (8, None));
+    assert_eq!(
+        proof_outcome(CandidateRun, true, 42),
+        (42, Diagnostic::Quiet)
+    );
+    assert_eq!(
+        proof_outcome(CacheRun, false, 42),
+        (1, Diagnostic::Verifier)
+    );
+    assert_eq!(proof_outcome(Collect, true, 42), (1, Diagnostic::Candidate));
+    assert_eq!(proof_outcome(Collect, false, 42), (1, Diagnostic::Required));
+    assert_eq!(proof_outcome(Collect, true, 0), (0, Diagnostic::Quiet));
+}

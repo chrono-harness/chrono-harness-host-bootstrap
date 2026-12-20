@@ -163,6 +163,66 @@ pub fn installer(actions: bool, configured: bool, mise: bool) -> (selected: Inst
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProofMode { CacheRun, CandidateRun, Collect }
+pub fn proof_mode(candidate: bool) -> (mode: ProofMode)
+    ensures (mode is CandidateRun) == candidate,
+        (mode is CacheRun) == !candidate,
+{
+    if candidate { ProofMode::CandidateRun } else { ProofMode::CacheRun }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Receipt<T> { Missing, Run(T), Collect, Project }
+
+pub fn receipt<T>(mode: ProofMode, candidate: bool, source: Option<T>) -> (request: Receipt<T>)
+    ensures match source {
+        None => request is Missing,
+        Some(first) => request == if !(mode is Collect) { Receipt::Run(first) }
+            else if candidate { Receipt::Project } else { Receipt::Collect },
+    },
+{
+    match source {
+        None => Receipt::Missing,
+        Some(first) if !matches!(mode,ProofMode::Collect) => Receipt::Run(first),
+        Some(_) if candidate => Receipt::Project,
+        Some(_) => Receipt::Collect,
+    }
+}
+
+/// Failed projection always fails collection, even when the verifier exited zero.
+pub fn projected<E>(code: u8, result: Result<(),E>) -> (out: (u8,Option<E>))
+    ensures match result {
+        Ok(()) => out == (code,None),
+        Err(error) => out.0 == 1 && out.1 == if code == 0 { Some(error) } else { None },
+    },
+{
+    match result {
+        Ok(()) => (code,None),
+        Err(error) => (1, if code == 0 { Some(error) } else { None }),
+    }
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum Diagnostic { Quiet, Verifier, Candidate, Required }
+
+pub fn proof_outcome(mode: ProofMode, candidate: bool, code: u8) -> (out: (u8,Diagnostic))
+    ensures out.0 == if mode is CandidateRun || code == 0 { code } else { 1u8 },
+        (out.1 is Quiet) == (code == 0 || mode is CandidateRun),
+        (out.1 is Verifier) == (code != 0 && mode is CacheRun),
+        (out.1 is Candidate) == (code != 0 && mode is Collect && candidate),
+        (out.1 is Required) == (code != 0 && mode is Collect && !candidate),
+{
+    let status = proof_code(mode,code);
+    let report = if status == 0 { Diagnostic::Quiet } else {
+        match mode {
+            ProofMode::CandidateRun => Diagnostic::Quiet,
+            ProofMode::CacheRun => Diagnostic::Verifier,
+            ProofMode::Collect if candidate => Diagnostic::Candidate,
+            ProofMode::Collect => Diagnostic::Required,
+        }
+    };
+    (status,report)
+}
+
 /// A failed Cache prove command and a failed collect pipeline are mapped to 1.
 /// Candidate proof engine failures are passed through. The argument to Collect
 /// is the pipeline's return code, including failure of the projection step.

@@ -215,26 +215,49 @@ pub fn remote_source(raw: &[u8], folded: &[u8]) -> (ok: bool)
     true
 }
 
+pub open spec fn proof_pass(before: Seq<(usize,u8)>, trace: Seq<(usize,u8)>, native: u8, count: usize, status: u8) -> bool {
+    let start = before.len() as int;
+    let n = trace.len() - start;
+    &&& trace.take(start) == before
+    &&& if native != 0 {
+        n == 0 && status == native
+    } else {
+        &&& 0 <= n <= count
+        &&& if status == 0 { n == count } else { n > 0 && trace.last().1 == status }
+        &&& forall|i:int| 0 <= i < n ==> (
+            #[trigger] trace[start+i].0 == i
+            && trace[start+i].1 == if i == n-1 { status } else { 0u8 })
+    }
+}
+
+/// The second trace is empty on any failure before collection.
+pub fn run_then_collect<T: super::hosted_setup::Operations<usize>>(
+    native: u8, count: usize, run: &mut T, collect: &mut T,
+) -> (status: u8)
+    ensures exists|first:u8|
+        #[trigger] proof_pass(old(run).observations(),final(run).observations(),native,count,first)
+        && proof_pass(old(collect).observations(),final(collect).observations(),first,count,status),
+        native != 0 ==> status == native && final(collect).observations() == old(collect).observations(),
+        status == 0 ==> native == 0
+            && final(run).observations().len() == old(run).observations().len() + count
+            && final(collect).observations().len() == old(collect).observations().len() + count,
+{
+    let first = check_proofs(native,count,run);
+    let result = check_proofs(first,count,collect);
+    proof {
+        if first != 0 {
+            assert(collect.observations() =~= old(collect).observations());
+        }
+    }
+    result
+}
+
 /// The native library must match before any proof is examined. execute()
 /// proves the exact successful prefix and propagates the first failing exit.
 pub fn check_proofs<T: super::hosted_setup::Operations<usize>>(
     native: u8, count: usize, ops: &mut T,
 ) -> (status: u8)
-    ensures ({
-        let start = old(ops).observations().len() as int;
-        let trace = final(ops).observations();
-        let n = trace.len() - start;
-        &&& trace.take(start) == old(ops).observations()
-        &&& if native != 0 {
-            n == 0 && status == native
-        } else {
-            &&& 0 <= n <= count
-            &&& if status == 0 { n == count } else { n > 0 && trace.last().1 == status }
-            &&& forall|i:int| 0 <= i < n ==> (
-                #[trigger] trace[start+i].0 == i
-                && trace[start+i].1 == if i == n-1 { status } else { 0u8 })
-        }
-    }),
+    ensures proof_pass(old(ops).observations(), final(ops).observations(), native, count, status),
 {
     if native != 0 {
         proof { assert(ops.observations().take(ops.observations().len() as int) =~= ops.observations()); }
@@ -1381,6 +1404,7 @@ pub mod command {
     }
 
     impl Operations<usize> for Native<'_> {
+        // verus-boundary d497c5d827054208f1ba446b8a3c4941ed56072fdadfa2fc39a97c4cb3f2babe Supply the source-check process status, coverage diagnostic and pending signal to proof_exit and stop_after_wait.
         fn apply(&mut self, index: usize) -> u8 {
             let proof = &self.recipe.proofs[index];
             let status = Site(self.entry, proof.line).foreground(
@@ -1989,39 +2013,41 @@ pub mod command {
             }
 
             // The second pass is admitted only if the first pass succeeded for every root.
+            // verus-boundary fb2987ac39caf381e3c42298e8a56d47aa2665929e272679ef8d2317323d3070 Bind decoded roots and native command handles to proof_mode and run_then_collect.
             pub(super) fn compiler_receipts(
                 &self,
                 compiler: &Compiler,
                 native: u8,
                 candidate: bool,
             ) -> u8 {
-                use super::super::check_proofs;
-                let mut ops = Receipts {
+                use super::super::run_then_collect;
+                let mut run = Receipts {
                     native: self,
                     compiler,
                     candidate,
-                    mode: if candidate {
-                        ProofMode::CandidateRun
-                    } else {
-                        ProofMode::CacheRun
-                    },
+                    mode: policy::proof_mode(candidate),
                 };
-                let status = check_proofs(native, compiler.roots.len(), &mut ops);
-                ops.mode = ProofMode::Collect;
-                check_proofs(status, compiler.roots.len(), &mut ops)
+                let mut collect = Receipts {
+                    mode: ProofMode::Collect,
+                    ..run
+                };
+                run_then_collect(native, compiler.roots.len(), &mut run, &mut collect)
             }
         }
 
         impl Operations<usize> for Receipts<'_, '_> {
+            // verus-boundary 38b72b3dd5f14ae10845dfdf7bbb58fd8e1576e531a789e0a3db3ec310aaa1bf Use receipt to build the native verifier or collector command and feed stdout and status to projected and proof_outcome.
             fn apply(&mut self, index: usize) -> u8 {
                 let native = self.native;
                 let compiler = self.compiler;
                 let root = &compiler.roots[index];
-                let Some(source) = root.sources.first() else {
+                use policy::{Diagnostic, Receipt};
+                let request = policy::receipt(self.mode, self.candidate, root.sources.first());
+                if request == Receipt::Missing {
                     return coverage("missing proof source");
-                };
+                }
                 let mut program = native.child(&native.proof_program);
-                let collect = self.mode == ProofMode::Collect;
+                let collect = !matches!(request, Receipt::Run(_));
                 program
                     .arg(if collect {
                         "collect-compiler-proof"
@@ -2031,7 +2057,7 @@ pub mod command {
                     .arg(&native.scratch)
                     .arg(&root.operation)
                     .arg(nonempty("VERUS").unwrap_or_else(|| "verus".into()));
-                let code = if !collect {
+                let code = if let Receipt::Run(source) = request {
                     Site(native.entry, compiler.run).run(program.arg(source))
                 } else {
                     let site = Site(native.entry, compiler.collect);
@@ -2039,42 +2065,45 @@ pub mod command {
                         .arg(&compiler.version)
                         .arg(&compiler.revision)
                         .args(&root.sources);
-                    if self.candidate {
+                    if request == Receipt::Project {
                         match program
                             .stdin(Stdio::inherit())
                             .stderr(Stdio::inherit())
                             .output()
                         {
-                            Ok(out) => match recipe::project(&out.stdout) {
-                                Ok(()) => status_code(out.status),
-                                Err(e) => {
-                                    if out.status.success() {
-                                        eprintln!("{e}");
-                                    }
-                                    1
+                            Ok(out) => {
+                                let (status, diagnostic) = policy::projected(
+                                    status_code(out.status),
+                                    recipe::project(&out.stdout),
+                                );
+                                if let Some(error) = diagnostic {
+                                    eprintln!("{error}");
                                 }
-                            },
+                                status
+                            }
                             Err(e) => site.launch_error(program.get_program(), e),
                         }
                     } else {
                         site.run(&mut program)
                     }
                 };
-                let status = policy::proof_code(self.mode, code);
-                if status == 0 {
-                    return 0;
-                }
-                match self.mode {
-                    ProofMode::CandidateRun => status,
-                    ProofMode::CacheRun => {
-                        coverage(&format!("{}: verifier execution failed", root.operation))
+                let (status, diagnostic) = policy::proof_outcome(self.mode, self.candidate, code);
+                match diagnostic {
+                    Diagnostic::Quiet => (),
+                    Diagnostic::Verifier => {
+                        coverage(&format!("{}: verifier execution failed", root.operation));
                     }
-                    ProofMode::Collect if self.candidate => coverage(&root.operation),
-                    ProofMode::Collect => coverage(&format!(
-                        "{}: required proof execution was not admitted",
-                        root.operation
-                    )),
+                    Diagnostic::Candidate => {
+                        coverage(&root.operation);
+                    }
+                    Diagnostic::Required => {
+                        coverage(&format!(
+                            "{}: required proof execution was not admitted",
+                            root.operation
+                        ));
+                    }
                 }
+                status
             }
         }
     }
