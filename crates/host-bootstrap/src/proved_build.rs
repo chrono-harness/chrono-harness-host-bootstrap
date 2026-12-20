@@ -7,7 +7,7 @@ use crate::files::file_identity;
 use crate::retention;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_cargo::{
-    self as cargo, Artifact, BuildTargets, Cargo, Identity, Record, Recovery, TargetIdentity,
+    self as cargo, Artifact, BuildTargets, Cargo, Identity, Record, TargetIdentity,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::{bindings::Environment, construction::BuildFailure, execution, profile};
@@ -375,6 +375,7 @@ pub fn build(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a79ade0a16590f1706700a3f8fdc01ca4f3a3fbd1fc2417238506bacbc70dc42 Manage the temporary directory and native retention publication, combining its result with the compiler error through retain_attempt and retained_result.
 fn build_attempt(
     root: &Path,
     declaration: &str,
@@ -433,21 +434,12 @@ fn build_attempt(
             writeln!(stderr, "{}", serde_json::json!({"reason":"chrono-proved-build-original", "path":relative,"consumer":consumer,"report_consumer":declaration})).map_err(|e| e.to_string())?;
             Ok(())
         })();
-        match (result, retained) {
-            (Err(mut failure), Err(note)) => {
-                failure.message += &format!(
-                    "; original retention failed: {note}; preserve {}",
-                    directory.display()
-                );
-                Err(failure)
-            }
-            (Err(mut failure), Ok(())) => {
-                failure.message += &format!("; original: {}", directory.display());
-                Err(failure)
-            }
-            (Ok(()), Err(note)) => Err(note.into()),
-            (Ok(()), Ok(())) => Ok(()),
-        }
+        retained_result(
+            result.map_err(|failure| (failure.message, failure.exit_code)),
+            retained,
+            &directory.display().to_string(),
+        )
+        .map_err(|(message, exit_code)| BuildFailure { message, exit_code })
     } else {
         temporary.close().map_err(|e| e.to_string())?;
         result
@@ -455,6 +447,7 @@ fn build_attempt(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1c68d9dd70292a07b4186e90e82d6d447c7f585ccaabe499e0d0f54de51005c1 Run Cargo-Verus and cache repair, passing decoded records and file observations to complete_records, validate_prior, retry_allowed, retry_once and bind_final_binary.
 fn run_attempt(
     root: &Path,
     declaration: &str,
@@ -685,10 +678,7 @@ fn run_attempt(
                     let (identities, metadata) = match original {
                         Ok(observation) => observation,
                         Err(error) => {
-                            match cargo::recovery(artifact.fresh, false, can_recover) {
-                                Recovery::Continue | Recovery::Reject => return Err(error.into()),
-                                Recovery::Rebuild => {}
-                            }
+                            let error = retry_allowed(artifact.fresh, can_recover, error)?;
                             persist(
                                 &directory.join("cache-rejected.json"),
                                 &serde_json::json!({"error":error,"operation":operation,"recovery_operation":recovery.operation}),
@@ -723,20 +713,23 @@ fn run_attempt(
                                 &mut *stderr,
                             )?;
                             persist(&directory.join("recovery.json"), &recovered)?;
-                            if recovered.exit_code != 0 {
-                                return Err(BuildFailure {
+                            return retry_once(
+                                recovered.exit_code,
+                                |allowed| {
+                                    build_attempt(
+                                        root,
+                                        declaration,
+                                        inherited,
+                                        stdout,
+                                        stderr,
+                                        allowed,
+                                    )
+                                },
+                                |code| BuildFailure {
                                     message: "E_VERUS_BUILD: registered cache recovery failed"
                                         .into(),
-                                    exit_code: Some(recovered.exit_code),
-                                });
-                            }
-                            return build_attempt(
-                                root,
-                                declaration,
-                                inherited,
-                                stdout,
-                                stderr,
-                                false,
+                                    exit_code: Some(code),
+                                },
                             );
                         }
                     };
@@ -869,6 +862,7 @@ fn validate_prior(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary bcb2ac41d1dd601800a75e3bf20a6cdef8075ad69c16f602c46574beb97f20af Enumerate native dependency files and pass matching output identities and compiler checksums to count_output, bind_output and final_original.
 fn bind_final_binary(
     root: &Path,
     config: &Config,
@@ -890,29 +884,17 @@ fn bind_final_binary(
         {
             continue;
         }
-        count += 1;
-        if !cargo::output_inventory_within_bound(count) {
-            return Err(
-                "E_VERUS_BUILD: compiler output inventory exceeds its registered bound".into(),
-            );
-        }
+        count = count_output(count)?;
         let output = path.with_extension("");
         if !output.is_file() {
             continue;
         }
         let observed = identity(&output)?;
-        if !cargo::same_content(&observed, binary) {
-            continue;
-        }
-        bind_dependency(manifest, &path, &[output], &required, SourcePaths::Literal)?;
-        found = true;
+        found = bind_output(found, cargo::same_content(&observed, binary), || {
+            bind_dependency(manifest, &path, &[output], &required, SourcePaths::Literal).map(|_| ())
+        })?;
     }
-    if !found {
-        return Err(
-            "E_VERUS_BUILD: final binary has no matching compiler checksum original".into(),
-        );
-    }
-    Ok(())
+    final_original(found).map_err(String::from)
 }
 
 #[cfg(verus_keep_ghost)]
@@ -928,6 +910,80 @@ use vstd::prelude::*;
 use super::{self as cargo};
 
 verus! {
+pub fn retained_result(result:Result<(),(String,Option<i32>)>,retained:Result<(),String>,path:&str)
+    -> (out:Result<(),(String,Option<i32>)>)
+    ensures match result {
+        Ok(())=>match retained {Ok(())=>out==Ok(()),Err(e)=>out==Err((e,None))},
+        Err((message,code))=>out.is_err() && out->Err_0.1==code && out->Err_0.0@==match retained {
+            Ok(())=>message@+"; original: "@+path@,
+            Err(e)=>message@+"; original retention failed: "@+e@+"; preserve "@+path@,
+        },
+    },
+{
+    match result {
+        Ok(())=>match retained {Ok(())=>Ok(()),Err(e)=>Err((e,None))},
+        Err((mut message,code))=>{
+            match retained {
+                Ok(())=>message.push_str("; original: "),
+                Err(e)=>{
+                    message.push_str("; original retention failed: ");
+                    message.push_str(e.as_str());
+                    message.push_str("; preserve ");
+                },
+            }
+            message.push_str(path);
+            Err((message,code))
+        },
+    }
+}
+
+pub fn retry_allowed(fresh:bool,available:bool,reason:String) -> (out:Result<String,String>)
+    ensures out==if fresh && available {Ok(reason)} else {Err(reason)},
+{
+    match cargo::recovery(fresh,false,available) {
+        cargo::Recovery::Rebuild=>Ok(reason),
+        _=>Err(reason),
+    }
+}
+
+pub fn retry_once<E,F:FnOnce(bool)->Result<(),E>,D:FnOnce(i32)->E>(exit:i32,retry:F,describe:D)
+    -> (out:Result<(),E>)
+    requires retry.requires((false,)),describe.requires((exit,)),
+    ensures if exit==0 {retry.ensures((false,),out)}
+        else {out.is_err() && describe.ensures((exit,),out->Err_0)},
+{
+    if exit!=0 {return Err(describe(exit));}
+    retry(false)
+}
+
+pub fn count_output(prior:usize) -> (out:Result<usize,&'static str>)
+    ensures if prior<4096 {out.is_ok() && out->Ok_0==prior+1}
+        else {out==Err("E_VERUS_BUILD: compiler output inventory exceeds its registered bound")},
+{
+    if prior<usize::MAX && cargo::output_inventory_within_bound(prior+1) {return Ok(prior+1);}
+    Err("E_VERUS_BUILD: compiler output inventory exceeds its registered bound")
+}
+
+pub fn bind_output<E,F:FnOnce()->Result<(),E>>(found:bool,same:bool,bind:F) -> (out:Result<bool,E>)
+    requires bind.requires(()),
+    ensures if !same {out==Ok(found)} else {match out {
+        Ok(done)=>done && bind.ensures((),Ok::<(),E>(())),
+        Err(e)=>bind.ensures((),Err::<(),E>(e)),
+    }},
+{
+    if !same {return Ok(found);}
+    bind()?;
+    Ok(true)
+}
+
+pub fn final_original(found:bool)->(out:Result<(),&'static str>)
+    ensures out==if found {Ok(())} else {Err("E_VERUS_BUILD: final binary has no matching compiler checksum original")},
+{
+    if !found {return Err("E_VERUS_BUILD: final binary has no matching compiler checksum original");}
+    Ok(())
+}
+
+
 pub fn decoded_record<E,F: FnOnce() -> Result<cargo::Cargo,E>>(result:Option<bool>, parse:F)
     -> (out:Result<cargo::Record,E>)
     requires parse.requires(()),

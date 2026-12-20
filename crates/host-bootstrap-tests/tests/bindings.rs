@@ -1122,3 +1122,107 @@ fn startup_rejects_foreign_manifests_and_missing_producer_exit() {
         assert_eq!(error.message, "producer");
     }
 }
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn cargo_records_keep_the_exact_pending_proof_and_invocation() {
+    use chrono_host_bootstrap::cargo_proofs::*;
+    assert!(dependency_summary(true, b"123"));
+    assert!(!dependency_summary(true, b""));
+    assert!(!dependency_summary(true, b"1a"));
+    assert!(!dependency_summary(false, b"2"));
+    let mut pending = Some("root");
+    assert_eq!(bind_pending(&mut pending, true, false), Err(false));
+    assert_eq!(bind_pending(&mut pending, false, true), Ok(None));
+    assert_eq!(bind_pending(&mut pending, true, true), Ok(Some("root")));
+    assert_eq!(bind_pending(&mut pending, true, true), Err(true));
+    assert!(proof_target(&vec!["lib".into()], &vec!["bin".into()]).is_err());
+    assert_eq!(
+        proof_target(&vec!["example".into()], &vec!["lib".into()]),
+        Ok(true)
+    );
+    assert_eq!(proof_target(&vec!["bin".into()], &vec![]), Ok(false));
+    assert!(checked_parent(false).is_err());
+    assert!(archive_invocation(true, false, true, Some("a"), "a").is_ok());
+    assert!(archive_invocation(true, true, true, Some("a"), "a").is_err());
+    assert!(archive_invocation(true, false, true, None, "a").is_err());
+    assert!(archive_invocation(true, false, true, Some("b"), "a").is_err());
+    assert_eq!(
+        collected_output(false, "proof", || panic!()),
+        Ok("proof".into())
+    );
+    assert_eq!(
+        collected_output(true, "proof", || Err("encode".into())),
+        Err("encode".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn cargo_collection_failures_stop_before_later_identity_reads() {
+    use chrono_host_bootstrap::cargo_proofs::*;
+    assert!(proof_process(true, false, true, true, || panic!(), || panic!()).is_err());
+    assert_eq!(
+        proof_process(true, true, true, true, || Err("stream".into()), || panic!()),
+        Err("stream".into())
+    );
+    assert!(proof_process(true, true, true, true, || Ok(false), || panic!()).is_err());
+    assert!(proof_process(true, true, true, true, || Ok(true), || Ok(false)).is_err());
+    assert!(archive_artifact(true, true, true, true, 0).is_err());
+    assert!(archive_artifact(true, true, false, true, 4).is_err());
+    assert!(archive_artifact(true, true, true, true, 4).is_ok());
+}
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn recovery_retries_only_a_rejected_fresh_library_once_and_keeps_original_errors() {
+    use chrono_host_bootstrap::proved_build::*;
+    assert_eq!(retry_allowed(false, true, "new".into()), Err("new".into()));
+    assert_eq!(
+        retry_allowed(true, false, "used".into()),
+        Err("used".into())
+    );
+    assert_eq!(
+        retry_allowed(true, true, "cache".into()),
+        Ok("cache".into())
+    );
+    assert_eq!(retry_once(17, |_| panic!(), |code| code), Err(17));
+    assert_eq!(
+        retry_once(
+            0,
+            |allowed| {
+                assert!(!allowed);
+                Err(4)
+            },
+            |_| panic!()
+        ),
+        Err(4)
+    );
+    assert_eq!(
+        retained_result(Err(("build".into(), Some(3))), Err("disk".into()), "dir"),
+        Err((
+            "build; original retention failed: disk; preserve dir".into(),
+            Some(3)
+        ))
+    );
+    assert_eq!(
+        retained_result(Ok(()), Err("disk".into()), "dir"),
+        Err(("disk".into(), None))
+    );
+    assert_eq!(
+        retained_result(Err(("build".into(), Some(5))), Ok(()), "dir"),
+        Err(("build; original: dir".into(), Some(5)))
+    );
+}
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn final_binary_needs_a_bound_matching_compiler_output() {
+    use chrono_host_bootstrap::proved_build::*;
+    assert_eq!(count_output(4095), Ok(4096));
+    assert!(count_output(4096).is_err());
+    assert!(count_output(usize::MAX).is_err());
+    assert_eq!(bind_output(false, false, || panic!()), Ok::<_, u8>(false));
+    assert_eq!(bind_output(true, false, || panic!()), Ok::<_, u8>(true));
+    assert_eq!(bind_output(true, true, || Err(3)), Err(3));
+    assert_eq!(bind_output(false, true, || Ok(())), Ok::<_, u8>(true));
+    assert!(final_original(false).is_err());
+    assert!(final_original(true).is_ok());
+}
