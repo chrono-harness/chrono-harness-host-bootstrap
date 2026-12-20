@@ -4,6 +4,16 @@
 
 Prepare a host's tools from its registered recipe. Start at the repository root. Follow [the setup guide](.chrono-harness/USAGE.md) to install the pinned tools, then run `mise exec -- ./check.sh`. The mise configuration pins Verus. The check selects the tool bindings, Cargo modules and consumers affected by your changes.
 
+## Migrate to 0.2.0
+
+Use the following format for the file named by tool_bindings_registry. Include supported platforms only. Keep the rust_toolchain installation choice in the build profile.
+
+```json
+{"schema":"chrono-bootstrap-toolchains/v2","platforms":{"Darwin/arm64":{"tools":{"cargo":"rustup","rustc":"rustup"}},"Linux/x86_64":{"tools":{"cargo":"rustup","rustc":"rustup"}}}}
+```
+
+For direct declarations use the same tools object as tool_bindings and retain native_platform. Remove digests, path pins and exact versions. Upgrade declarations and reader together. Record version output for this invocation and check capabilities through actual builds. Detected replacements and mismatched earlier execution evidence fail verification. Continue to verify downloads against release metadata.
+
 ## Prepare a host
 
 Before starting a build, put the registered `chrono-judge-registration` on PATH. The original integration used v0.1.0-alpha.1. For an initial build, a report inspection or a proof build, bootstrap passes the original bytes of the pinned or current project registration to `execution-methods`, selects the Rust toolchain and runs the registered operation.

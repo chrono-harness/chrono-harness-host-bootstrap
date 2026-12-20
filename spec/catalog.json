@@ -3,6 +3,17 @@
   "repository": "chrono-harness/chrono-harness-host-bootstrap",
   "requirements": [
     {
+      "id": "host-bootstrap/tool-selection",
+      "title": "Select Rust tools by platform and bind the current execution",
+      "behavior": "Rustup resolves native tools from the selected toolchain. Declarations specify tool sources. Execution originals retain observed paths, versions and digests.",
+      "acceptance": [
+        "Direct declarations and v2 platform registries reject preset executable identities. Compatible upgrades require no registry edit. Preserve failed command diagnostics.",
+        "Reject observed replacements during probes and builds, compiler redirection and mismatched reuse evidence."
+      ],
+      "requires": [],
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/276"]
+    },
+    {
       "id": "host-bootstrap/native-scratch",
       "title": "Reclaim native check directories by last activity",
       "behavior": "Automatic collection requires the machine-wide root lock, a registered work root, complete ownership data and an exclusive directory lease. The last modification must satisfy both the six-hour floor and the host diagnostic window.",
@@ -88,5 +99,13 @@
       ]
     }
   ],
-  "deliveries": []
+  "deliveries": [
+    {
+      "requirement": "host-bootstrap/tool-selection",
+      "tag": "v0.2.0",
+      "change": "added",
+      "state": "planned",
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/276"]
+    }
+  ]
 }

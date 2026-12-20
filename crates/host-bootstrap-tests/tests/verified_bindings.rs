@@ -1031,34 +1031,15 @@ fn native_binding_requires_both_fields_and_an_explicit_platform() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
-fn registry_identity_binds_schema_and_toolchain_independently() {
+fn platform_registry_accepts_only_the_source_selection_schema() {
     proof {
         reveal_strlit("chrono-bootstrap-toolchains/v1");
         reveal_strlit("chrono-bootstrap-toolchains/v2");
-        reveal_strlit("1.95.0"); reveal_strlit("1.95.0x");
         assert("chrono-bootstrap-toolchains/v1"@[29] != "chrono-bootstrap-toolchains/v2"@[29]);
-        assert("1.95.0"@.len() != "1.95.0x"@.len());
     }
-    let exact = policy::registry_matches("chrono-bootstrap-toolchains/v1", "1.95.0", "1.95.0");
-    let schema = policy::registry_matches("chrono-bootstrap-toolchains/v2", "1.95.0", "1.95.0");
-    let version = policy::registry_matches("chrono-bootstrap-toolchains/v1", "1.95.0x", "1.95.0");
-    expect(exact && !schema && !version);
-}
-
-#[cfg_attr(not(verus_keep_ghost), test)]
-fn version_prefix_requires_a_delimiter_and_only_cargo_allows_an_exact_version() {
-    let prefix = [97u8];
-    let exact = [97u8];
-    let spaced = [97u8, 32, 98];
-    let glued = [97u8, 98];
-    let wrong = [98u8, 32];
-    let cargo = policy::version_matches(&exact, &prefix, true);
-    let rustc = policy::version_matches(&exact, &prefix, false);
-    let with_suffix = policy::version_matches(&spaced, &prefix, false);
-    let without_delimiter = policy::version_matches(&glued, &prefix, true);
-    let wrong_prefix = policy::version_matches(&wrong, &prefix, true);
-    let short = policy::version_matches(&prefix, &spaced, true);
-    expect(cargo && !rustc && with_suffix && !without_delimiter && !wrong_prefix && !short);
+    let old = policy::registry_matches("chrono-bootstrap-toolchains/v1");
+    let current = policy::registry_matches("chrono-bootstrap-toolchains/v2");
+    expect(!old && current);
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
@@ -1091,23 +1072,6 @@ fn relocation_keeps_digest_and_version_and_only_ignores_the_old_path() {
     let wrong_hash = policy::selected_matches(&hash, &expected, true);
     let wrong_version = policy::selected_matches(&version, &expected, true);
     expect(accepted && !exact && !wrong_hash && !wrong_version);
-}
-
-#[cfg_attr(not(verus_keep_ghost), test)]
-fn only_the_repeated_relocatable_declared_path_is_retired() {
-    proof {
-        reveal_strlit("old"); reveal_strlit("current");
-        assert("old"@.len() != "current"@.len());
-    }
-    let retired = policy::configured_action(Some("old"), Some("old"), true, false);
-    let exact = policy::configured_action(Some("old"), Some("old"), false, false);
-    let current = policy::configured_action(Some("current"), Some("old"), true, false);
-    let missing = policy::configured_action(None, Some("old"), true, false);
-    let registry = policy::configured_action(None, None, true, true);
-    let configured_registry = policy::configured_action(Some("current"), None, true, true);
-    expect(matches!(retired, policy::ConfiguredAction::Retired));
-    expect(matches!(exact, policy::ConfiguredAction::Observe) && matches!(current, policy::ConfiguredAction::Observe) && matches!(configured_registry, policy::ConfiguredAction::Observe));
-    expect(matches!(missing, policy::ConfiguredAction::Missing) && matches!(registry, policy::ConfiguredAction::NotDeclared));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
@@ -1152,16 +1116,11 @@ fn sha256_allows_zero_but_requires_exact_lowercase_hex_length() {
     let long_hash = policy::valid_sha256(&long);
     let upper_hash = policy::valid_sha256(&upper);
     let nul_hash = policy::valid_sha256(&nul);
-    let direct = policy::binding_valid(&zeros, false, true);
-    let missing = policy::binding_valid(&zeros, false, false);
-    let registry = policy::binding_valid(&zeros, true, false);
-    let invalid_registry = policy::binding_valid(&upper, true, true);
     expect(accepted);
     expect(!short_hash);
     expect(!long_hash);
     expect(!upper_hash);
     expect(!nul_hash);
-    expect(direct && !missing && registry && !invalid_registry);
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

@@ -671,14 +671,8 @@ impl Shared {
             &profile.tool_bindings_registry,
             b".chrono-harness/ci/",
         )?;
-        let selected = environment::select(
-            root,
-            &selected.raw,
-            native,
-            Some(&registry),
-            environment,
-            &profile.tools,
-        )?;
+        let selected =
+            environment::select(root, &selected.raw, native, Some(&registry), environment)?;
         let versions: BTreeMap<_, _> = [
             ("cargo".into(), selected.versions.cargo),
             ("rustc".into(), selected.versions.rustc),

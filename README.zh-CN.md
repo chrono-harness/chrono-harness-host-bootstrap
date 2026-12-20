@@ -6,6 +6,16 @@
 
 在仓库根目录运行 `mise exec -- ./check.sh`。本仓的 mise 配置固定 Verus 版本，检查按变更验证工具绑定和 Cargo 模块及其消费者。
 
+## 迁移到 0.2.0
+
+把 tool_bindings_registry 指向的登记改成下列格式。只列出支持的平台。安装选择 rust_toolchain 保留在构建配置中。
+
+```json
+{"schema":"chrono-bootstrap-toolchains/v2","platforms":{"Darwin/arm64":{"tools":{"cargo":"rustup","rustc":"rustup"}},"Linux/x86_64":{"tools":{"cargo":"rustup","rustc":"rustup"}}}}
+```
+
+直接声明以相同的 tools 对象作为 tool_bindings，保留 native_platform。删除旧摘要、路径约束和完整版本。升级时要同时切换读取器和声明。版本探测只记录本次观察。实际构建检验命令能力。同次替换或旧运行证据不匹配会使验证失败。继续用发行清单校验下载。
+
 ## 准备宿主
 
 启动前先由宿主安装登记的 chrono-judge-registration（最初接入版本为 v0.1.0-alpha.1），并将其置于 PATH。初次构建、原始报告检查和证明构建都从固定或当前项目登记的原始字节调用 execution-methods；随后 bootstrap 选择 Rust 工具链并执行登记操作。

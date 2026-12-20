@@ -337,8 +337,7 @@ fn registered_workflows(root: &Path) -> Result<std::collections::BTreeSet<String
     let Some(bytes) = read_optional(&entry)? else {
         return Ok(workflows);
     };
-    let config: Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", entry.display()))?;
+    let config = crate::codec::json(&bytes).map_err(|e| format!("{}: {e}", entry.display()))?;
     let Some(schema) = config["schema"]
         .as_str()
         .filter(|s| s.starts_with("chrono-git-configs/"))
@@ -356,23 +355,17 @@ fn registered_workflows(root: &Path) -> Result<std::collections::BTreeSet<String
             "chrono-git-configs/v1" => {
                 configs.insert(platform.as_str().ok_or("missing platform policy path")?);
             }
-            "chrono-git-configs/v2" | "chrono-git-configs/v3" => {
-                let rows = platform["configurations"]
-                    .as_array()
-                    .filter(|rows| !rows.is_empty())
-                    .ok_or("missing platform configurations")?;
-                for row in rows {
-                    configs.insert(row["path"].as_str().ok_or("missing platform policy path")?);
-                }
+            _ => {
+                return Err(format!(
+                    "unsupported Git config selector {schema}, use chrono-git-configs/v1"
+                ));
             }
-            _ => return Err(format!("unsupported Git config selector {schema}")),
         }
     }
     for registered in configs {
         let path = crate::files::checked_path(root, registered)?;
         let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let policy: Value =
-            serde_json::from_slice(&bytes).map_err(|e| format!("{registered}: {e}"))?;
+        let policy = crate::codec::json(&bytes).map_err(|e| format!("{registered}: {e}"))?;
         if policy.get("platforms").is_some() {
             return Err(format!(
                 "{registered}: expected a direct host configuration"
