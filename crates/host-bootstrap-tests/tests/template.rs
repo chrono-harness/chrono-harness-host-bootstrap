@@ -389,6 +389,7 @@ fn managed_registration_rejects_empty_and_uncovered_inputs_before_build() {
         .unwrap();
     }
     for (keys, target, code) in [
+        (serde_json::Value::Null, "test:consumer", 5),
         (serde_json::json!({}), "test:consumer", 5),
         (serde_json::json!({"one":[]}), "test:other", 5),
         (serde_json::json!({"one":[],"two":[]}), "test:consumer", 5),
@@ -406,7 +407,14 @@ fn managed_registration_rejects_empty_and_uncovered_inputs_before_build() {
             .env("COMPONENT_CHECK_CALLS", &log)
             .env("TEE_RESULT", "0")
             .env("CARGO_RESULT", "0")
-            .env("CLOSURE_REPLY", reply.to_string())
+            .env(
+                "CLOSURE_REPLY",
+                if keys.is_null() {
+                    String::new()
+                } else {
+                    reply.to_string()
+                },
+            )
             .args([
                 "component-check-v1",
                 "./check.sh",
@@ -450,13 +458,15 @@ fn managed_registration_rejects_empty_and_uncovered_inputs_before_build() {
             );
         } else {
             assert_eq!(rows.len(), 5);
-            assert!(String::from_utf8_lossy(&out.stderr).contains(
-                if keys.as_object().unwrap().is_empty() {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(if keys.is_null() {
+                    "missing closure output"
+                } else if keys.as_object().unwrap().is_empty() {
                     "Cargo reported no local manifests"
                 } else {
                     "E_INPUT_UNDECLARED"
-                }
-            ));
+                })
+            );
         }
     }
 }
@@ -2815,4 +2825,34 @@ fn delegated_host_uses_distinct_directories_and_publishes_only_after_setup() {
         "mktemp -d {}/chrono-mise.XXXXXXXX\n",
         root.display()
     )));
+}
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn registration_pipeline_needs_real_evidence_and_keeps_child_failures() {
+    use chrono_host_bootstrap::verified_bindings::component_check::{
+        ClosureError::*, closure_reply, metadata_input,
+    };
+    assert_eq!(metadata_input::<(), _>(0, 0, || panic!()), Err(Missing));
+    assert_eq!(metadata_input::<(), _>(43, 0, || panic!()), Err(Exit(43)));
+    assert_eq!(
+        closure_reply::<(), _>(0, 0, Ok(()), 0, || panic!()),
+        Err(Missing)
+    );
+    assert_eq!(
+        closure_reply::<(), _>(21, 37, Ok(()), 0, || panic!()),
+        Err(Exit(37))
+    );
+    assert_eq!(
+        closure_reply::<(), _>(21, 0, Ok(()), 1, || None),
+        Err(Exit(21))
+    );
+    assert_eq!(
+        closure_reply(0, 0, Err("pipe"), 0, || panic!()),
+        Err(Write("pipe"))
+    );
+    assert_eq!(
+        closure_reply::<(), _>(0, 0, Ok(()), 8, || Some("invalid".into())),
+        Err(Invalid("invalid".into()))
+    );
+    assert_eq!(closure_reply::<(), _>(0, 0, Ok(()), 8, || None), Ok(()));
 }

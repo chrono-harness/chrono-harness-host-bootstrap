@@ -151,7 +151,10 @@ fn main() -> ExitCode {
                 assert_eq!(request["candidate"][0]["from"], "file:one");
                 assert_eq!(request["candidate"][1]["from"], "two");
                 assert_eq!(request["reachable_only"], false);
-                println!("{}", env::var("CLOSURE_REPLY").unwrap());
+                let reply = env::var("CLOSURE_REPLY").unwrap();
+                if !reply.is_empty() {
+                    println!("{reply}");
+                }
             }
             Some("compiler-output-v1") => {
                 assert_eq!(
