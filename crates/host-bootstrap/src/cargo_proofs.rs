@@ -62,8 +62,8 @@ pub fn remember_target<T,E,F:FnOnce()->E>(previous:Option<T>,candidate:T,matches
     Ok(Some(candidate))
 }
 
-pub fn receipt_files<T,E,A:FnOnce(T)->Result<(),E>,D:FnOnce()->E>(
-    unchanged:bool,files:T,record:A,changed:D) -> (out:Result<(),E>)
+pub fn receipt_files<T,E,A:FnOnce(T)->Result<T,E>,D:FnOnce()->E>(
+    unchanged:bool,files:T,record:A,changed:D) -> (out:Result<T,E>)
     requires record.requires((files,)),changed.requires(()),
     ensures if unchanged {record.ensures((files,),out)} else {out.is_err() && changed.ensures((),out->Err_0)},
 {
@@ -779,7 +779,7 @@ impl Build {
             .collect()
     }
 
-    // verus-boundary c1f35b982cc36586428124404c765c438f991dd7d5867e0a5f7e6864c6a04362 Load Cargo metadata, enumerate library targets, run commands and persist native records after verified package selection and input stability checks.
+    // verus-boundary 8256ce0c82aadc3b0f39d4c6053a78344568e995124c1bdbb31442b83269a044 Load Cargo metadata, enumerate library targets, run commands and persist native records after verified package selection and input stability checks.
     pub fn run(&self, packages: &[String], environment: &Environment) -> Result<(), String> {
         let method = self.method(packages)?;
         fs::create_dir(&self.directory).map_err(io_error)?;
@@ -857,22 +857,23 @@ impl Build {
         let raw = bounded(&self.root.join(&process.stdout.path))?;
         let originals = collect_records(&raw, &inventory)?;
         let files = self.inputs(&inventory)?;
-        receipt_files(
+        let files = receipt_files(
             files == before,
             files,
             |mut files| {
                 files.extend(self.files(&originals)?);
-                persist(
-                    &self.directory.join("receipt.json"),
-                    &Receipt {
-                        packages: packages.to_vec(),
-                        process,
-                        inventory,
-                        files,
-                    },
-                )
+                Ok(files)
             },
             || "Cargo proof inputs changed during compilation".to_string(),
+        )?;
+        persist(
+            &self.directory.join("receipt.json"),
+            &Receipt {
+                packages: packages.to_vec(),
+                process,
+                inventory,
+                files,
+            },
         )
     }
 
