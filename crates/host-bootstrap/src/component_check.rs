@@ -1,8 +1,114 @@
 //! Dispatch the component's original check command and select its native build steps.
 use super::artifact_identity::equal_bytes;
+use super::managed_check as checks;
 use vstd::prelude::*;
 
 verus! {
+pub fn execute_plan<S,R,B,Reg,Native,Deps,Candidate,Proofs>(
+    state:S, plan:NativePlan<R,B>, register:Reg, native:Native, dependencies:Deps, receipts:Candidate, proofs:Proofs,
+) -> (out:u8)
+    where Reg:FnOnce(S,R)->u8,Native:FnOnce(S,bool)->(S,u8),Deps:FnOnce(S,bool)->(S,u8),
+        Candidate:FnOnce(S,B,u8)->u8,Proofs:FnOnce(S,u8)->u8,
+    requires forall|r:R| register.requires((state,r)), forall|b:bool| native.requires((state,b)),
+        forall|b:bool| dependencies.requires((state,b)),
+        forall|s:S,b:B,c:u8| receipts.requires((s,b,c)), forall|s:S,c:u8| proofs.requires((s,c)),
+    ensures match plan {
+        NativePlan::Registration(r) => register.ensures((state,r),out),
+        NativePlan::Candidate(b) => exists|p:(S,u8)| #[trigger] native.ensures((state,true),p)
+            && receipts.ensures((p.0,b,p.1),out),
+        NativePlan::Dependencies(each) => exists|p:(S,u8)| #[trigger] dependencies.ensures((state,each),p)
+            && proofs.ensures((p.0,p.1),out),
+        NativePlan::Direct(first) => exists|p:(S,u8)| #[trigger] native.ensures((state,first),p)
+            && proofs.ensures((p.0,p.1),out),
+    },
+{
+    match plan {
+        NativePlan::Registration(r) => register(state,r),
+        NativePlan::Candidate(b) => {
+            let p=native(state,true);
+            assert(native.ensures((state,true),p));
+            receipts(p.0,b,p.1)
+        },
+        NativePlan::Dependencies(each) => {
+            let p=dependencies(state,each);
+            assert(dependencies.ensures((state,each),p));
+            proofs(p.0,p.1)
+        },
+        NativePlan::Direct(first) => {
+            let p=native(state,first);
+            assert(native.ensures((state,first),p));
+            proofs(p.0,p.1)
+        },
+    }
+}
+
+pub fn receipt_command<T,R:FnOnce(&'static str,T)->u8,C:FnOnce(&'static str,bool)->u8>(
+    request:checks::Receipt<T>,run:R,collect:C,
+) -> (out:Option<u8>)
+    requires forall|t:T| run.requires(("run-compiler-proof",t)),
+        forall|p:bool| collect.requires(("collect-compiler-proof",p)),
+    ensures match request {
+        checks::Receipt::Missing => out.is_none(),
+        checks::Receipt::Run(t) => out.is_some() && run.ensures(("run-compiler-proof",t),out.unwrap()),
+        checks::Receipt::Collect => out.is_some() && collect.ensures(("collect-compiler-proof",false),out.unwrap()),
+        checks::Receipt::Project => out.is_some() && collect.ensures(("collect-compiler-proof",true),out.unwrap()),
+    },
+{
+    match request {
+        checks::Receipt::Missing => None,
+        checks::Receipt::Run(t) => Some(run("run-compiler-proof",t)),
+        checks::Receipt::Collect => Some(collect("collect-compiler-proof",false)),
+        checks::Receipt::Project => Some(collect("collect-compiler-proof",true)),
+    }
+}
+
+pub fn report_receipt<V:FnOnce(),C:FnOnce(),R:FnOnce()>(
+    mode:checks::ProofMode,candidate:bool,code:u8,verifier:V,failed_candidate:C,required:R,
+) -> (out:u8)
+    requires verifier.requires(()),failed_candidate.requires(()),required.requires(()),
+    ensures out == if mode is CandidateRun || code == 0 { code } else { 1u8 },
+        mode is CacheRun && code != 0 ==> verifier.ensures((),()),
+        mode is Collect && candidate && code != 0 ==> failed_candidate.ensures((),()),
+        mode is Collect && !candidate && code != 0 ==> required.ensures((),()),
+{
+    let (status,diagnostic)=checks::proof_outcome(mode,candidate,code);
+    match diagnostic {
+        checks::Diagnostic::Quiet => (),
+        checks::Diagnostic::Verifier => verifier(),
+        checks::Diagnostic::Candidate => failed_candidate(),
+        checks::Diagnostic::Required => required(),
+    }
+    status
+}
+
+pub fn collect_command<P,R:FnOnce(P)->u8,C:FnOnce(P)->u8>(project:bool,program:P,render:R,collect:C) -> (out:u8)
+    requires render.requires((program,)),collect.requires((program,)),
+    ensures if project { render.ensures((program,),out) } else { collect.ensures((program,),out) },
+{
+    if project { render(program) } else { collect(program) }
+}
+
+pub fn split_dispatch<U:FnOnce(),S:FnOnce(),M:FnOnce()->u8,O:FnOnce()->u8,E:FnOnce()->u8>(
+    decision:checks::Dispatch,usage:U,invalid:S,missing:M,supervisor:O,execute:E,
+) -> (out:u8)
+    requires usage.requires(()),invalid.requires(()),missing.requires(()),supervisor.requires(()),execute.requires(()),
+    ensures match decision {
+        checks::Dispatch::Usage => out == 2 && usage.ensures((),()),
+        checks::Dispatch::SplitUsage => out == 2 && invalid.ensures((),()),
+        checks::Dispatch::MissingScratch => missing.ensures((),out),
+        checks::Dispatch::Supervisor => supervisor.ensures((),out),
+        checks::Dispatch::Execute => execute.ensures((),out),
+    },
+{
+    match decision {
+        checks::Dispatch::Usage => { usage(); 2 },
+        checks::Dispatch::SplitUsage => { invalid(); 2 },
+        checks::Dispatch::MissingScratch => missing(),
+        checks::Dispatch::Supervisor => supervisor(),
+        checks::Dispatch::Execute => execute(),
+    }
+}
+
 pub fn component_recipe<T,E,F:FnOnce(&T)->bool>(mode:Mode, recipe:Result<T,E>, compatible:F)
     -> (out:Result<T,RecipeError<E>>)
     requires forall|v:&T| compatible.requires((v,)),
@@ -1951,7 +2057,7 @@ pub mod command {
         }
     }
 
-    // verus-boundary 76f2ddad44507d714835dd060a23d34f1ac0a939334cc6361958f0b00aabd6d6 Initialize native paths and adapt the decoded recipe to native_plan, execute, compiler_receipts and check_proofs.
+    // verus-boundary 42840c0a93aa5994fc93f155407989320a11f4c7e6f0fb2f1ea5ff29db486a57 Initialize native paths and supply registered, candidate, dependency and direct work to execute_plan.
     fn run_native(
         recipe: &Recipe,
         entry: &Entry<'_>,
@@ -1978,24 +2084,29 @@ pub mod command {
             Some(Managed::Bootstrap(plan)) => (None, Some(plan)),
             _ => (None, None),
         };
-        use super::NativePlan;
-        let result = match super::native_plan(
+        let plan = super::native_plan(
             registration,
             bootstrap,
             recipe.dependencies.as_ref().map(|d| d.format_each),
             recipe.consumers.is_some(),
             recipe.temporary.is_some(),
             recipe.inner.is_some(),
-        ) {
-            NativePlan::Registration(plan) => return native.registration(plan),
-            NativePlan::Candidate(plan) => {
-                let code = execute(&native_steps(true), &mut native);
-                return native.compiler_receipts(&plan.compiler, code, true);
-            }
-            NativePlan::Dependencies(each) => execute(&super::dependency_steps(each), &mut native),
-            NativePlan::Direct(first) => execute(&native_steps(first), &mut native),
-        };
-        super::check_proofs(result, recipe.proofs.len(), &mut native)
+        );
+        super::execute_plan(
+            &mut native,
+            plan,
+            |state, plan| state.registration(plan),
+            |state, first| {
+                let code = execute(&native_steps(first), state);
+                (state, code)
+            },
+            |state, each| {
+                let code = execute(&super::dependency_steps(each), state);
+                (state, code)
+            },
+            |state, plan, code| state.compiler_receipts(&plan.compiler, code, true),
+            |state, code| super::check_proofs(code, recipe.proofs.len(), state),
+        )
     }
 
     struct Directory<'a> {
@@ -2273,7 +2384,7 @@ pub mod command {
             }
         }
         use crate::verified_bindings::managed_check::{
-            self as policy, Dispatch, Phase, ProofMode,
+            self as policy, Phase, ProofMode,
             recipe::{self, Bootstrap, Compiler, Split},
         };
 
@@ -2363,7 +2474,7 @@ pub mod command {
             mode: ProofMode,
         }
 
-        // verus-boundary 7d0d7b8c775f95f987cad986f33640a4e2b2e6ee90a2ba641d1e6ca42e03f7dd Decode OS arguments using internal_phase and phase_name, then execute the cache_dispatch choice with the registered environment.
+        // verus-boundary 3a29a5660f160b3206e762233e0d1daa655022a435b38f396fe7bd13929dd4b0 Read OS arguments and scratch environment and supply effects to cache_dispatch and split_dispatch.
         pub(super) fn split(
             recipe: &Recipe,
             plan: &Split,
@@ -2377,38 +2488,39 @@ pub mod command {
             let phase = policy::phase_name(params.first().map_or(&[][..], |s| s.as_bytes()));
             let scratch = nonempty("CHRONO_NATIVE_SCRATCH");
             let target = nonempty("CARGO_TARGET_DIR");
-            match policy::cache_dispatch(
-                internal,
-                scratch.is_some(),
-                phase,
-                params.len() == 1,
-                target.is_some(),
-            ) {
-                Dispatch::Usage => {
-                    eprintln!("usage: ./check.sh [--native|build|verify]");
-                    2
-                }
-                Dispatch::SplitUsage => {
+            super::super::split_dispatch(
+                policy::cache_dispatch(
+                    internal,
+                    scratch.is_some(),
+                    phase,
+                    params.len() == 1,
+                    target.is_some(),
+                ),
+                || eprintln!("usage: ./check.sh [--native|build|verify]"),
+                || {
                     eprintln!(
                         "split native checks need a caller-owned CARGO_TARGET_DIR and a single phase"
-                    );
-                    2
-                }
-                Dispatch::MissingScratch => Site(entry, recipe.lines.scratch)
-                    .report(1, "CHRONO_NATIVE_SCRATCH: missing native check directory"),
-                Dispatch::Supervisor => Site(entry, recipe.lines.scratch_owner).exec(
-                    Command::new("chrono-host-bootstrap")
-                        .args([
-                            "native-scratch",
-                            "run",
-                            "/bin/bash",
-                            "./check.sh",
-                            "--native-in-directory",
-                        ])
-                        .arg(&params[0]),
-                    bash_major,
-                ),
-                Dispatch::Execute => {
+                    )
+                },
+                || {
+                    Site(entry, recipe.lines.scratch)
+                        .report(1, "CHRONO_NATIVE_SCRATCH: missing native check directory")
+                },
+                || {
+                    Site(entry, recipe.lines.scratch_owner).exec(
+                        Command::new("chrono-host-bootstrap")
+                            .args([
+                                "native-scratch",
+                                "run",
+                                "/bin/bash",
+                                "./check.sh",
+                                "--native-in-directory",
+                            ])
+                            .arg(&params[0]),
+                        bash_major,
+                    )
+                },
+                || {
                     let scratch = PathBuf::from(scratch.unwrap());
                     let mut test_git = None;
                     let mut native = Native {
@@ -2424,8 +2536,8 @@ pub mod command {
                         offline: false,
                     };
                     native.split_steps(plan, phase.unwrap())
-                }
-            }
+                },
+            )
         }
 
         struct PhaseRun<'a, 'b> {
@@ -2567,74 +2679,77 @@ pub mod command {
         }
 
         impl Operations<usize> for Receipts<'_, '_> {
-            // verus-boundary 38b72b3dd5f14ae10845dfdf7bbb58fd8e1576e531a789e0a3db3ec310aaa1bf Use receipt to build the native verifier or collector command and feed stdout and status to projected and proof_outcome.
+            // verus-boundary 99486ade3a3b472c1027b3980546bf6fb57d30248e420d6ff3766fe513169a42 Launch the receipt_command and collect_command choices and supply observed statuses to projected and report_receipt.
             fn apply(&mut self, index: usize) -> u8 {
                 let native = self.native;
                 let compiler = self.compiler;
                 let root = &compiler.roots[index];
-                use policy::{Diagnostic, Receipt};
                 let request = policy::receipt(self.mode, self.candidate, root.sources.first());
-                if request == Receipt::Missing {
-                    return coverage("missing proof source");
-                }
-                let mut program = native.child(&native.proof_program);
-                let collect = !matches!(request, Receipt::Run(_));
-                program
-                    .arg(if collect {
-                        "collect-compiler-proof"
-                    } else {
-                        "run-compiler-proof"
-                    })
-                    .arg(&native.scratch)
-                    .arg(&root.operation)
-                    .arg(nonempty("VERUS").unwrap_or_else(|| "verus".into()));
-                let code = if let Receipt::Run(source) = request {
-                    Site(native.entry, compiler.run).run(program.arg(source))
-                } else {
-                    let site = Site(native.entry, compiler.collect);
+                let prepare = |command: &str| {
+                    let mut program = native.child(&native.proof_program);
                     program
-                        .arg(&compiler.version)
-                        .arg(&compiler.revision)
-                        .args(&root.sources);
-                    if request == Receipt::Project {
-                        match program
-                            .stdin(Stdio::inherit())
-                            .stderr(Stdio::inherit())
-                            .output()
-                        {
-                            Ok(out) => {
-                                let (status, diagnostic) = policy::projected(
-                                    status_code(out.status),
-                                    recipe::project(&out.stdout),
-                                );
-                                if let Some(error) = diagnostic {
-                                    eprintln!("{error}");
-                                }
-                                status
-                            }
-                            Err(e) => site.launch_error(program.get_program(), e),
-                        }
-                    } else {
-                        site.run(&mut program)
-                    }
+                        .arg(command)
+                        .arg(&native.scratch)
+                        .arg(&root.operation)
+                        .arg(nonempty("VERUS").unwrap_or_else(|| "verus".into()));
+                    program
                 };
-                let (status, diagnostic) = policy::proof_outcome(self.mode, self.candidate, code);
-                match diagnostic {
-                    Diagnostic::Quiet => (),
-                    Diagnostic::Verifier => {
+                let code = super::super::receipt_command(
+                    request,
+                    |command, source| {
+                        Site(native.entry, compiler.run).run(prepare(command).arg(source))
+                    },
+                    |command, project| {
+                        let site = Site(native.entry, compiler.collect);
+                        let mut program = prepare(command);
+                        program
+                            .arg(&compiler.version)
+                            .arg(&compiler.revision)
+                            .args(&root.sources);
+                        super::super::collect_command(
+                            project,
+                            &mut program,
+                            |program| match program
+                                .stdin(Stdio::inherit())
+                                .stderr(Stdio::inherit())
+                                .output()
+                            {
+                                Ok(out) => {
+                                    let (status, diagnostic) = policy::projected(
+                                        status_code(out.status),
+                                        recipe::project(&out.stdout),
+                                    );
+                                    if let Some(error) = diagnostic {
+                                        eprintln!("{error}");
+                                    }
+                                    status
+                                }
+                                Err(e) => site.launch_error(program.get_program(), e),
+                            },
+                            |program| site.run(program),
+                        )
+                    },
+                );
+                let Some(code) = code else {
+                    return coverage("missing proof source");
+                };
+                super::super::report_receipt(
+                    self.mode,
+                    self.candidate,
+                    code,
+                    || {
                         coverage(&format!("{}: verifier execution failed", root.operation));
-                    }
-                    Diagnostic::Candidate => {
+                    },
+                    || {
                         coverage(&root.operation);
-                    }
-                    Diagnostic::Required => {
+                    },
+                    || {
                         coverage(&format!(
                             "{}: required proof execution was not admitted",
                             root.operation
                         ));
-                    }
-                }
-                status
+                    },
+                )
             }
         }
     }

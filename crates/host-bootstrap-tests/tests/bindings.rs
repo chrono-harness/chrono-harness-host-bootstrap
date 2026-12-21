@@ -1916,6 +1916,157 @@ fn component_selection_keeps_the_program_on_library_failure() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn component_native_plan_passes_the_exact_state_and_status_to_its_consumer() {
+    use policy::component_check::*;
+    assert_eq!(
+        execute_plan(
+            1,
+            NativePlan::<u8, _>::Candidate(7),
+            |_, _| panic!(),
+            |s, first| {
+                assert!(first);
+                (s + 1, 11)
+            },
+            |_, _| panic!(),
+            |s, plan, code| {
+                assert_eq!((s, plan, code), (2, 7, 11));
+                code
+            },
+            |_, _| panic!()
+        ),
+        11
+    );
+    assert_eq!(
+        execute_plan(
+            1,
+            NativePlan::<u8, u8>::Dependencies(false),
+            |_, _| panic!(),
+            |_, _| panic!(),
+            |s, each| {
+                assert!(!each);
+                (s, 12)
+            },
+            |_, _, _| panic!(),
+            |s, code| s + code
+        ),
+        13
+    );
+    assert_eq!(
+        execute_plan(
+            1,
+            NativePlan::<u8, u8>::Registration(14),
+            |_, r| r,
+            |_, _| panic!(),
+            |_, _| panic!(),
+            |_, _, _| panic!(),
+            |_, _| panic!()
+        ),
+        14
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_receipt_dispatch_keeps_missing_source_and_diagnostics_distinct() {
+    use policy::component_check::*;
+    use policy::managed_check::{Dispatch, ProofMode, Receipt};
+    assert_eq!(
+        receipt_command(Receipt::<u8>::Missing, |_, _| panic!(), |_, _| panic!()),
+        None
+    );
+    assert_eq!(
+        receipt_command(
+            Receipt::Run(3),
+            |cmd, r| {
+                assert_eq!(cmd, "run-compiler-proof");
+                r
+            },
+            |_, _| panic!()
+        ),
+        Some(3)
+    );
+    assert_eq!(
+        receipt_command(
+            Receipt::<u8>::Project,
+            |_, _| panic!(),
+            |cmd, p| {
+                assert_eq!(cmd, "collect-compiler-proof");
+                collect_command(p, 4, |s| s, |_| panic!())
+            }
+        ),
+        Some(4)
+    );
+    assert_eq!(
+        receipt_command(
+            Receipt::<u8>::Collect,
+            |_, _| panic!(),
+            |_, p| collect_command(p, 5, |_| panic!(), |s| s)
+        ),
+        Some(5)
+    );
+    assert_eq!(
+        report_receipt(
+            ProofMode::CandidateRun,
+            true,
+            17,
+            || panic!(),
+            || panic!(),
+            || panic!()
+        ),
+        17
+    );
+    assert_eq!(
+        report_receipt(
+            ProofMode::CacheRun,
+            false,
+            17,
+            || {},
+            || panic!(),
+            || panic!()
+        ),
+        1
+    );
+    assert_eq!(
+        report_receipt(ProofMode::Collect, true, 8, || panic!(), || {}, || panic!()),
+        1
+    );
+    assert_eq!(
+        report_receipt(
+            ProofMode::Collect,
+            false,
+            8,
+            || panic!(),
+            || panic!(),
+            || {}
+        ),
+        1
+    );
+    assert_eq!(
+        split_dispatch(
+            Dispatch::MissingScratch,
+            || panic!(),
+            || panic!(),
+            || 1,
+            || panic!(),
+            || panic!()
+        ),
+        1
+    );
+    assert_eq!(
+        split_dispatch(
+            Dispatch::SplitUsage,
+            || panic!(),
+            || {},
+            || panic!(),
+            || panic!(),
+            || panic!()
+        ),
+        2
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
