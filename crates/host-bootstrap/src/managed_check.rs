@@ -111,6 +111,78 @@ pub fn seed_coverage<F:Fn(usize)->bool>(count:usize,member:F) -> (out:(Coverage,
     (registration_coverage(&flags),flags)
 }
 
+pub fn report_separator<E,W:FnOnce()->Result<(),E>>(first:bool, write:W) -> (out:Result<(),E>)
+    requires write.requires(()),
+    ensures if first { out == Ok(()) } else { write.ensures((),out) },
+{
+    if first { Ok(()) } else { write() }
+}
+
+pub fn report_unit<W,E,A:FnOnce(W,u8)->Result<(),E>,U:FnOnce(W,u16)->Result<(),E>>(
+    writer:W, unit:u16, ascii:A, escape:U,
+) -> (out:Result<(),E>)
+    requires forall|b:u8| ascii.requires((writer,b)), escape.requires((writer,unit)),
+    ensures if unit < 127 { ascii.ensures((writer,unit as u8),out) }
+        else { escape.ensures((writer,unit),out) },
+{
+    match report_byte(unit) {
+        Some(byte) => ascii(writer,byte),
+        None => escape(writer,unit),
+    }
+}
+
+pub fn project_edges<T,F:FnOnce(T)>(absent:bool, edges:Option<T>, append:F)
+    -> (out:Result<(),&'static str>)
+    requires forall|t:T| append.requires((t,)),
+    ensures if absent { out == Ok(()) } else { match edges {
+        Some(rows) => out == Ok(()) && append.ensures((rows,),()),
+        None => out == Err("invalid project_edges"),
+    }},
+{
+    if absent { return Ok(()); }
+    let Some(rows) = edges else { return Err("invalid project_edges"); };
+    append(rows);
+    Ok(())
+}
+
+pub fn record_seed<'a,F:FnOnce(&'a [u8])->Result<(),String>>(seed:Result<Option<&'a [u8]>,&str>, append:F)
+    -> (out:Result<(),String>)
+    requires forall|id:&'a [u8]| append.requires((id,)),
+    ensures match seed {
+        Err(e) => out.is_err() && out->Err_0@ == e@,
+        Ok(None) => out == Ok(()),
+        Ok(Some(id)) => append.ensures((id,),out),
+    },
+{
+    match seed { Err(e) => Err(e.to_string()), Ok(None) => Ok(()), Ok(Some(id)) => append(id) }
+}
+
+pub fn collect_coverage<F:FnOnce()->Result<(),String>>(kind:Option<&str>, to:Option<&str>, target:&str,
+    collect:F) -> (out:Result<(),String>)
+    requires collect.requires(()),
+    ensures match (kind,to) {
+        (Some(k),Some(t)) if k@ == "test-execution"@ && t@ == target@ => collect.ensures((),out),
+        _ => out == Ok(()),
+    },
+{
+    if covers(kind,to,target) { collect() } else { Ok(()) }
+}
+
+pub fn require_coverage<F:FnOnce()->String>(coverage:Coverage, missing:F) -> (out:Result<(),String>)
+    requires missing.requires(()),
+    ensures match coverage {
+        Coverage::Complete => out == Ok(()),
+        Coverage::Empty => out.is_err() && out->Err_0@ == "Cargo reported no local manifests"@,
+        Coverage::Missing => out.is_err() && missing.ensures((),out->Err_0),
+    },
+{
+    match coverage {
+        Coverage::Complete => Ok(()),
+        Coverage::Empty => Err("Cargo reported no local manifests".to_string()),
+        Coverage::Missing => Err(missing()),
+    }
+}
+
 pub fn report_byte(unit:u16) -> (byte:Option<u8>)
     ensures byte.is_some() == (unit<127), byte.is_some() ==> byte.unwrap()==unit,
 {
@@ -376,46 +448,39 @@ pub mod recipe {
     struct ReportFormat;
     use std::io::{self, Write};
     impl serde_json::ser::Formatter for ReportFormat {
-        // verus-boundary 25eb67bf32dc91c60044284078cb16d725bf7578cc224404283864d410b5aef4 Write the serde object delimiter after the first key.
+        // verus-boundary 35fba0fe7a29d160e23e93cef6e6accf1fc2f1ce6e137facb61daf141bbb4817 Write the native JSON object delimiter through report_separator.
         fn begin_object_key<W: ?Sized + Write>(
             &mut self,
             writer: &mut W,
             first: bool,
         ) -> io::Result<()> {
-            if first {
-                Ok(())
-            } else {
-                writer.write_all(b", ")
-            }
+            super::report_separator(first, || writer.write_all(b", "))
         }
         // verus-boundary a4b8dc115d22b8c27de8b8b9b90e3286d22d1d338e5476c15663ab0f49b476d3 Write the native report key separator.
         fn begin_object_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
             writer.write_all(b": ")
         }
-        // verus-boundary 9124b9bff74eb4401c60368fd86b7fd698739f3089b9bf53763bbd3ecd72046b Write the serde array delimiter after the first entry.
+        // verus-boundary 1488b3bcd5d747069f0d7f7d213cf0f9226f4595bfd9ffa08ab3f71652468ed9 Write the native JSON array delimiter through report_separator.
         fn begin_array_value<W: ?Sized + Write>(
             &mut self,
             writer: &mut W,
             first: bool,
         ) -> io::Result<()> {
-            if first {
-                Ok(())
-            } else {
-                writer.write_all(b", ")
-            }
+            super::report_separator(first, || writer.write_all(b", "))
         }
-        // verus-boundary b01ad1329cf23a80f713e2068a2f1e42b07630fe2598b7ead89327368349cf92 Write native UTF-16 units in the JSON formatter using report_byte for the literal or escaped form.
+        // verus-boundary 3591ecbea4c996c5a6efd4901e70bf9c926761b5c00e22566bd458656a1236ce Supply UTF-16 units to report_unit and write the selected ASCII byte or escape.
         fn write_string_fragment<W: ?Sized + Write>(
             &mut self,
             writer: &mut W,
             fragment: &str,
         ) -> io::Result<()> {
             for unit in fragment.encode_utf16() {
-                if let Some(byte) = super::report_byte(unit) {
-                    writer.write_all(&[byte])?;
-                } else {
-                    write!(writer, "\\u{unit:04x}")?;
-                }
+                super::report_unit(
+                    &mut *writer,
+                    unit,
+                    |w, b| w.write_all(&[b]),
+                    |w, u| write!(w, "\\u{u:04x}"),
+                )?;
             }
             Ok(())
         }
@@ -522,7 +587,7 @@ pub mod recipe {
     }
 
     impl Registration {
-        // verus-boundary de8a11a9855c06cd4dfae3efdae3d53f0b4ebfb5c46f82df110e48a6f8b76ade Decode Cargo and FILEMAP JSON, attach file origins and serialize local_seed observations with the project edges.
+        // verus-boundary 3b8c9e27e73837863f995c46ae59a143097bf0c664dcc26a7cc732cf30cb4fdd Decode Cargo and FILEMAP JSON and serialize project_edges and validated local_seed rows via record_seed.
         pub fn request(&self, metadata: &[u8]) -> Result<Vec<u8>, String> {
             use serde_json::{Value, json};
             let cargo: Value = serde_json::from_slice(metadata).map_err(|e| e.to_string())?;
@@ -539,13 +604,11 @@ pub mod recipe {
                     edges.push(Value::Object(object));
                 }
             }
-            if !map["project_edges"].is_null() {
-                edges.extend_from_slice(
-                    map["project_edges"]
-                        .as_array()
-                        .ok_or("invalid project_edges")?,
-                );
-            }
+            super::project_edges(
+                map["project_edges"].is_null(),
+                map["project_edges"].as_array(),
+                |rows| edges.extend_from_slice(rows),
+            )?;
             let root = format!(
                 "{}/",
                 std::env::current_dir()
@@ -554,14 +617,18 @@ pub mod recipe {
             );
             let mut seeds = Vec::new();
             for package in cargo["packages"].as_array().ok_or("missing packages")? {
-                if let Some(bytes) = super::local_seed(
-                    package["source"].is_null(),
-                    package["manifest_path"].as_str().map(str::as_bytes),
-                    root.as_bytes(),
-                )? {
-                    let id = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-                    seeds.push(json!({"id":id,"node":format!("file:{id}"),"reference":id,"reason":"local Cargo package"}));
-                }
+                super::record_seed(
+                    super::local_seed(
+                        package["source"].is_null(),
+                        package["manifest_path"].as_str().map(str::as_bytes),
+                        root.as_bytes(),
+                    ),
+                    |bytes| {
+                        let id = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+                        seeds.push(json!({"id":id,"node":format!("file:{id}"),"reference":id,"reason":"local Cargo package"}));
+                        Ok(())
+                    },
+                )?;
             }
             let mut bytes = serde_json::to_vec(
                 &json!({"base":[],"candidate":edges,"seeds":seeds,"reachable_only":false}),
@@ -571,9 +638,9 @@ pub mod recipe {
             Ok(bytes)
         }
 
-        // verus-boundary ed2575e55e70565595494564c3dd9b7c41592a7d330cd0f92b73aef352f2c384 Decode the judge closure, index the seeds of covers edges and supply ordered membership observations to seed_coverage.
+        // verus-boundary 6509b6c555ffbceb70b5aa5e99b0e773f217ee6eefd2bfe689ee1d73be0e9a43 Read graph JSON and set membership for collect_coverage, seed_coverage and require_coverage.
         pub fn assess(&self, data: &[u8]) -> Result<(), String> {
-            use super::{Coverage, seed_coverage};
+            use super::seed_coverage;
             use std::collections::BTreeSet;
             let reply: serde_json::Value =
                 serde_json::from_slice(data).map_err(|e| e.to_string())?;
@@ -585,35 +652,33 @@ pub mod recipe {
                 .collect::<BTreeSet<_>>();
             let mut covered = BTreeSet::new();
             for item in closure["traversed"].as_array().ok_or("missing traversed")? {
-                if super::covers(
+                super::collect_coverage(
                     item["edge"]["kind"].as_str(),
                     item["edge"]["to"].as_str(),
                     &self.target,
-                ) {
-                    for seed in item["seeds"].as_array().ok_or("missing seeds")? {
-                        covered.insert(seed.as_str().ok_or("invalid seed")?);
-                    }
-                }
+                    || {
+                        for seed in item["seeds"].as_array().ok_or("missing seeds")? {
+                            covered.insert(seed.as_str().ok_or("invalid seed")?);
+                        }
+                        Ok(())
+                    },
+                )?;
             }
             let names = names.into_iter().collect::<Vec<_>>();
             let (coverage, flags) =
                 seed_coverage(names.len(), |i| covered.contains(names[i].as_str()));
-            match coverage {
-                Coverage::Complete => Ok(()),
-                Coverage::Empty => Err("Cargo reported no local manifests".into()),
-                Coverage::Missing => {
-                    let missing = names
-                        .into_iter()
-                        .zip(flags)
-                        .filter_map(|(name, ok)| (!ok).then_some(name.as_str()))
-                        .collect::<Vec<_>>();
-                    Err(format!(
-                        "E_INPUT_UNDECLARED: local Cargo manifests missing a registered path to {}: {}",
-                        self.target,
-                        missing.join(", ")
-                    ))
-                }
-            }
+            super::require_coverage(coverage, || {
+                let missing = names
+                    .into_iter()
+                    .zip(flags)
+                    .filter_map(|(name, ok)| (!ok).then_some(name.as_str()))
+                    .collect::<Vec<_>>();
+                format!(
+                    "E_INPUT_UNDECLARED: local Cargo manifests missing a registered path to {}: {}",
+                    self.target,
+                    missing.join(", ")
+                )
+            })
         }
     }
 }

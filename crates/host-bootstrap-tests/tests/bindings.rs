@@ -1133,6 +1133,71 @@ fn hosted_checksum_dispatch_retains_failure_and_delegation_skips_platform_lookup
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn managed_registration_rejects_empty_and_incomplete_coverage() {
+    use policy::managed_check::*;
+    assert_eq!(project_edges(true, None::<u8>, |_| panic!()), Ok(()));
+    assert_eq!(
+        project_edges(false, None::<u8>, |_| panic!()),
+        Err("invalid project_edges")
+    );
+    assert_eq!(
+        record_seed(Err("manifest"), |_| panic!()),
+        Err("manifest".into())
+    );
+    assert_eq!(record_seed(Ok(None), |_| panic!()), Ok(()));
+    assert_eq!(
+        record_seed(Ok(Some(b"file")), |id| {
+            assert_eq!(id, b"file");
+            Err("decode".into())
+        }),
+        Err("decode".into())
+    );
+    assert_eq!(
+        collect_coverage(Some("test-execution"), Some("other"), "target", || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        collect_coverage(Some("test-execution"), Some("target"), "target", || Err(
+            "missing seeds".into()
+        )),
+        Err("missing seeds".into())
+    );
+    assert_eq!(require_coverage(Coverage::Complete, || panic!()), Ok(()));
+    assert_eq!(
+        require_coverage(Coverage::Empty, || panic!()),
+        Err("Cargo reported no local manifests".into())
+    );
+    assert_eq!(
+        require_coverage(Coverage::Missing, || "path".into()),
+        Err("path".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn managed_report_preserves_separator_escape_and_write_errors() {
+    use policy::managed_check::*;
+    assert_eq!(report_separator::<(), _>(true, || panic!()), Ok(()));
+    assert_eq!(
+        report_separator(false, || Err("separator")),
+        Err("separator")
+    );
+    assert_eq!(
+        report_unit((), 126, |_, b| Err(b), |_, _| panic!()),
+        Err(126)
+    );
+    assert_eq!(
+        report_unit((), 127, |_, _| panic!(), |_, u| Err(u)),
+        Err(127)
+    );
+    assert_eq!(
+        report_unit((), 0xd800, |_, _| panic!(), |_, u| Err(u)),
+        Err(0xd800)
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
