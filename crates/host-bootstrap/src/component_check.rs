@@ -4,6 +4,103 @@ use super::managed_check as checks;
 use vstd::prelude::*;
 
 verus! {
+pub fn native_action<S,M:FnOnce(S,bool)->u8,O:FnOnce(S),F:FnOnce(S,bool)->u8,B:FnOnce(S)->u8,
+    T:FnOnce(S)->u8,L:FnOnce(S)->u8,C:FnOnce(S)->u8>(
+    state:S,step:Step,metadata:M,offline:O,format:F,build:B,test:T,library:L,sources:C,
+) -> (out:u8)
+    requires forall|b:bool| metadata.requires((state,b)),offline.requires((state,)),
+        forall|b:bool| format.requires((state,b)),build.requires((state,)),test.requires((state,)),
+        library.requires((state,)),sources.requires((state,)),
+    ensures match step {
+        Step::MetadataProduct => metadata.ensures((state,false),out),
+        Step::MetadataTests => metadata.ensures((state,true),out),
+        Step::Offline => out == 0 && offline.ensures((state,),()),
+        Step::FormatProduct => format.ensures((state,false),out),
+        Step::FormatTests => format.ensures((state,true),out),
+        Step::Build => build.ensures((state,),out),
+        Step::Test => test.ensures((state,),out),
+        Step::SelectLibrary => library.ensures((state,),out),
+        Step::CheckSources => sources.ensures((state,),out),
+    },
+{
+    match step {
+        Step::MetadataProduct => metadata(state,false),
+        Step::MetadataTests => metadata(state,true),
+        Step::Offline => { offline(state); 0 },
+        Step::FormatProduct => format(state,false),
+        Step::FormatTests => format(state,true),
+        Step::Build => build(state),
+        Step::Test => test(state),
+        Step::SelectLibrary => library(state),
+        Step::CheckSources => sources(state),
+    }
+}
+
+pub fn remember_program<T,F:FnOnce()->Option<T>>(proofs:bool,program:&mut T,lookup:F)
+    requires lookup.requires(()),
+    ensures if proofs { lookup.ensures((),Some(*final(program))) ||
+        (lookup.ensures((),None) && *final(program)==*old(program)) } else { *final(program)==*old(program) },
+{
+    if proofs {
+        if let Some(path)=lookup() { *program=path; }
+    }
+}
+
+pub fn source_status<'a,F:FnOnce(&'a str)->u8>(status:u8,registration:Option<&'a str>,bootstrap:bool,
+    default:&'a str,report:F) -> (out:u8)
+    requires forall|m:&'a str| report.requires((m,)),
+    ensures if status==0 { out==0 } else { match registration {
+        Some(message) => report.ensures((message,),out),
+        None => if bootstrap { out==status } else { report.ensures((default,),out) },
+    }},
+{
+    if status==0 { return 0; }
+    match registration {
+        Some(message) => report(message),
+        None => if bootstrap { status } else { report(default) },
+    }
+}
+
+pub fn phase_action<S,M:FnOnce(S)->u8,P:FnOnce(S)->u8,N:FnOnce(S,Step)->u8,
+    B:FnOnce(S)->u8,L:FnOnce(S)->u8,T:FnOnce(S)->u8,R:FnOnce(S)->u8>(
+    state:S,step:checks::PhaseStep,mkdir:M,physical:P,native:N,build:B,links:L,test:T,receipts:R,
+) -> (out:u8)
+    requires mkdir.requires((state,)),physical.requires((state,)),forall|s:Step| native.requires((state,s)),
+        build.requires((state,)),links.requires((state,)),test.requires((state,)),receipts.requires((state,)),
+    ensures match step {
+        checks::PhaseStep::Mkdir => mkdir.ensures((state,),out),
+        checks::PhaseStep::Physical => physical.ensures((state,),out),
+        checks::PhaseStep::Product => native.ensures((state,Step::FormatProduct),out),
+        checks::PhaseStep::Tests => native.ensures((state,Step::FormatTests),out),
+        checks::PhaseStep::Build => build.ensures((state,),out),
+        checks::PhaseStep::Prepare => links.ensures((state,),out),
+        checks::PhaseStep::Test => test.ensures((state,),out),
+        checks::PhaseStep::Library => native.ensures((state,Step::SelectLibrary),out),
+        checks::PhaseStep::Sources => native.ensures((state,Step::CheckSources),out),
+        checks::PhaseStep::Receipts => receipts.ensures((state,),out),
+    },
+{
+    match step {
+        checks::PhaseStep::Mkdir => mkdir(state),
+        checks::PhaseStep::Physical => physical(state),
+        checks::PhaseStep::Product => native(state,Step::FormatProduct),
+        checks::PhaseStep::Tests => native(state,Step::FormatTests),
+        checks::PhaseStep::Build => build(state),
+        checks::PhaseStep::Prepare => links(state),
+        checks::PhaseStep::Test => test(state),
+        checks::PhaseStep::Library => native(state,Step::SelectLibrary),
+        checks::PhaseStep::Sources => native(state,Step::CheckSources),
+        checks::PhaseStep::Receipts => receipts(state),
+    }
+}
+
+pub fn link_observation<E,F:FnOnce(E)>(read:Result<Vec<u8>,E>,report:F) -> (out:Vec<u8>)
+    requires forall|e:E| report.requires((e,)),
+    ensures match read { Ok(bytes) => out@==bytes@, Err(e) => out.len()==0 && report.ensures((e,),()) },
+{
+    match read { Ok(bytes) => bytes, Err(e) => { report(e); Vec::new() } }
+}
+
 pub fn component_entry<F:FnOnce(bool)->u8>(command:&[u8],run:F) -> (out:Option<u8>)
     requires run.requires((true,)),run.requires((false,)),
     ensures if command@ == b"component-check-v1"@ {
@@ -2007,64 +2104,73 @@ pub mod command {
     }
 
     impl Operations<Step> for Native<'_> {
-        // verus-boundary 5e15d178916230dd752c04960a9c902af300f1854fb9ba25e90c1c96f1456d14 Perform the chosen native_steps or dependency_steps effect between before_effect and stop_after_wait using the pending signal atomic.
+        // verus-boundary 82275e9f3cd3a2f165a10e137ceb49c2233588e13ac595f5aa9b3e7467dedf67 Read pending signals and run selected metadata, build and source commands through native_action and source_status.
         fn apply(&mut self, step: Step) -> u8 {
             let r = self.recipe;
             let pending = PENDING.load(Ordering::Relaxed);
             super::before_effect(pending, || {
-                let status =
-                    match step {
-                        Step::MetadataProduct => self.metadata(false),
-                        Step::MetadataTests => self.metadata(true),
-                        Step::Offline => {
-                            self.offline = true;
-                            0
-                        }
-                        Step::FormatProduct => self.format(&r.product, r.lines.format_product),
-                        Step::FormatTests => self.format(&r.tests, r.lines.format_tests),
-                        Step::Build => self.build(),
-                        Step::Test => self.test(),
-                        Step::SelectLibrary => self.select(),
-                        Step::CheckSources => {
-                            // Bash remembers the lookup from the first foreground call,
-                            // including the symlink name if the tool later disappears.
-                            if !r.proofs.is_empty() {
-                                if let Some(path) = super::super::development::executable(
-                                    OsStr::new("chrono-host-bootstrap"),
-                                ) {
-                                    self.proof_program = path;
-                                }
-                            }
-                            let status = Site(self.entry, r.lines.sources).foreground(
-                                self.child(&self.proof_program)
-                                    .args(["check-compiler-sources", "native"])
-                                    .arg(&self.library)
-                                    .args(&r.sources),
-                                self.bash3,
-                                || {
-                                    (
-                                        r.temporary.as_ref().map_or(r.lines.sources, |t| {
-                                            t.source_signal_line
-                                                .unwrap_or_else(|| t.cleanup_line.saturating_sub(1))
-                                        }),
-                                        source_check(r),
-                                    )
-                                },
-                            );
-                            if status == 0 {
-                                0
-                            } else {
-                                match &r.managed {
-                                    Some(Managed::Closure(plan)) => coverage(&plan.source_failure),
-                                    Some(Managed::Bootstrap(_)) => status,
-                                    _ => coverage(r.dependencies.as_ref().map_or(
-                                        "native library differs from required sources",
-                                        |d| d.source_failure.as_str(),
-                                    )),
-                                }
-                            }
-                        }
-                    };
+                let status = super::native_action(
+                    self,
+                    step,
+                    |native, tests| native.metadata(tests),
+                    |native| native.offline = true,
+                    |native, tests| {
+                        let (manifest, line) = if tests {
+                            (&r.tests, r.lines.format_tests)
+                        } else {
+                            (&r.product, r.lines.format_product)
+                        };
+                        native.format(manifest, line)
+                    },
+                    |native| native.build(),
+                    |native| native.test(),
+                    |native| native.select(),
+                    |native| {
+                        // Bash retains the first lookup for subsequent proof commands.
+                        super::remember_program(
+                            !r.proofs.is_empty(),
+                            &mut native.proof_program,
+                            || {
+                                super::super::development::executable(OsStr::new(
+                                    "chrono-host-bootstrap",
+                                ))
+                            },
+                        );
+                        let status = Site(native.entry, r.lines.sources).foreground(
+                            native
+                                .child(&native.proof_program)
+                                .args(["check-compiler-sources", "native"])
+                                .arg(&native.library)
+                                .args(&r.sources),
+                            native.bash3,
+                            || {
+                                (
+                                    r.temporary.as_ref().map_or(r.lines.sources, |t| {
+                                        t.source_signal_line
+                                            .unwrap_or_else(|| t.cleanup_line.saturating_sub(1))
+                                    }),
+                                    source_check(r),
+                                )
+                            },
+                        );
+
+                        let registration = match &r.managed {
+                            Some(Managed::Closure(plan)) => Some(plan.source_failure.as_str()),
+                            _ => None,
+                        };
+                        super::source_status(
+                            status,
+                            registration,
+                            matches!(&r.managed, Some(Managed::Bootstrap(_))),
+                            r.dependencies
+                                .as_ref()
+                                .map_or("native library differs from required sources", |d| {
+                                    d.source_failure.as_str()
+                                }),
+                            coverage,
+                        )
+                    },
+                );
                 super::stop_after_wait(status, PENDING.load(Ordering::Relaxed))
             })
         }
@@ -2559,15 +2665,19 @@ pub mod command {
         }
 
         impl Operations<policy::PhaseStep> for PhaseRun<'_, '_> {
-            // verus-boundary c14c34a6ec12be9599e1cea32624f1f5af02fc3ea6de2806eeffa4455bb1d07a Supply native directory, Cargo and compiler receipt effects to execute for the phase_steps plan.
+            // verus-boundary b57569c9c3a9d0f5974fd588f2fad998ab92a98c34a7114abf7d10916774fd31 Resolve directories and supply native Cargo, link and compiler operations to phase_action.
             fn apply(&mut self, step: policy::PhaseStep) -> u8 {
-                use policy::PhaseStep::*;
-                let native = &mut *self.native;
                 let plan = self.plan;
-                match step {
-                    Mkdir => Site(native.entry, plan.mkdir)
-                        .run(native.child("mkdir").arg("-p").arg(&native.target)),
-                    Physical => {
+                super::super::phase_action(
+                    self,
+                    step,
+                    |run| {
+                        let native = &mut *run.native;
+                        Site(native.entry, plan.mkdir)
+                            .run(native.child("mkdir").arg("-p").arg(&native.target))
+                    },
+                    |run| {
+                        let native = &mut *run.native;
                         native.target = match fs::canonicalize(&native.target) {
                             Ok(path) if path.is_dir() => path.into_os_string(),
                             result => {
@@ -2587,15 +2697,17 @@ pub mod command {
                         };
 
                         0
-                    }
-                    Product => native.apply(Step::FormatProduct),
-                    Tests => native.apply(Step::FormatTests),
-                    Build => native.build(),
-                    Prepare => execute(
-                        &crate::verified_bindings::hosted_setup::check_steps(plan.links.len()),
-                        self,
-                    ),
-                    Test => {
+                    },
+                    |run, step| run.native.apply(step),
+                    |run| run.native.build(),
+                    |run| {
+                        execute(
+                            &crate::verified_bindings::hosted_setup::check_steps(plan.links.len()),
+                            run,
+                        )
+                    },
+                    |run| {
+                        let native = &mut *run.native;
                         let mut path = Path::new(&native.target).join("debug").into_os_string();
                         path.push(":");
                         path.push(env::var_os("PATH").unwrap_or_default());
@@ -2607,16 +2719,14 @@ pub mod command {
                                 .args(["--", "--test-threads=2"])
                                 .env("PATH", path),
                         )
-                    }
-                    Library => native.apply(Step::SelectLibrary),
-                    Sources => native.apply(Step::CheckSources),
-                    Receipts => native.compiler_receipts(&plan.compiler, 0, false),
-                }
+                    },
+                    |run| run.native.compiler_receipts(&plan.compiler, 0, false),
+                )
             }
         }
 
         impl Operations<usize> for PhaseRun<'_, '_> {
-            // verus-boundary 8cc32a222071426a84b86ba5ecf7507d0f2dd259340d4199861a0f64953cb7db Run Cargo test compilation and readlink or ln with check_step and link_owner for each registered link.
+            // verus-boundary f4c4c68d88b854af9b1856e763ed92d77200e1209ef9e59c8b160b8f741bea8f Read native link output through link_observation and apply check_step and link_owner to each link.
             fn apply(&mut self, index: usize) -> u8 {
                 let native = &*self.native;
                 let plan = self.plan;
@@ -2634,20 +2744,19 @@ pub mod command {
                         let link = Path::new(&native.target)
                             .join("debug")
                             .join(&plan.links[position]);
-                        let mut current = match native
-                            .child("readlink")
-                            .arg(&link)
-                            .stdin(Stdio::inherit())
-                            .stderr(Stdio::inherit())
-                            .output()
-                        {
-                            Ok(out) => out.stdout,
-                            Err(error) => {
+                        let mut current = super::super::link_observation(
+                            native
+                                .child("readlink")
+                                .arg(&link)
+                                .stdin(Stdio::inherit())
+                                .stderr(Stdio::inherit())
+                                .output()
+                                .map(|out| out.stdout),
+                            |error| {
                                 Site(native.entry, plan.readlink)
                                     .launch_error(OsStr::new("readlink"), error);
-                                Vec::new()
-                            }
-                        };
+                            },
+                        );
                         current.truncate(crate::template::command_path_end(&current));
 
                         policy::link_owner(&current, plan.owner.as_bytes(), || {

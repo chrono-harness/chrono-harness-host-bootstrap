@@ -2227,6 +2227,89 @@ fn owner_fixed_source_errors_cannot_fall_back_or_skip_installed_files() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn component_sources_keep_native_failures_and_the_selected_program() {
+    use policy::component_check::*;
+    let mut program = 7;
+    remember_program(false, &mut program, || panic!());
+    remember_program(true, &mut program, || None);
+    assert_eq!(program, 7);
+    remember_program(true, &mut program, || Some(8));
+    assert_eq!(program, 8);
+    assert_eq!(
+        source_status(0, Some("closure"), false, "fallback", |_| panic!()),
+        0
+    );
+    assert_eq!(source_status(17, None, true, "fallback", |_| panic!()), 17);
+    assert_eq!(
+        source_status(17, Some("closure"), false, "fallback", |s| {
+            assert_eq!(s, "closure");
+            1
+        }),
+        1
+    );
+    assert_eq!(
+        native_action(
+            3,
+            Step::CheckSources,
+            |_, _| panic!(),
+            |_| panic!(),
+            |_, _| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |s| s
+        ),
+        3
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_phase_checks_sources_before_receipts_and_keeps_link_errors() {
+    use policy::component_check::*;
+    use policy::managed_check::PhaseStep;
+    assert_eq!(
+        phase_action(
+            5,
+            PhaseStep::Sources,
+            |_| panic!(),
+            |_| panic!(),
+            |n, s| {
+                assert!(matches!(s, Step::CheckSources));
+                n
+            },
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!()
+        ),
+        5
+    );
+    assert_eq!(
+        phase_action(
+            8,
+            PhaseStep::Receipts,
+            |_| panic!(),
+            |_| panic!(),
+            |_, _| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |n| n
+        ),
+        8
+    );
+    let mut error = None;
+    assert!(link_observation(Err(7), |code| error = Some(code)).is_empty());
+    assert_eq!(error, Some(7));
+    assert_eq!(
+        link_observation(Ok::<_, u8>(b"target".to_vec()), |_| panic!()),
+        b"target"
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
