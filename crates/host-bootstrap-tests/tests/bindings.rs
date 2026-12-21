@@ -1799,6 +1799,123 @@ fn template_early_zero_still_stops_compiler_binding() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn component_recipe_errors_and_split_dispatch_preserve_precedence() {
+    use policy::component_check::*;
+    assert_eq!(
+        component_recipe(Mode::Usage, Err::<u8, _>("decode"), |_| panic!()),
+        Err(RecipeError::Usage)
+    );
+    assert_eq!(
+        component_recipe(Mode::Native, Err::<u8, _>("decode"), |_| panic!()),
+        Err(RecipeError::Decode("decode"))
+    );
+    assert_eq!(
+        component_recipe(Mode::Usage, Ok::<_, u8>(7), |_| false),
+        Err(RecipeError::Incompatible)
+    );
+    assert_eq!(
+        run_component(
+            Err(true),
+            || panic!(),
+            || panic!(),
+            || panic!(),
+            || 9,
+            || panic!()
+        ),
+        9
+    );
+    assert_eq!(
+        run_component(
+            Err(false),
+            || panic!(),
+            || panic!(),
+            || panic!(),
+            || panic!(),
+            || {}
+        ),
+        2
+    );
+    assert_eq!(
+        run_component(
+            Ok(Mode::Native),
+            || panic!(),
+            || panic!(),
+            || 17,
+            || panic!(),
+            || panic!()
+        ),
+        17
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_install_does_not_fall_back_after_a_managed_failure() {
+    use policy::component_check::*;
+    use policy::managed_check::Installer;
+    assert_eq!(
+        run_local(
+            LocalStep::Install,
+            Some(31),
+            |code| code,
+            || panic!(),
+            || panic!()
+        ),
+        31
+    );
+    assert_eq!(
+        run_local(LocalStep::Run, Some(1), |_| panic!(), || panic!(), || 17),
+        17
+    );
+    assert_eq!(
+        install_with::<u8, _, _, _, _>(
+            Installer::Missing,
+            || panic!(),
+            || panic!(),
+            || {},
+            |_| panic!()
+        ),
+        1
+    );
+    assert_eq!(
+        install_with(
+            Installer::Hosted,
+            || 8,
+            || panic!(),
+            || panic!(),
+            |code| code
+        ),
+        8
+    );
+    assert_eq!(
+        install_with(Installer::Mise, || panic!(), || 9, || panic!(), |code| code),
+        9
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_selection_keeps_the_program_on_library_failure() {
+    use policy::component_check::*;
+    let (mut program, mut library) = (1, 2);
+    assert_eq!(choose_library(1, Some(3), |a, b| a + b, |_| panic!()), 4);
+    assert_eq!(save_library(None::<u8>, |_| panic!(), || 5), 5);
+    assert_eq!(save_candidate(Err(10), &mut program, &mut library), 10);
+    assert_eq!((program, library), (1, 2));
+    assert_eq!(
+        save_candidate(Ok((3, Err(11))), &mut program, &mut library),
+        11
+    );
+    assert_eq!((program, library), (3, 2));
+    assert_eq!(
+        save_candidate(Ok((4, Ok(5))), &mut program, &mut library),
+        0
+    );
+    assert_eq!((program, library), (4, 5));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
