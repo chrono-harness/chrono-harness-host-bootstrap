@@ -4,6 +4,136 @@ use super::managed_check as checks;
 use vstd::prelude::*;
 
 verus! {
+pub fn directory_action<S,C,K,R,D>(step:DirectoryStep,state:S,create:C,check:K,retain:R,remove:D)
+    -> (status:u8)
+    where C:FnOnce(S)->u8,K:FnOnce(S)->u8,R:FnOnce(S,u8)->u8,D:FnOnce(S)->u8,
+    requires create.requires((state,)),check.requires((state,)),remove.requires((state,)),
+        forall|code:u8| retain.requires((state,code)),
+    ensures match step {
+        DirectoryStep::Create=>create.ensures((state,),status),
+        DirectoryStep::Check=>check.ensures((state,),status),
+        DirectoryStep::Retain(c)=>retain.ensures((state,c),status),
+        DirectoryStep::Remove=>remove.ensures((state,),status),
+    },
+{
+    match step {
+        DirectoryStep::Create=>create(state),
+        DirectoryStep::Check=>check(state),
+        DirectoryStep::Retain(c)=>retain(state,c),
+        DirectoryStep::Remove=>remove(state),
+    }
+}
+
+pub fn allocate_directory<G,T,P,M,C>(mkdir:u8,prepare:P,mktemp:M,claim:C) -> (out:u8)
+    where P:FnOnce()->Result<G,u8>,M:FnOnce()->Result<T,u8>,C:FnOnce(G,T)->u8,
+    requires prepare.requires(()),mktemp.requires(()),forall|g:G,t:T| claim.requires((g,t)),
+    ensures if mkdir!=0 {out==mkdir} else {
+        prepare.ensures((),Err::<G,u8>(out)) ||
+        exists|g:G| #[trigger] prepare.ensures((),Ok::<G,u8>(g)) && (
+            mktemp.ensures((),Err::<T,u8>(out)) ||
+            exists|t:T| #[trigger] mktemp.ensures((),Ok::<T,u8>(t)) && claim.ensures((g,t),out))
+    },
+{
+    if mkdir!=0 {return mkdir;}
+    let gate=match prepare() {Err(code)=>return code,Ok(g)=>g};
+    let path=match mktemp() {Err(code)=>return code,Ok(t)=>t};
+    claim(gate,path)
+}
+
+pub fn temporary_output<T,E,F:FnOnce(E)->u8>(output:Result<(bool,u8,T),E>,failed:F)
+    -> (out:Result<T,u8>)
+    requires forall|e:E| failed.requires((e,)),
+    ensures match output {
+        Err(e)=>out.is_err() && failed.ensures((e,),out->Err_0),
+        Ok((success,code,path))=>out==if success {Ok(path)} else {Err(code)},
+    },
+{
+    match output {
+        Err(e)=>Err(failed(e)),
+        Ok((true,_,path))=>Ok(path),
+        Ok((false,code,_))=>Err(code),
+    }
+}
+
+pub fn with_location<T,L,E,A,B,F>(cwd:Result<T,E>,location:A,run:B,error:F) -> (status:u8)
+    where A:FnOnce(&T)->Result<L,E>,B:FnOnce(T,L)->u8,F:FnOnce(E)->u8,
+    requires forall|t:&T| location.requires((t,)),forall|t:T,l:L| run.requires((t,l)),forall|e:E| error.requires((e,)),
+    ensures match cwd {
+        Err(e)=>error.ensures((e,),status),
+        Ok(t)=>(exists|e:E| #[trigger] location.ensures((&t,),Err::<L,E>(e)) && error.ensures((e,),status)) ||
+            (exists|l:L| #[trigger] location.ensures((&t,),Ok::<L,E>(l)) && run.ensures((t,l),status)),
+    },
+{
+    let t=match cwd {Err(e)=>return error(e),Ok(t)=>t};
+    match location(&t) {Err(e)=>error(e),Ok(l)=>run(t,l)}
+}
+
+pub fn remember_signal<C:FnOnce(i32,i32),S:FnOnce(i32)>(signal:i32,interrupt:i32,cas:C,store:S)
+    requires cas.requires((0i32,signal)),store.requires((signal,)),
+    ensures if signal==interrupt {cas.ensures((0i32,signal),())} else {store.ensures((signal,),())},
+{
+    if signal_if_empty(signal,interrupt) {cas(0,signal);} else {store(signal);}
+}
+
+pub fn signal_result<E,F:FnOnce()->E>(code:i32,error:F) -> (out:Result<(),E>)
+    requires error.requires(()),
+    ensures if code==0 {out==Ok(())} else {out.is_err() && error.ensures((),out->Err_0)},
+{
+    if code==0 {Ok(())} else {Err(error())}
+}
+
+pub fn save_handler<T,E>(saved:&mut Vec<(i32,T)>,signal:i32,installed:Result<Option<T>,E>)
+    -> (out:Result<(),E>)
+    ensures match installed {
+        Err(e)=>out==Err(e) && final(saved)@==old(saved)@,
+        Ok(None)=>out==Ok(()) && final(saved)@==old(saved)@,
+        Ok(Some(handler))=>out==Ok(()) && final(saved)@==old(saved)@.push((signal,handler)),
+    },
+{
+    if let Some(handler)=installed? {saved.push((signal,handler));}
+    Ok(())
+}
+
+pub fn observe_signal<F:FnOnce(i32,i32)>(parent:i32,child:Option<i32>,cas:F) -> (next:i32)
+    requires forall|n:i32| cas.requires((parent,n)),
+    ensures next==if parent==2 && child!=Some(2i32) {0i32} else {parent},
+        next!=parent ==> cas.ensures((parent,next),()),
+{
+    let next=pending_after_wait(parent,child);
+    if next!=parent {cas(parent,next);}
+    next
+}
+
+pub fn finish_signal<F:FnOnce(i32)>(code:u8,signal:i32,raise:F) -> (out:u8)
+    requires raise.requires((signal,)),
+    ensures if signal==0 {out==code} else {raise.ensures((signal,),()) && out!=0},
+        1<=signal<=127 ==> out as int==128+signal as int,
+{
+    if signal!=0 {raise(signal);}
+    stop_after_wait(code,signal)
+}
+
+pub fn report_foreground<S,L,O,N,B,P,X>(result:Result<(S,bool,SignalReport),u8>,
+    observe:O,name:N,label:B,pipeline:P,exit:X) -> (code:u8)
+    where O:FnOnce(&S),N:FnOnce(&S)->Option<L>,B:FnOnce(L),P:FnOnce(&S),X:FnOnce(S)->u8,
+    requires forall|s:&S| observe.requires((s,)),forall|s:&S| name.requires((s,)),
+        forall|l:L| label.requires((l,)),forall|s:&S| pipeline.requires((s,)),forall|s:S| exit.requires((s,)),
+    ensures match result {
+        Err(e)=>code==e,
+        Ok((s,watch,report))=>exit.ensures((s,),code) && (watch ==> observe.ensures((&s,),()))
+            && (name.ensures((&s,),None::<L>) || exists|l:L| #[trigger] name.ensures((&s,),Some(l)) &&
+                match report {SignalReport::Quiet=>true,SignalReport::Label=>label.ensures((l,),()),
+                    SignalReport::Pipeline=>pipeline.ensures((&s,),())}),
+    },
+{
+    let (status,watch,report)=match result {Err(code)=>return code,Ok(v)=>v};
+    if watch {observe(&status);}
+    if let Some(l)=name(&status) {
+        match report {SignalReport::Quiet=>(),SignalReport::Label=>label(l),SignalReport::Pipeline=>pipeline(&status)}
+    }
+    exit(status)
+}
+
 pub fn native_action<S,M:FnOnce(S,bool)->u8,O:FnOnce(S),F:FnOnce(S,bool)->u8,B:FnOnce(S)->u8,
     T:FnOnce(S)->u8,L:FnOnce(S)->u8,C:FnOnce(S)->u8>(
     state:S,step:Step,metadata:M,offline:O,format:F,build:B,test:T,library:L,sources:C,
@@ -1094,19 +1224,22 @@ pub mod command {
     // of --native. Never run cleanup, allocate or print inside the handler.
     static PENDING: AtomicI32 = AtomicI32::new(0);
 
-    // verus-boundary acd76c50a6fc0d19e120b9b218fe519ef18d517684df9ee562b0e69ad85b289b Update the native pending signal atomic with compare_exchange or store per signal_if_empty.
+    // verus-boundary 5b144c0020dc9a7e2ec9ce64e2d8fb13101fd57d69e535745366b3c6cff18996 Supply atomic compare_exchange and store to remember_signal in the Unix handler.
     extern "C" fn remember(signal: i32) {
-        if super::signal_if_empty(signal, libc::SIGINT) {
-            let _ = PENDING.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
-        } else {
-            PENDING.store(signal, Ordering::Relaxed);
-        }
+        super::remember_signal(
+            signal,
+            libc::SIGINT,
+            |old, next| {
+                let _ = PENDING.compare_exchange(old, next, Ordering::Relaxed, Ordering::Relaxed);
+            },
+            |next| PENDING.store(next, Ordering::Relaxed),
+        );
     }
 
     struct Signals(Vec<(i32, libc::sigaction)>);
 
     impl Signals {
-        // verus-boundary b1dcfbe87b0ab5a9f85a434eed29fb1a5192b1829f6108f4cd6e582522b0ad3f Inspect and install Unix sigaction dispositions via install_signal while retaining original handlers for Drop.
+        // verus-boundary 2811fdf61a493217fa4dc8e2819e2f0f38f65af2e10df62884b94d66056c47c7 Supply sigaction calls, previous dispositions and errno to signal_result, install_signal and save_handler.
         fn install() -> io::Result<Self> {
             let mut saved = Self(Vec::new());
             for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
@@ -1114,38 +1247,37 @@ pub mod command {
                 // Use a new empty mask, leaving inherited ignores unchanged.
                 unsafe {
                     let mut old = std::mem::zeroed::<libc::sigaction>();
-                    if libc::sigaction(signal, std::ptr::null(), &mut old) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    let installed =
+                    super::signal_result(
+                        libc::sigaction(signal, std::ptr::null(), &mut old),
+                        io::Error::last_os_error,
+                    )?;
+                    let installed: io::Result<_> =
                         super::install_signal(old.sa_sigaction == libc::SIG_IGN, || {
                             let mut handler = std::mem::zeroed::<libc::sigaction>();
                             handler.sa_sigaction = remember as *const () as libc::sighandler_t;
                             handler.sa_flags = libc::SA_RESTART;
                             libc::sigemptyset(&mut handler.sa_mask);
-                            if libc::sigaction(signal, &handler, std::ptr::null_mut()) != 0 {
-                                return Err(io::Error::last_os_error());
-                            }
+                            super::signal_result(
+                                libc::sigaction(signal, &handler, std::ptr::null_mut()),
+                                io::Error::last_os_error,
+                            )?;
                             Ok(old)
-                        })?;
-                    if let Some(previous) = installed {
-                        saved.0.push((signal, previous));
-                    }
+                        });
+                    super::save_handler(&mut saved.0, signal, installed)?;
                 }
             }
             Ok(saved)
         }
 
-        // verus-boundary 19bd428894ff9fd25e33c4adb0eff24cd471b340d067ab54f12e9f44f8f9b4ee Restore OS dispositions and re-raise the pending signal before returning stop_after_wait.
+        // verus-boundary 8f9dfb6d6f2ebcd49b7179a0b57843737ba0571c07994853a4596cf94c4de1f4 Drop the saved dispositions and supply the pending atomic value and Unix raise call to finish_signal.
         fn finish(self, code: u8) -> u8 {
             drop(self);
             let signal = PENDING.swap(0, Ordering::Relaxed);
-            if signal != 0 {
+            super::finish_signal(code, signal, |signal| {
                 // SAFETY: the original disposition is restored. Only signal
                 // this process, after the directory removal command has exited.
                 unsafe { libc::raise(signal) };
-            }
-            super::stop_after_wait(code, signal)
+            })
         }
     }
 
@@ -1159,13 +1291,12 @@ pub mod command {
         }
     }
 
-    // verus-boundary 354008df6e52eeed8092b243b88a6146a728d4eb6c44d3e9dd28b68ccff6fef1 Atomically apply pending_after_wait to the current handler state.
+    // verus-boundary 565a58c8e1f7982371cf0e90bb59a69720d66e790028546d86d28d4a1269676d Bind atomic load and compare_exchange for the child result to observe_signal.
     fn observe_child(signal: Option<i32>) {
         let parent = PENDING.load(Ordering::Relaxed);
-        let next = super::pending_after_wait(parent, signal);
-        if next != parent {
+        super::observe_signal(parent, signal, |parent, next| {
             let _ = PENDING.compare_exchange(parent, next, Ordering::Relaxed, Ordering::Relaxed);
-        }
+        });
     }
 
     // Source positions belong to the host whose original Bash diagnostics callers see.
@@ -1425,41 +1556,33 @@ pub mod command {
             })
         }
 
-        // verus-boundary 2d9250e3b09dae2f3aea0df42bf471ebdab7da1a594f2c30b04ab4276c37b769 Feed the native wait result and command path to foreground, then apply its signal and reporting instructions.
+        // verus-boundary 796a53f6f8bc7cad986712d23631350561f473b262c2c05cfea6fa26dc834132 Supply OS wait, signal, pid and terminal effects to foreground and report_foreground.
         fn foreground(
             &self,
             cmd: &mut Command,
             bash3: Option<bool>,
             source: impl FnOnce() -> (usize, String),
         ) -> u8 {
-            use super::SignalReport;
-            let result = self.wait(cmd);
-            let ((pid, status), observe, report) = match super::foreground(
-                result,
+            let waited = super::foreground(
+                self.wait(cmd),
                 bash3,
                 cmd.get_program().as_bytes().contains(&b'/'),
                 cmd.get_program() == "rm",
-            ) {
-                Ok(result) => result,
-                Err(code) => return code,
-            };
-            if observe {
-                observe_child(status.signal());
-            }
-            if let Some((label, _)) = signal_name(status) {
-                match report {
-                    SignalReport::Quiet => (),
-                    SignalReport::Label => eprintln!("{label}"),
-                    SignalReport::Pipeline => {
-                        let (line, command) = source();
-                        Site(self.0, line).report(
-                            1,
-                            format_args!("{} {command}", pipeline_member(pid, status)),
-                        );
-                    }
-                }
-            }
-            status_code(status)
+            );
+            super::report_foreground(
+                waited,
+                |(_, status)| observe_child(status.signal()),
+                |(_, status)| signal_name(*status).map(|(name, _)| name),
+                |label| eprintln!("{label}"),
+                |&(pid, status)| {
+                    let (line, command) = source();
+                    Site(self.0, line).report(
+                        1,
+                        format_args!("{} {command}", pipeline_member(pid, status)),
+                    );
+                },
+                |(_, status)| status_code(status),
+            )
         }
 
         // verus-boundary dea89b2b36c040876ef16cda36cbc27018307dcc6e29ce8db173a072c7cb2dd5 Observe exec failure and the shell version and render the selected diagnostic for command_diagnostic.
@@ -2239,70 +2362,80 @@ pub mod command {
     }
 
     impl Operations<super::DirectoryStep> for Directory<'_> {
-        // verus-boundary eff1276297078b29656900f8b95798c59e502e3bbef0e9902bed35312df2d742 Run one temporary directory effect, passing the pending signal and native guard to cleanup_guard before releasing or retaining.
+        // verus-boundary e1e9eb3df8122cc7405c48fe350a451c0f5086cbbbf0eaed3ca4158e4be6c5e8 Bind directory_action to the native runner and guard lifetime, with pending signal and removal via cleanup_guard.
         fn apply(&mut self, step: super::DirectoryStep) -> u8 {
-            use super::DirectoryStep::*;
-            match step {
-                Create => self.create(),
-                Check => run_native(
-                    self.recipe,
-                    self.entry,
-                    self.scratch.clone(),
-                    Some(self.bash3),
-                    &mut self.test_git,
-                ),
-                Retain(code) => self.protection.take().unwrap().retain(&self.scratch, code),
-                Remove => {
-                    let guard = self.protection.take().unwrap();
+            super::directory_action(
+                step,
+                self,
+                |state| state.create(),
+                |state| {
+                    run_native(
+                        state.recipe,
+                        state.entry,
+                        state.scratch.clone(),
+                        Some(state.bash3),
+                        &mut state.test_git,
+                    )
+                },
+                |state, code| {
+                    state
+                        .protection
+                        .take()
+                        .unwrap()
+                        .retain(&state.scratch, code)
+                },
+                |state| {
+                    let guard = state.protection.take().unwrap();
                     let signal = PENDING.load(Ordering::Relaxed);
                     super::cleanup_guard(
                         guard,
                         signal,
-                        |guard, code| guard.retain(&self.scratch, code),
+                        |guard, code| guard.retain(&state.scratch, code),
                         |guard| {
                             guard
-                                .release(&self.scratch, || {
+                                .release(&state.scratch, || {
                                     let target =
                                         nonempty("CARGO_TARGET_DIR").unwrap_or_else(|| {
-                                            self.scratch.join("cargo").into_os_string()
+                                            state.scratch.join("cargo").into_os_string()
                                         });
                                     Site(
-                                        self.entry,
-                                        super::trap_line(self.bash3, self.temporary.cleanup_line),
+                                        state.entry,
+                                        super::trap_line(state.bash3, state.temporary.cleanup_line),
                                     )
                                     .foreground(
                                         Command::new("rm")
                                             .envs(
-                                                self.test_git
+                                                state
+                                                    .test_git
                                                     .iter()
                                                     .map(|p| ("CHRONO_TEST_GIT", p)),
                                             )
                                             .args(["-rf", "--"])
-                                            .arg(&self.scratch)
-                                            .env("TMPDIR", &self.scratch)
+                                            .arg(&state.scratch)
+                                            .env("TMPDIR", &state.scratch)
                                             .env("CARGO_TARGET_DIR", target),
-                                        Some(self.bash3),
+                                        Some(state.bash3),
                                         || {
-                                            let last = self.recipe.proofs.last().map_or_else(
-                                                || source_check(self.recipe),
+                                            let last = state.recipe.proofs.last().map_or_else(
+                                                || source_check(state.recipe),
                                                 |proof| proof.signal_command.clone(),
                                             );
-                                            (self.temporary.cleanup_line, last)
+                                            (state.temporary.cleanup_line, last)
                                         },
                                     )
                                 })
                                 .unwrap_or_else(|e| {
-                                    Site(self.entry, self.temporary.cleanup_line).report(1, e)
+                                    Site(state.entry, state.temporary.cleanup_line).report(1, e)
                                 })
                         },
                     )
-                }
-            }
+                },
+            )
         }
     }
 
     impl Directory<'_> {
-        // verus-boundary 1ce2bb7a397118647223db287bb9ceb9f08802ea5c40b939f3014bc0dbf62beb Create the native scratch directory and feed its claim and error reporter to protect_directory.
+        // verus-boundary e3567df2830ace6fc17cd5d096da710d95e3adda4ea5bf8659ad80060ca1661f Supply cwd, mkdir, gate, mktemp and lease operations to with_location, allocate_directory, temporary_output and protect_directory.
         fn create(&mut self) -> u8 {
             let Self {
                 recipe,
@@ -2310,44 +2443,52 @@ pub mod command {
                 temporary,
                 ..
             } = *self;
-            let cwd = match env::current_dir() {
-                Ok(cwd) => cwd,
-                Err(error) => return Site(entry, recipe.lines.scratch_owner).report(1, error),
-            };
-            let business = match ComponentScratch::location(&cwd, &temporary.root) {
-                Ok(business) => business,
-                Err(error) => return Site(entry, recipe.lines.scratch_owner).report(1, error),
-            };
-            let root = cwd.join(business);
-            let status = Site(entry, recipe.lines.scratch_owner)
-                .run(Command::new("mkdir").arg("-p").arg(&root));
-            if status != 0 {
-                return status;
-            }
-            let gate = match ComponentScratch::prepare(&cwd, business) {
-                Ok(gate) => gate,
-                Err(error) => return Site(entry, recipe.lines.scratch_owner).report(1, error),
-            };
-            let output = Command::new("mktemp")
-                .arg("-d")
-                .arg(root.join("check-XXXXXXXXXXXXXXXX"))
-                .stdin(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .output();
-            let mut bytes = match output {
-                Ok(result) if result.status.success() => result.stdout,
-                Ok(result) => return status_code(result.status),
-                Err(error) => {
-                    return Site(entry, recipe.lines.scratch)
-                        .launch_error(OsStr::new("mktemp"), error);
-                }
-            };
-            bytes.truncate(crate::template::command_path_end(&bytes));
-            self.scratch = PathBuf::from(OsString::from_vec(bytes));
-            super::protect_directory(
-                &mut self.protection,
-                ComponentScratch::claim(cwd, business, gate, &self.scratch),
-                |error| Site(entry, recipe.lines.scratch).report(1, error),
+            let owner = Site(entry, recipe.lines.scratch_owner);
+            super::with_location(
+                env::current_dir(),
+                |cwd| ComponentScratch::location(cwd, &temporary.root),
+                |cwd, business| {
+                    let root = cwd.join(business);
+                    let mkdir = owner.run(Command::new("mkdir").arg("-p").arg(&root));
+                    super::allocate_directory(
+                        mkdir,
+                        || {
+                            ComponentScratch::prepare(&cwd, business)
+                                .map_err(|error| owner.report(1, error))
+                        },
+                        || {
+                            let output = Command::new("mktemp")
+                                .arg("-d")
+                                .arg(root.join("check-XXXXXXXXXXXXXXXX"))
+                                .stdin(Stdio::inherit())
+                                .stderr(Stdio::inherit())
+                                .output();
+                            super::temporary_output(
+                                output.map(|result| {
+                                    (
+                                        result.status.success(),
+                                        status_code(result.status),
+                                        result.stdout,
+                                    )
+                                }),
+                                |error| {
+                                    Site(entry, recipe.lines.scratch)
+                                        .launch_error(OsStr::new("mktemp"), error)
+                                },
+                            )
+                        },
+                        |gate, mut bytes| {
+                            bytes.truncate(crate::template::command_path_end(&bytes));
+                            self.scratch = PathBuf::from(OsString::from_vec(bytes));
+                            super::protect_directory(
+                                &mut self.protection,
+                                ComponentScratch::claim(cwd.clone(), business, gate, &self.scratch),
+                                |error| Site(entry, recipe.lines.scratch).report(1, error),
+                            )
+                        },
+                    )
+                },
+                |error| owner.report(1, error),
             )
         }
     }
