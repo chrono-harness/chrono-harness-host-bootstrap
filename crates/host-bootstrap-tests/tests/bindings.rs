@@ -856,6 +856,301 @@ fn storage_rejection_precedes_flags_and_stops_at_the_first_conflict() {
 }
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn retained_session_checks_framing_before_using_descriptors() {
+    use policy::retention::*;
+    assert!(!live_session(0));
+    assert!(live_session(1));
+    assert_eq!(send_request(Err("json"), || panic!()), Err("json"));
+    assert_eq!(send_request(Ok(()), || Err("newline")), Err("newline"));
+    for (n, marker, truncated) in [(1, 1, true), (0, 1, false), (1, 0, false)] {
+        assert!(receive_rights(n, marker, truncated, || panic!()).is_err());
+    }
+    assert_eq!(receive_rights(1, 1, false, || Ok(3)), Ok(3));
+    assert_eq!(
+        receive_rights(1, 1, false, || Err("io".into())),
+        Err("io".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn retained_handles_close_once_even_after_a_lost_reply() {
+    use policy::retention::*;
+    assert_eq!(retained_handle(None::<u8>, |_| panic!()), None::<u8>);
+    assert_eq!(retained_handle(Some(7), |token| token + 1), Some(8));
+    let mut active = true;
+    assert_eq!(close_publication(&mut active, || Err("lost")), Err("lost"));
+    assert!(!active);
+    assert_eq!(close_publication::<(), _>(&mut active, || panic!()), Ok(()));
+    active = true;
+    assert_eq!(complete_once(&mut active, || Err("io")), Err("io"));
+    assert_eq!(close_publication::<(), _>(&mut active, || panic!()), Ok(()));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn profile_preserves_registration_sources_and_operation_roles() {
+    use chrono_host_bootstrap::profile::*;
+    let first = vec!["prepare".into()];
+    let rest = vec!["build".into(), "install".into()];
+    for (index, name, prerequisite) in [
+        (0, "prepare", true),
+        (1, "build", false),
+        (2, "install", false),
+    ] {
+        let (actual, early) = registration_step(&first, &rest, index);
+        assert_eq!((actual.as_str(), early), (name, prerequisite));
+    }
+    let (config, projects, registry) = (vec![1], vec![2], vec![3]);
+    for (name, value) in [
+        ("cfg", "1"),
+        ("projects", "2"),
+        ("registry", "3"),
+        ("script", "4"),
+    ] {
+        assert_eq!(
+            registration_digest(
+                name,
+                ("cfg", &config),
+                ("projects", &projects),
+                ("registry", &registry),
+                || {
+                    assert_eq!(name, "script");
+                    Ok(vec![4])
+                },
+                |data| data[0].to_string()
+            ),
+            Ok(value.into())
+        );
+    }
+    assert_eq!(
+        registration_digest(
+            "other",
+            ("cfg", &config),
+            ("projects", &projects),
+            ("registry", &registry),
+            || Err("read".into()),
+            |_| panic!()
+        ),
+        Err("read".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn profile_checks_sources_before_installation_destinations() {
+    use chrono_host_bootstrap::profile::*;
+    assert_eq!(owner_paths(Some(1), Some(2), Err, |_| panic!()), Err(1));
+    assert_eq!(owner_paths(None::<u8>, Some(2), |_| panic!(), Err), Err(2));
+    assert_eq!(
+        installation_paths("bad", "bin", |name, prefix| {
+            assert_eq!((name, prefix), ("bad", ""));
+            Err("source")
+        }),
+        Err("source")
+    );
+    assert_eq!(
+        installation_paths("src", "bin", |name, prefix| {
+            match (name, prefix) {
+                ("src", "") => Ok(()),
+                ("bin", ".chrono-harness/bin/") => Err("target"),
+                _ => panic!(),
+            }
+        }),
+        Err("target")
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn declared_compiler_and_platform_must_match_real_observations() {
+    use chrono_host_bootstrap::bindings::*;
+    assert!(!bindings_required(None));
+    assert!(bindings_required(Some(true)));
+    assert!(registry_input::<u8>(None).is_err());
+    assert_eq!(
+        platform_tools(None::<u8>, || "missing".into()),
+        Err("missing".into())
+    );
+    assert_eq!(platform_tools(Some(7), || panic!()), Ok(7));
+    assert_eq!(
+        inherited_compiler::<_, u8, (), _>(Some(("empty", true)), |_| panic!()),
+        Ok(None)
+    );
+    assert_eq!(
+        inherited_compiler::<_, u8, _, _>(Some(("bad", false)), Err),
+        Err("bad")
+    );
+    assert_eq!(
+        regular_executable(Err("stat".into()), || panic!()),
+        Err("stat".into())
+    );
+    assert_eq!(
+        regular_executable(Ok(false), || "link".into()),
+        Err("link".into())
+    );
+    assert_eq!(regular_executable(Ok(true), || panic!()), Ok(()));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn sdk_assignments_keep_order_and_probe_errors() {
+    use chrono_host_bootstrap::environment::*;
+    assert!(assign_explicit(b"BAD=KEY", b"value", || panic!()).is_err());
+    let values = sdk_environment(Vec::new(), "stable", Some(false), |mut log, key, value| {
+        log.push((key, value));
+        log
+    });
+    assert_eq!(
+        values,
+        [
+            ("RUSTUP_TOOLCHAIN", "stable"),
+            ("CARGO_TERM_COLOR", "never"),
+            ("CARGO_INCREMENTAL", "0")
+        ]
+    );
+    assert_eq!(sdk_environment(0, "stable", None, |n, _, _| n + 1), 2);
+    assert_eq!(
+        sdk_versions::<u8, u8, _, _, _>(|| Err("cargo"), || panic!()),
+        Err("cargo")
+    );
+    assert_eq!(
+        sdk_versions::<_, u8, _, _, _>(|| Ok(1), || Err("rustc")),
+        Err("rustc")
+    );
+    assert_eq!(
+        sdk_versions::<_, _, (), _, _>(|| Ok(1), || Ok(2)),
+        Ok((1, 2))
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
+    use chrono_host_bootstrap::construction::*;
+    let mut log = Vec::new();
+    assert_eq!(
+        dispatch_operation(
+            &mut log,
+            Some(7),
+            || panic!(),
+            |log, row| log.push(row),
+            |_, _: u8| Err("unexpected")
+        ),
+        Ok(())
+    );
+    assert_eq!(log, [7]);
+    assert_eq!(
+        dispatch_operation(
+            (),
+            None::<u8>,
+            || 3,
+            |_, _| panic!(),
+            |_, method| Err(method)
+        ),
+        Err(3)
+    );
+    assert!(selected_sdk::<u8>(None).is_err());
+    assert!(
+        step_program::<u8, u8, _, _, _>(
+            "configured",
+            None,
+            |_| panic!(),
+            |_| panic!(),
+            || panic!()
+        )
+        .is_err()
+    );
+    for (tool, expected) in [("cargo", 2), ("rustc", 3), ("other", 4)] {
+        assert_eq!(
+            step_program(tool, Some(2), |x| x, |x| x + 1, || Ok(4)),
+            Ok(expected)
+        );
+    }
+    let mut source = Some("old");
+    assert_eq!(
+        adopt_reuse::<_, u8, _>(&mut source, Err("query")),
+        Err("query")
+    );
+    assert_eq!(source, Some("old"));
+    assert_eq!(adopt_reuse(&mut source, Ok::<_, ()>((None, 8))), Ok(8));
+    assert_eq!(source, None);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn selection_and_installation_keep_the_first_failure() {
+    use chrono_host_bootstrap::construction::*;
+    assert!(configured_parent::<u8>(None).is_err());
+    assert_eq!(
+        record_selection(
+            (),
+            Some("bindings"),
+            Some("host"),
+            |_, b| Err(b),
+            |_, _| panic!()
+        ),
+        Err("bindings")
+    );
+    assert_eq!(
+        record_selection(2, Some(3), Some(7), |n, b| Ok(n + b), |n, h| Err(n + h)),
+        Err(12)
+    );
+    assert_eq!(
+        record_selection(2, None::<u8>, Some(7), |_, _| panic!(), |n, h| Err(n + h)),
+        Err(9)
+    );
+    assert_eq!(
+        replace_target(Err("verification"), || panic!()),
+        Err("verification")
+    );
+    assert_eq!(replace_target(Ok::<_, ()>(true), || panic!()), Ok(()));
+    assert_eq!(replace_target(Ok(false), || Err("write")), Err("write"));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn publication_protects_other_generations_and_preserves_failures() {
+    use chrono_host_bootstrap::construction::*;
+    for (name, retain) in [
+        ("run/out", false),
+        ("run2/out", true),
+        ("run", true),
+        ("r", true),
+    ] {
+        assert_eq!(external_dependency(b"run", name.as_bytes()), retain);
+    }
+    let mut publication = Some("lease");
+    assert_eq!(
+        publish_after_protection(
+            Err("protection"),
+            &mut publication,
+            |_| panic!(),
+            || panic!()
+        ),
+        Err("protection")
+    );
+    assert_eq!(publication, Some("lease"));
+    assert_eq!(
+        publish_after_protection(Ok(()), &mut publication, |p| Err(p), || panic!()),
+        Err("lease")
+    );
+    assert_eq!(publication, None);
+    assert_eq!(
+        publish_after_protection(Ok(()), &mut publication, |_| panic!(), || Err("select")),
+        Err("select")
+    );
+    let prior = BuildFailure {
+        message: "operation".into(),
+        exit_code: Some(7),
+    };
+    let error = publication_result(Some(&prior), Err("disk".into()), |s| s).unwrap_err();
+    assert_eq!(error.exit_code, Some(7));
+    assert_eq!(error.message, "operation; disk");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn construction_stops_on_the_recorded_failure_before_later_operations() {
     use chrono_host_bootstrap::construction::*;
     struct Steps(Vec<usize>);

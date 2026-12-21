@@ -6,13 +6,107 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::{
-    all_successful, artifact_identity::equal_text, execution::Operation, same_name_list,
-    text_list_equal,
+    all_successful, artifact_identity::equal_text, byte_prefix, execution::Operation,
+    same_name_list, text_list_equal,
 };
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_bindings::{all_successful, artifact_identity::equal_text, text_list_equal};
+use crate::verified_bindings::{
+    all_successful, artifact_identity::equal_text, byte_prefix, text_list_equal,
+};
 
 verus! {
+/// A retained observation completes the step without resolving or launching a tool.
+pub fn dispatch_operation<R,M,S,E,L,A,X>(state:S, retained:Option<R>, lookup:L, append:A, execute:X)
+    -> (out:Result<(),E>)
+    where L:FnOnce()->M, A:FnOnce(S,R), X:FnOnce(S,M)->Result<(),E>,
+    requires lookup.requires(()), forall|r:R| append.requires((state,r)),
+        forall|m:M| execute.requires((state,m)),
+    ensures match retained {
+        Some(row) => out == Ok(()) && append.ensures((state,row),()),
+        None => exists|method:M| #[trigger] lookup.ensures((),method)
+            && execute.ensures((state,method),out),
+    },
+{
+    match reuse_or_lookup(retained,lookup) {
+        Err(row) => { append(state,row); Ok(()) },
+        Ok(method) => execute(state,method),
+    }
+}
+
+pub fn step_program<B,P,C,R,F>(tool:&str, bindings:Option<B>, cargo:C, rustc:R, configured:F)
+    -> (out:Result<P,String>)
+    where C:FnOnce(B)->P, R:FnOnce(B)->P, F:FnOnce()->Result<P,String>,
+    requires forall|b:B| cargo.requires((b,)) && rustc.requires((b,)), configured.requires(()),
+    ensures match bindings {
+        None => out.is_err() && out->Err_0@ == "bootstrap executable bindings missing"@,
+        Some(b) => if tool@ == "cargo"@ { out.is_ok() && cargo.ensures((b,),out->Ok_0) }
+            else if tool@ == "rustc"@ { out.is_ok() && rustc.ensures((b,),out->Ok_0) }
+            else { configured.ensures((),out) },
+    },
+{
+    match step_source(tool,bindings.is_some()) {
+        Source::Unbound => Err("bootstrap executable bindings missing".to_string()),
+        Source::Cargo => Ok(cargo(bindings.unwrap())),
+        Source::Rustc => Ok(rustc(bindings.unwrap())),
+        Source::Configured => configured(),
+    }
+}
+
+pub fn adopt_reuse<T,R,E>(source:&mut Option<T>, query:Result<(Option<T>,R),E>) -> (out:Result<R,E>)
+    ensures match query {
+        Err(e) => out == Err(e) && *final(source) == *old(source),
+        Ok((next,rows)) => out == Ok(rows) && *final(source) == next,
+    },
+{
+    let (next,rows) = query?;
+    *source = next;
+    Ok(rows)
+}
+
+pub fn configured_parent<T>(parent:Option<T>) -> (out:Result<T,&'static str>)
+    ensures out == match parent {
+        None => Err("missing bootstrap report parent"), Some(p) => Ok(p),
+    },
+{
+    match parent { Some(p) => Ok(p), None => Err("missing bootstrap report parent") }
+}
+
+/// Keep the SDK unavailable until both fragments have been recorded successfully.
+pub fn record_selection<B,H,S,E,F,G>(state:S, bindings:Option<B>, host:Option<H>,
+    record:F, environment:G) -> (out:Result<(),E>)
+    where F:FnOnce(S,B)->Result<S,E>, G:FnOnce(S,H)->Result<(),E>,
+    requires forall|b:B| record.requires((state,b)),
+        forall|s:S,h:H| environment.requires((s,h)),
+    ensures match bindings {
+        None => match host { Some(h) => environment.ensures((state,h),out), None => out == Ok(()) },
+        Some(b) => (out.is_err() && record.ensures((state,b),Err::<S,E>(out->Err_0)))
+            || (exists|next:S| #[trigger] record.ensures((state,b),Ok::<S,E>(next))
+                && match host { Some(h) => environment.ensures((next,h),out), None => out == Ok(()) }),
+    },
+{
+    let next = match bindings { Some(b) => record(state,b)?, None => state };
+    match host { Some(h) => environment(next,h), None => Ok(()) }
+}
+
+pub fn selected_sdk<T>(selected:Option<T>) -> (out:Result<T,&'static str>)
+    ensures out == match selected {
+        None => Err("bootstrap SDK has not been selected"), Some(t) => Ok(t),
+    },
+{
+    match selected {
+        None => Err("bootstrap SDK has not been selected"), Some(t) => Ok(t),
+    }
+}
+
+pub fn replace_target<E,F:FnOnce()->Result<(),E>>(keep:Result<bool,E>, replace:F) -> (out:Result<(),E>)
+    requires replace.requires(()),
+    ensures match keep {
+        Err(e) => out == Err(e), Ok(true) => out == Ok(()), Ok(false) => replace.ensures((),out),
+    },
+{
+    if keep? { Ok(()) } else { replace() }
+}
+
 pub fn reuse_target<E,F:FnOnce()->Result<(String,String),E>>(exists:bool,observe:F) -> (out:Result<bool,E>)
     requires observe.requires(()),
     ensures if !exists {out==Ok(false)} else {match out {
@@ -126,6 +220,53 @@ pub fn protect_report<T:Copy,E,R,D>(adopted:bool,slot:Option<T>,reference:R,depe
 {
     if !adopted {return Ok(());}
     match slot {Some(t)=>reference(t),None=>dependencies()}
+}
+
+/// Only descendants of the new report directory are already protected by its lease.
+pub fn external_dependency(directory:&[u8], path:&[u8]) -> (retain:bool)
+    ensures retain == !(directory.len() < path.len() && path[directory.len() as int] == 47
+        && forall|i:int| 0 <= i < directory.len() ==> path[i] == directory[i]),
+{
+    !(directory.len() < path.len() && path[directory.len()] == 47 && byte_prefix(path,directory))
+}
+
+/// A failed protection step leaves the publication live. Never select the new
+/// report if completing the publication or retaining its diagnostics failed.
+pub fn publish_after_protection<E,P,C,S>(protected:Result<(),E>, publication:&mut Option<P>,
+    complete:C, select:S) -> (out:Result<(),E>)
+    where C:FnOnce(P)->Result<(),E>, S:FnOnce()->Result<(),E>,
+    requires forall|p:P| complete.requires((p,)), select.requires(()),
+    ensures match protected {
+        Err(e) => out == Err(e) && *final(publication) == *old(publication),
+        Ok(()) => final(publication).is_none() && match *old(publication) {
+            None => select.ensures((),out),
+            Some(p) => (out.is_err() && complete.ensures((p,),out))
+                || (complete.ensures((p,),Ok::<(),E>(())) && select.ensures((),out)),
+        },
+    },
+{
+    protected?;
+    if let Some(p) = publication.take() { complete(p)?; }
+    select()
+}
+
+pub fn publication_result<F:FnOnce(String)->String>(failure:Option<&BuildFailure>, publish:Result<(),String>,
+    explain:F) -> (out:Result<(),BuildFailure>)
+    requires forall|s:String| explain.requires((s,)),
+    ensures match publish {
+        Ok(()) => out == Ok(()),
+        Err(e) => out.is_err() && exists|message:String| #[trigger] explain.ensures((e,),message)
+            && match failure {
+                Some(prior) => out->Err_0.exit_code == prior.exit_code
+                    && out->Err_0.message@ == prior.message@ + "; "@ + message@,
+                None => out->Err_0.exit_code.is_none() && out->Err_0.message == message,
+            },
+    },
+{
+    match publish {
+        Ok(()) => Ok(()),
+        Err(e) => Err(publication_failure(failure,explain(e))),
+    }
 }
 
 pub fn publication_failure(failure:Option<&BuildFailure>,explanation:String) -> (out:BuildFailure)
@@ -559,7 +700,7 @@ fn environment_text(environment: &Environment, key: &str) -> Result<Option<Strin
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 763aed84fe4a7ef198af4cb199dcba2a1cc67f7c46a05fee38ef2c62be11235b Read the configured program and native PATH and supply resolve_program to configured_path.
+// verus-boundary eb69de1215124aef02be69d6474be672846f350d330dddc455c0f61e784dd7e4 Pass native program and PATH observations to configured_path and adoption_search.
 fn configured(
     root: &Path,
     name: &str,
@@ -570,10 +711,11 @@ fn configured(
         tools.get(name).map(String::as_str),
         || format!("missing configured bootstrap tool: {name}"),
         |program| {
-            let search = environment
-                .get(OsStr::new("PATH"))
-                .map(|value| value.to_str().ok_or("non UTF-8 PATH"))
-                .transpose()?;
+            let search = crate::owner::adoption_search(
+                environment
+                    .get(OsStr::new("PATH"))
+                    .map(|value| value.to_str()),
+            )?;
             resolve_program(root, program, search)
         },
     )
@@ -622,7 +764,7 @@ fn execute(
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Construction<'a> {
-    // verus-boundary f0f0b3134450cdb04ed6f38f11bd9c333644ab7ab97ebec1e2e6297aaf853909 Observe the host source, create the report directory chosen by report_parent and supply its native retention diagnostic to apply_if.
+    // verus-boundary b98f6ad29da7d0beafd037f038877907555ea904ed071b355218918eef3cff21 Supply native source, directories and retention leases for report_parent, configured_parent and apply_if.
     pub fn begin(
         root: &'a Path,
         loaded: Loaded,
@@ -633,12 +775,8 @@ impl<'a> Construction<'a> {
         let parent = report_parent(
             loaded.profile.report_path.is_some(),
             || {
-                Ok(loaded
-                    .profile
-                    .report_destination(root)?
-                    .parent()
-                    .ok_or("missing bootstrap report parent")?
-                    .to_owned())
+                let target = loaded.profile.report_destination(root)?;
+                Ok(configured_parent(target.parent())?.to_owned())
             },
             || crate::files::checked_path(root, ".chrono-harness/state"),
         )?;
@@ -726,7 +864,7 @@ impl<'a> Construction<'a> {
         )
     }
 
-    // verus-boundary b2e16469c939bf5e3cbccf73fe0cdc5ce3fe8497961d4ed92e5964ee48d98b05 Feed prerequisite records to take_prepared and mkdir to execute_ordered, then activate the SDK and transcribe its native environment and bindings.
+    // verus-boundary 49e3b5079310d00cfb0fb04f384b99a6090efdf4699730eaa8d8a81836bc3f70 Supply directory operations and environment and JSON recording callbacks to take_prepared, execute_ordered and record_selection.
     pub fn select(&mut self) -> Result<(), BuildFailure> {
         let names = self
             .report
@@ -771,21 +909,28 @@ impl<'a> Construction<'a> {
                 .environment
                 .insert(key.into(), environment_text(&selected.environment, key)?);
         }
-        if let Some(bindings) = &selected.bindings {
-            self.report.executables = Some(json!([bindings.cargo, bindings.rustc]));
-            self.report.selection = Some(
-                json!({"toolchain":self.profile.rust_toolchain,"cargo":bindings.cargo.path,
-                "rustc":bindings.rustc.path,"compiler":environment_text(&selected.environment,"RUSTC")?}),
-            );
-        }
-        if let Some(values) = &self.profile.host_environment {
-            self.report.host_environment = Some(values.clone());
-            for key in values.keys() {
-                self.report
-                    .environment
-                    .insert(key.clone(), environment_text(&selected.environment, key)?);
-            }
-        }
+        record_selection(
+            &mut self.report,
+            selected.bindings.as_ref(),
+            self.profile.host_environment.as_ref(),
+            |report, bindings| {
+                report.executables = Some(json!([bindings.cargo, bindings.rustc]));
+                report.selection = Some(
+                    json!({"toolchain":self.profile.rust_toolchain,"cargo":bindings.cargo.path,
+                    "rustc":bindings.rustc.path,"compiler":environment_text(&selected.environment,"RUSTC")?}),
+                );
+                Ok(report)
+            },
+            |report, values| {
+                report.host_environment = Some(values.clone());
+                for key in values.keys() {
+                    report
+                        .environment
+                        .insert(key.clone(), environment_text(&selected.environment, key)?);
+                }
+                Ok::<_, BuildFailure>(())
+            },
+        )?;
         self.selected = Some(selected);
         Ok(())
     }
@@ -799,7 +944,7 @@ impl<'a> Construction<'a> {
         self.operations_with_reuse(&BTreeMap::new(), stdout, stderr)
     }
 
-    // verus-boundary 3ee67e68a7c709db58ffe74e011561fbd4b19e229ec8d1a4465cbf617aaf2d01 Obtain the owner reuse table and selected source for operations_with_reuse.
+    // verus-boundary a3c9997cee5648af13824195ae5da288e89191716bc6c82b943be60cd9dd7064 Acquire owner records and pass both the source and operations through adopt_reuse.
     pub fn operations_reusing_owner(
         &mut self,
         native: &crate::bindings::NativePlatform,
@@ -813,56 +958,57 @@ impl<'a> Construction<'a> {
             &self.profile,
             &self.report,
             &self.before,
+        );
+        let rows = adopt_reuse(
+            &mut self.owner_source,
+            reuse.map(|r| (r.source, r.operations)),
         )?;
-        self.owner_source = reuse.source;
-        self.operations_with_reuse(&reuse.operations, stdout, stderr)
+        self.operations_with_reuse(&rows, stdout, stderr)
     }
 
-    // verus-boundary f75c7143dffd4e2e56dcd13c1b42261e4fbd801df4c4994856aab95dbe268ecc Adapt SDK bindings, retained operation records and process observations to execute_ordered, reuse_or_lookup, step_source and check_selected.
+    // verus-boundary 156bb2039490b32ee53c4bcc2083b0dd27908bdc0c227d705d4e3604e19efa03 Supply operation records and OS executable paths to selected_sdk, dispatch_operation, step_program and check_selected.
     fn operations_with_reuse(
         &mut self,
         reused: &BTreeMap<String, Operation>,
         stdout: &mut (impl Write + Send),
         stderr: &mut (impl Write + Send),
     ) -> Result<(), BuildFailure> {
-        let selected = self
-            .selected
-            .as_ref()
-            .ok_or("bootstrap SDK has not been selected")?;
+        let selected = selected_sdk(self.selected.as_ref())?;
         execute_ordered(
             self.profile.operations.len(),
             &mut NativeSteps(|index: usize| {
                 let name = &self.profile.operations[index];
-                let method = match reuse_or_lookup(reused.get(name), || &self.operations[name]) {
-                    Ok(method) => method,
-                    Err(row) => {
-                        self.report.operations.push(row.clone());
-                        return Ok(());
-                    }
-                };
-                let bindings = selected.bindings.as_ref();
-                let executable = match step_source(&method.tool, bindings.is_some()) {
-                    Source::Unbound => {
-                        return Err(BuildFailure::from("bootstrap executable bindings missing"));
-                    }
-                    Source::Cargo => PathBuf::from(&bindings.expect("bound Cargo").cargo.path),
-                    Source::Rustc => PathBuf::from(&bindings.expect("bound rustc").rustc.path),
-                    Source::Configured => configured(
-                        self.root,
-                        &method.tool,
-                        &self.profile.tools,
-                        &selected.environment,
-                    )?,
-                };
-                execute(
-                    self.root,
-                    &self.directory,
+                dispatch_operation(
                     &mut self.report,
-                    method,
-                    &executable,
-                    &selected.environment,
-                    stdout,
-                    stderr,
+                    reused.get(name),
+                    || &self.operations[name],
+                    |report, row| report.operations.push(row.clone()),
+                    |report, method| {
+                        let executable = step_program(
+                            &method.tool,
+                            selected.bindings.as_ref(),
+                            |bindings| PathBuf::from(&bindings.cargo.path),
+                            |bindings| PathBuf::from(&bindings.rustc.path),
+                            || {
+                                configured(
+                                    self.root,
+                                    &method.tool,
+                                    &self.profile.tools,
+                                    &selected.environment,
+                                )
+                            },
+                        )?;
+                        execute(
+                            self.root,
+                            &self.directory,
+                            report,
+                            method,
+                            &executable,
+                            &selected.environment,
+                            stdout,
+                            stderr,
+                        )
+                    },
                 )
             }),
         )?;
@@ -888,7 +1034,7 @@ impl<'a> Construction<'a> {
     }
 
     /// 调用方先执行现役所有者的安装判定，再传入实际采用的 source。
-    // verus-boundary 483963a95f52f17ef97c04a027aba062151d7b949acf64845ec3340ad5b82554 Pass owner admission, file identities and temporary file persistence to install_source, keep_installed, reuse_target and apply_if.
+    // verus-boundary 2572d2b50d27bf369b20aec3386ce6e6496f8a758f2e0f1eb83d7b57218a5221 Supply physical file checks, hashes and atomic persistence to install_source, keep_installed and replace_target.
     pub fn install_tool(&mut self, source: &Path, destination: &str) -> Result<(), BuildFailure> {
         let target = path(self.root, destination, b".chrono-harness/bin/")?;
         let (source, owner) = install_source(
@@ -916,7 +1062,7 @@ impl<'a> Construction<'a> {
                 })
             },
         );
-        apply_if(keep.map(|reused| !reused), || {
+        replace_target(keep, || {
             let parent = target.parent().ok_or("missing install parent")?;
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
             let temporary =
@@ -956,7 +1102,7 @@ impl<'a> Construction<'a> {
         Ok(())
     }
 
-    // verus-boundary cdcbb12d973f0065ea34bbf95ae88f4caecc14ac4cb568d69e9dc38f39f1133c Serialize the observed report and stream paths and supply retention and synced file IO to protect_report, completion_diagnostic and publish_selected, preserving publication_failure.
+    // verus-boundary bf18ec5afad755a76af43543d859a4e13d0ad0b5398110aa0f61764b57aa0adf Serialize and sync native report bytes and apply retention callbacks through external_dependency, protect_report, publish_after_protection, publish_selected and publication_result.
     pub fn finish(mut self, outcome: Result<(), BuildFailure>) -> Result<Published, BuildFailure> {
         let mut expected = self.profile.prerequisites.clone();
         expected.extend(self.profile.operations.iter().cloned());
@@ -1039,53 +1185,56 @@ impl<'a> Construction<'a> {
                         .iter()
                         .filter_map(|stage| stage["staged"]["path"].as_str()),
                 )
-                .filter(|path| !path.starts_with(&format!("{directory}/")))
+                .filter(|path| external_dependency(directory.as_bytes(), path.as_bytes()))
                 .map(str::to_owned)
                 .collect();
             // Protect both generations and all explicitly reused originals before
             // releasing the producer or replacing the selected report bytes.
-            protect_report(
+            let protected = protect_report(
                 adopted,
                 slot,
                 |slot| self.inputs.reference(slot, directory, &dependencies),
                 || self.inputs.dependencies(directory, &dependencies),
-            )?;
-            if let Some(publication) = self.publication.take() {
-                let completion = publication
-                    .complete(json!({"status":self.report.status,"error":self.report.error}));
-                completion_diagnostic(outcome.is_err(), completion, || {
-                    self.inputs.diagnostic(directory).err()
-                })?;
-            }
-            publish_selected(
-                slot,
-                adopted,
-                |_| {
-                    let mut selected = OpenOptions::new()
-                        .create(true)
-                        .truncate(true)
-                        .write(true)
-                        .open(self.profile.report_destination(self.root)?)
-                        .map_err(|error| error.to_string())?;
-                    selected
-                        .write_all(&raw)
-                        .and_then(|_| selected.write_all(b"\n"))
-                        .and_then(|_| selected.sync_all())
-                        .map_err(|error| error.to_string())?;
-                    Ok(())
+            );
+            publish_after_protection(
+                protected,
+                &mut self.publication,
+                |publication| {
+                    let completion = publication
+                        .complete(json!({"status":self.report.status,"error":self.report.error}));
+                    completion_diagnostic(outcome.is_err(), completion, || {
+                        self.inputs.diagnostic(directory).err()
+                    })
                 },
-                |slot| self.inputs.settle(slot, directory),
+                || {
+                    publish_selected(
+                        slot,
+                        adopted,
+                        |_| {
+                            let mut selected = OpenOptions::new()
+                                .create(true)
+                                .truncate(true)
+                                .write(true)
+                                .open(self.profile.report_destination(self.root)?)
+                                .map_err(|error| error.to_string())?;
+                            selected
+                                .write_all(&raw)
+                                .and_then(|_| selected.write_all(b"\n"))
+                                .and_then(|_| selected.sync_all())
+                                .map_err(|error| error.to_string())?;
+                            Ok(())
+                        },
+                        |slot| self.inputs.settle(slot, directory),
+                    )
+                },
             )
         })();
-        if let Err(error) = publish {
-            return Err(publication_failure(
-                outcome.as_ref().err(),
-                format!(
-                    "cannot publish bootstrap report {}: {error}",
-                    original.display()
-                ),
-            ));
-        }
+        publication_result(outcome.as_ref().err(), publish, |error| {
+            format!(
+                "cannot publish bootstrap report {}: {error}",
+                original.display()
+            )
+        })?;
         Ok(Published {
             original,
             report: self.report,
