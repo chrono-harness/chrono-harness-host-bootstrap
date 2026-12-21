@@ -4,6 +4,19 @@ use super::managed_check as checks;
 use vstd::prelude::*;
 
 verus! {
+pub fn component_entry<F:FnOnce(bool)->u8>(command:&[u8],run:F) -> (out:Option<u8>)
+    requires run.requires((true,)),run.requires((false,)),
+    ensures if command@ == b"component-check-v1"@ {
+        out.is_some() && run.ensures((false,),out.unwrap())
+    } else if command@ == b"component-check-inner-v1"@ {
+        out.is_some() && run.ensures((true,),out.unwrap())
+    } else { out == None },
+{
+    if equal_bytes(command,b"component-check-v1") { Some(run(false)) }
+    else if equal_bytes(command,b"component-check-inner-v1") { Some(run(true)) }
+    else { None }
+}
+
 pub fn execute_plan<S,R,B,Reg,Native,Deps,Candidate,Proofs>(
     state:S, plan:NativePlan<R,B>, register:Reg, native:Native, dependencies:Deps, receipts:Candidate, proofs:Proofs,
 ) -> (out:u8)

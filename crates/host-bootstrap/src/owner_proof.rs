@@ -11,6 +11,49 @@ use crate::verified_bindings::{stream_matches, valid_ascii_component};
 use vstd::prelude::*;
 
 verus! {
+/// The first source is the crate root. Keep the complete source list for collection.
+pub fn proof_root<T>(sources:&[T]) -> (out:Result<&T,&'static str>)
+    ensures if sources.len()==0 { out == Err("E_VERUS_COVERAGE: missing proof root") }
+        else { out == Ok(&sources@[0]) },
+{
+    if sources.is_empty() { Err("E_VERUS_COVERAGE: missing proof root") } else { Ok(&sources[0]) }
+}
+
+pub fn publish_proof<T,E,W:FnOnce(T)->Result<(),E>>(result:Result<T,E>,write:W)
+    -> (out:Result<(),E>)
+    requires forall|t:T| write.requires((t,)),
+    ensures match result { Err(e) => out == Err(e), Ok(t) => write.ensures((t,),out) },
+{
+    let original=result?;
+    write(original)
+}
+
+/// Both running and collecting reconstruct this exact strict invocation.
+pub fn proof_arguments(source:&str,output:&str) -> (args:Vec<String>)
+    ensures args.len()==12,
+        args@[0]@ == "--crate-type=lib"@,
+        args@[1]@ == "--no-cheating"@,
+        args@[2]@ == "--no-external-by-default"@,
+        args@[3]@ == "--num-threads"@,
+        args@[4]@ == "2"@,
+        args@[5]@ == "--output-json"@,
+        args@[6]@ == "--compile"@,
+        args@[7]@ == "--emit=link="@ + output@ + ",dep-info="@ + output@ + ".d"@,
+        args@[8]@ == source@,
+        args@[9]@ == "-o"@,
+        args@[10]@ == output@,
+        args@[11]@ == "-Zchecksum-hash-algorithm=sha256"@,
+{
+    let mut emit="--emit=link=".to_string();
+    emit.push_str(output);
+    emit.push_str(",dep-info=");
+    emit.push_str(output);
+    emit.push_str(".d");
+    vec!["--crate-type=lib".to_string(),"--no-cheating".to_string(),"--no-external-by-default".to_string(),
+        "--num-threads".to_string(),"2".to_string(),"--output-json".to_string(),"--compile".to_string(),
+        emit,source.to_string(),"-o".to_string(),output.to_string(),"-Zchecksum-hash-algorithm=sha256".to_string()]
+}
+
 /// Both collectors require the process produced by this operation.
 pub fn original_for(recorded: &str, operation: &str, reused: bool) -> (original: bool)
     ensures original == (recorded@ == operation@ && !reused),
@@ -164,7 +207,7 @@ pub struct Proof {
 
 #[cfg(not(verus_keep_ghost))]
 impl Proof {
-    // verus-boundary dec63fe9218f57448845d674480524c679d9df749fb67a4f37c73df100c80356 Canonicalize source and scratch paths for prepare and construct the strict Verus command with native paths.
+    // verus-boundary b73439179ccfdb485834d921bd54e0b75583246e9a069f18304bb37e41f8e2c9 Resolve the verifier and original paths through prepare and construct the method with proof_arguments.
     pub fn new(
         root: &Path,
         scratch: &Path,
@@ -190,20 +233,7 @@ impl Proof {
             owner: "host".into(),
             operation: operation.into(),
             tool: "verus".into(),
-            argv: vec![
-                "--crate-type=lib".into(),
-                "--no-cheating".into(),
-                "--no-external-by-default".into(),
-                "--num-threads".into(),
-                "2".into(),
-                "--output-json".into(),
-                "--compile".into(),
-                format!("--emit=link={output},dep-info={output}.d"),
-                source.into(),
-                "-o".into(),
-                output.into(),
-                "-Zchecksum-hash-algorithm=sha256".into(),
-            ],
+            argv: proof_arguments(source, output),
             output_contract: None,
         };
         Ok(Self {

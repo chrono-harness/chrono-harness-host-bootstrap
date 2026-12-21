@@ -2067,6 +2067,93 @@ fn component_receipt_dispatch_keeps_missing_source_and_diagnostics_distinct() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn component_cli_and_owner_collection_preserve_errors() {
+    use chrono_host_bootstrap::owner_proof::*;
+    use policy::component_check::component_entry;
+    assert_eq!(
+        component_entry(b"component-check-v1", |inner| {
+            assert!(!inner);
+            7
+        }),
+        Some(7)
+    );
+    assert_eq!(
+        component_entry(b"component-check-inner-v1", |inner| {
+            assert!(inner);
+            8
+        }),
+        Some(8)
+    );
+    assert_eq!(component_entry(b"component-check", |_| panic!()), None);
+    assert_eq!(
+        proof_root::<u8>(&[]),
+        Err("E_VERUS_COVERAGE: missing proof root")
+    );
+    assert_eq!(proof_root(&[3, 4]), Ok(&3));
+    assert_eq!(
+        publish_proof(Err::<u8, _>("proof"), |_| panic!()),
+        Err("proof")
+    );
+    assert_eq!(
+        publish_proof(Ok("report"), |r| {
+            assert_eq!(r, "report");
+            Err("write")
+        }),
+        Err("write")
+    );
+    let args = proof_arguments("src/lib.rs", "work/proof.rlib");
+    assert_eq!(
+        args[7],
+        "--emit=link=work/proof.rlib,dep-info=work/proof.rlib.d"
+    );
+    assert_eq!(args[8], "src/lib.rs");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn owner_receipt_rejects_changed_dependency_before_reading_report() {
+    use chrono_host_bootstrap::owner_proof::*;
+    assert_eq!(
+        collect_original(
+            true,
+            ("lib".into(), 7),
+            || Ok(("lib".into(), 7)),
+            ("dep".into(), 5),
+            || Ok(("dep".into(), 6)),
+            ("err".into(), 0),
+            || panic!(),
+            ("report".into(), 4),
+            || panic!(),
+            |_| panic!(),
+            "identity".into(),
+            "stdout".into()
+        ),
+        Err("identity".into())
+    );
+    assert_eq!(
+        invocation(
+            "p",
+            "p",
+            true,
+            "verus",
+            "verus",
+            &vec![],
+            &vec![],
+            "root",
+            Some("root"),
+            9,
+            0,
+            "tool",
+            || panic!(),
+            true,
+            true
+        ),
+        Ok(false)
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
