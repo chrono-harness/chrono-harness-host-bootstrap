@@ -454,7 +454,7 @@ fn build_attempt(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1ee7986730bad83558bbd296fb9b68e5501217250e27232ec25d4668d810c13f Run the native compiler and bind files, artifacts and receipts around verified exit, reuse validation and cache write policy.
+// verus-boundary 37e578875b01dfd1320fa6cbb22c186a3b1034a110ecf856e2d0e9f287ffa3ab Run the native compiler and recovery commands and supply file observations and retention effects under verified exit, retry, rejection preservation and cache policy.
 fn run_attempt(
     root: &Path,
     declaration: &str,
@@ -680,25 +680,35 @@ fn run_attempt(
                     let (identities, metadata) = match original {
                         Ok(observation) => observation,
                         Err(error) => {
-                            let error = retry_allowed(artifact.fresh, can_recover, error)?;
-                            persist(
-                                &directory.join("cache-rejected.json"),
-                                &serde_json::json!({"error":error,"operation":operation,"recovery_operation":recovery.operation}),
-                            )?;
-                            preserve_if_present(&cache, &directory.join("rejected-proof.json"))?;
-                            if let Ok((dependency, outputs)) =
-                                library_paths(root, &config, &artifact)
-                            {
-                                preserve_if_present(
-                                    &dependency,
-                                    &directory.join("rejected-dependency.d"),
-                                )?;
-                                for output in outputs {
+                            save_rejection(
+                                artifact.fresh,
+                                can_recover,
+                                error,
+                                |error| {
+                                    persist(
+                                        &directory.join("cache-rejected.json"),
+                                        &serde_json::json!({"error":error,"operation":operation,"recovery_operation":recovery.operation}),
+                                    )
+                                },
+                                || {
+                                    preserve_if_present(
+                                        &cache,
+                                        &directory.join("rejected-proof.json"),
+                                    )
+                                },
+                                || library_paths(root, &config, &artifact).ok(),
+                                |dependency| {
+                                    preserve_if_present(
+                                        &dependency,
+                                        &directory.join("rejected-dependency.d"),
+                                    )
+                                },
+                                |output| {
                                     let name =
                                         output.file_name().ok_or("missing library filename")?;
-                                    preserve_if_present(&output, &directory.join(name))?;
-                                }
-                            }
+                                    preserve_if_present(output, &directory.join(name))
+                                },
+                            )?;
                             let search = environment
                                 .get(std::ffi::OsStr::new("PATH"))
                                 .and_then(|s| s.to_str());
@@ -911,6 +921,68 @@ use vstd::prelude::*;
 use super::{self as cargo};
 
 verus! {
+#[verifier::prophetic]
+pub open spec fn output_saved<T,O:Fn(&T)->Result<(),String>>(output:O,file:&T) -> bool {
+    exists|ok:Result<(),String>| ok.is_ok() && output.ensures((file,),ok)
+}
+
+pub fn save_rejection<D,T,M,C,L,P,O>(fresh:bool,available:bool,reason:String,
+    marker:M,cache:C,paths:L,dependency:P,output:O) -> (out:Result<(),String>)
+    where M:FnOnce(String)->Result<(),String>,C:FnOnce()->Result<(),String>,
+        L:FnOnce()->Option<(D,Vec<T>)>,P:FnOnce(D)->Result<(),String>,O:Fn(&T)->Result<(),String>,
+    requires marker.requires((reason,)),cache.requires(()),paths.requires(()),
+        forall|d:D| dependency.requires((d,)),forall|t:&T| output.requires((t,)),
+    ensures if !fresh || !available {out==Err(reason)} else {
+        (out.is_err() && marker.ensures((reason,),out)) ||
+        (marker.ensures((reason,),Ok::<(),String>(())) && (
+            (out.is_err() && cache.ensures((),out)) ||
+            (cache.ensures((),Ok::<(),String>(())) && (
+                (out==Ok(()) && paths.ensures((),None::<(D,Vec<T>)>)) ||
+                (exists|d:D,files:Vec<T>| #[trigger] paths.ensures((),Some((d,files))) &&
+                    ((out.is_err() && dependency.ensures((d,),out)) ||
+                    (dependency.ensures((d,),Ok::<(),String>(())) &&
+                    if out.is_ok() {
+                        forall|i:int| 0<=i<files.len() ==> #[trigger] output_saved(output,&files@[i])
+                    } else {
+                        exists|i:int| 0<=i<files.len() && #[trigger] output.ensures((&files@[i],),out) &&
+                            forall|j:int| 0<=j<i ==> #[trigger] output_saved(output,&files@[j])
+                    })))
+            ))
+        ))
+    },
+{
+    let error=retry_allowed(fresh,available,reason)?;
+    marker(error)?;
+    cache()?;
+    let Some((d,files))=paths() else {return Ok(());};
+    dependency(d)?;
+    save_outputs(&files,output)
+}
+
+fn save_outputs<T,O:Fn(&T)->Result<(),String>>(files:&Vec<T>,output:O) -> (out:Result<(),String>)
+    requires forall|t:&T| output.requires((t,)),
+    ensures if out.is_ok() {
+        forall|i:int| 0<=i<files.len() ==> #[trigger] output_saved(output,&files@[i])
+    } else {
+        exists|i:int| 0<=i<files.len() && #[trigger] output.ensures((&files@[i],),out) &&
+            forall|j:int| 0<=j<i ==> #[trigger] output_saved(output,&files@[j])
+    },
+{
+    let mut i=0;
+    while i<files.len()
+        invariant i<=files.len(),forall|t:&T| output.requires((t,)),
+            forall|j:int| 0<=j<i ==> #[trigger] output_saved(output,&files@[j]),
+        decreases files.len()-i,
+    {
+        let result=output(&files[i]);
+        assert(output.ensures((&files@[i as int],),result));
+        if result.is_err() {return result;}
+        assert(exists|ok:Result<(),String>| ok.is_ok() && output.ensures((&files@[i as int],),ok));
+        i+=1;
+    }
+    Ok(())
+}
+
 pub fn finish_directory<T,E,K,C>(temp:T,result:Result<(),E>,rejected:bool,keep:K,close:C)
     -> (out:Result<(),E>)
     where K:FnOnce(T,Result<(),E>,&'static str)->Result<(),E>,C:FnOnce(T)->Result<(),E>,

@@ -4,6 +4,21 @@ use super::managed_check as checks;
 use vstd::prelude::*;
 
 verus! {
+pub fn fixture_exit<P:FnOnce()->i32>(result:Result<u8,u8>,pending:P) -> (code:u8)
+    requires pending.requires(()),
+    ensures match result {
+        Err(e)=>code==e,
+        Ok(status)=>exists|signal:i32| #[trigger] pending.ensures((),signal) &&
+            (signal==0 ==> code==status) && (signal!=0 ==> code!=0) &&
+            (1<=signal<=127 ==> code as int==128+signal as int),
+    },
+{
+    match result {
+        Err(e)=>e,
+        Ok(status)=>stop_after_wait(status,pending()),
+    }
+}
+
 pub fn token_width(bytes:&[u8]) -> (n:usize)
     requires bytes.len()>0,
     ensures 1<=n<=bytes.len(),
@@ -2348,7 +2363,7 @@ pub mod command {
     }
 
     impl Operations<super::FixtureStep> for Fixture<'_, '_> {
-        // verus-boundary 84f797701dba3c801b4582728dfb18d0450caed73704f7f02f80db77771308d0 Supply executable lookup, symlink and runner commands to verified fixture dispatch and capture pending signals after ordinary returns.
+        // verus-boundary 548af2b9bed7f4ee8f42f14d27f3e24aa5758cfb13f893b8b61012fbe67322e5 Adapt executable lookup, link and runner commands to fixture_action and read the pending signal only on fixture_exit's ordinary return path.
         fn apply(&mut self, step: super::FixtureStep) -> u8 {
             let bin = self.native.scratch.join("test-bin");
             let status = super::fixture_action(
@@ -2417,10 +2432,7 @@ pub mod command {
                     Ok(0)
                 },
             );
-            match status {
-                Err(code) => code,
-                Ok(code) => super::stop_after_wait(code, PENDING.load(Ordering::Relaxed)),
-            }
+            super::fixture_exit(status, || PENDING.load(Ordering::Relaxed))
         }
     }
 
