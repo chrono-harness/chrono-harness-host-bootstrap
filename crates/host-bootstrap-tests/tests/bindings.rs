@@ -856,6 +856,131 @@ fn storage_rejection_precedes_flags_and_stops_at_the_first_conflict() {
 }
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
+    use chrono_host_bootstrap::construction::*;
+    let mut log = Vec::new();
+    assert_eq!(
+        dispatch_operation(
+            &mut log,
+            Some(7),
+            || panic!(),
+            |log, row| log.push(row),
+            |_, _: u8| Err("unexpected")
+        ),
+        Ok(())
+    );
+    assert_eq!(log, [7]);
+    assert_eq!(
+        dispatch_operation(
+            (),
+            None::<u8>,
+            || 3,
+            |_, _| panic!(),
+            |_, method| Err(method)
+        ),
+        Err(3)
+    );
+    assert!(selected_sdk::<u8>(None).is_err());
+    assert!(
+        step_program::<u8, u8, _, _, _>(
+            "configured",
+            None,
+            |_| panic!(),
+            |_| panic!(),
+            || panic!()
+        )
+        .is_err()
+    );
+    for (tool, expected) in [("cargo", 2), ("rustc", 3), ("other", 4)] {
+        assert_eq!(
+            step_program(tool, Some(2), |x| x, |x| x + 1, || Ok(4)),
+            Ok(expected)
+        );
+    }
+    let mut source = Some("old");
+    assert_eq!(
+        adopt_reuse::<_, u8, _>(&mut source, Err("query")),
+        Err("query")
+    );
+    assert_eq!(source, Some("old"));
+    assert_eq!(adopt_reuse(&mut source, Ok::<_, ()>((None, 8))), Ok(8));
+    assert_eq!(source, None);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn selection_and_installation_keep_the_first_failure() {
+    use chrono_host_bootstrap::construction::*;
+    assert!(configured_parent::<u8>(None).is_err());
+    assert_eq!(
+        record_selection(
+            (),
+            Some("bindings"),
+            Some("host"),
+            |_, b| Err(b),
+            |_, _| panic!()
+        ),
+        Err("bindings")
+    );
+    assert_eq!(
+        record_selection(2, Some(3), Some(7), |n, b| Ok(n + b), |n, h| Err(n + h)),
+        Err(12)
+    );
+    assert_eq!(
+        record_selection(2, None::<u8>, Some(7), |_, _| panic!(), |n, h| Err(n + h)),
+        Err(9)
+    );
+    assert_eq!(
+        replace_target(Err("verification"), || panic!()),
+        Err("verification")
+    );
+    assert_eq!(replace_target(Ok::<_, ()>(true), || panic!()), Ok(()));
+    assert_eq!(replace_target(Ok(false), || Err("write")), Err("write"));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn publication_protects_other_generations_and_preserves_failures() {
+    use chrono_host_bootstrap::construction::*;
+    for (name, retain) in [
+        ("run/out", false),
+        ("run2/out", true),
+        ("run", true),
+        ("r", true),
+    ] {
+        assert_eq!(external_dependency(b"run", name.as_bytes()), retain);
+    }
+    let mut publication = Some("lease");
+    assert_eq!(
+        publish_after_protection(
+            Err("protection"),
+            &mut publication,
+            |_| panic!(),
+            || panic!()
+        ),
+        Err("protection")
+    );
+    assert_eq!(publication, Some("lease"));
+    assert_eq!(
+        publish_after_protection(Ok(()), &mut publication, |p| Err(p), || panic!()),
+        Err("lease")
+    );
+    assert_eq!(publication, None);
+    assert_eq!(
+        publish_after_protection(Ok(()), &mut publication, |_| panic!(), || Err("select")),
+        Err("select")
+    );
+    let prior = BuildFailure {
+        message: "operation".into(),
+        exit_code: Some(7),
+    };
+    let error = publication_result(Some(&prior), Err("disk".into()), |s| s).unwrap_err();
+    assert_eq!(error.exit_code, Some(7));
+    assert_eq!(error.message, "operation; disk");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn construction_stops_on_the_recorded_failure_before_later_operations() {
     use chrono_host_bootstrap::construction::*;
     struct Steps(Vec<usize>);
