@@ -2839,6 +2839,102 @@ fn build_reuse_requires_validation_and_preserves_failure_status() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn component_consumers_stop_at_first_missing_and_setup_keeps_selection_error() {
+    use policy::component_check::*;
+    assert_eq!(test_setup(Some(9), Some(3), |_| panic!()), 9);
+    assert_eq!(test_setup(Some(0), Some(3), |id| id), 3);
+    assert_eq!(test_setup(None, None::<u8>, |_| panic!()), 0);
+    let calls = std::cell::RefCell::new(Vec::new());
+    let mut missing = None;
+    assert_eq!(
+        check_consumers(
+            4,
+            |index| {
+                calls.borrow_mut().push(index);
+                [0, 2][index]
+            },
+            |index| missing = Some(index)
+        ),
+        1
+    );
+    assert_eq!(calls.into_inner(), [0, 1]);
+    assert_eq!(missing, Some(1));
+    assert_eq!(check_consumers(2, |_| 0, |_| panic!()), 0);
+    assert_eq!(required_git(None::<u8>, || ()), Err(1));
+    assert_eq!(
+        fixture_action(
+            (),
+            FixtureStep::Runner,
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| Err(17)
+        ),
+        Err(17)
+    );
+    assert_eq!(
+        registration_action(
+            (),
+            RegistrationStep::Library,
+            |_| panic!(),
+            |_, step| {
+                assert_eq!(step, Step::SelectLibrary);
+                19
+            },
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!()
+        ),
+        19
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_diagnostics_keep_truncated_tokens_and_closure_error_precedence() {
+    use policy::component_check::*;
+    let mut format = b"%1$s:%2$d %% %1$".as_slice();
+    let mut out = Vec::new();
+    while !format.is_empty() {
+        let used = render_token(&mut out, &format[..token_width(format)], b"name", b"9");
+        format = &format[used..];
+    }
+    assert_eq!(out, b"name:9 % %1$");
+    let mut command = String::from("check");
+    source_argument(&mut command, "a b");
+    source_argument(&mut command, "c");
+    assert_eq!(command, "check a b c");
+    let invalid = closure_reply(7, 6, Err("pipe"), 2, || Some("invalid".to_owned())).unwrap_err();
+    assert_eq!(
+        closure_failure(
+            invalid,
+            |_| panic!(),
+            || panic!(),
+            |s| assert_eq!(s, "invalid")
+        ),
+        5
+    );
+    let exit = closure_reply(7, 6, Err("pipe"), 0, || panic!()).unwrap_err();
+    assert_eq!(
+        closure_failure(exit, |_| panic!(), || panic!(), |_| panic!()),
+        6
+    );
+    assert_eq!(
+        closure_failure(
+            ClosureError::Write("pipe"),
+            |e| assert_eq!(e, "pipe"),
+            || panic!(),
+            |_| panic!()
+        ),
+        1
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
