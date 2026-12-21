@@ -4,6 +4,142 @@ use super::managed_check as checks;
 use vstd::prelude::*;
 
 verus! {
+pub fn token_width(bytes:&[u8]) -> (n:usize)
+    requires bytes.len()>0,
+    ensures 1<=n<=bytes.len(),
+        n == if bytes.len()>=2 && bytes@[0]==b'%' {
+            if bytes.len()>=4 && (bytes@[1]==b'1' || bytes@[1]==b'2') && bytes@[2]==b'$' {4usize} else {2usize}
+        } else {1usize},
+{
+    if bytes.len()<2 || bytes[0]!=b'%' {return 1;}
+    if bytes.len()>=4 && (bytes[1]==b'1' || bytes[1]==b'2') && bytes[2]==b'$' {4} else {2}
+}
+
+pub fn source_argument(text:&mut String,path:&str)
+    ensures final(text)@==old(text)@.push(' ')+path@,
+{
+    text.push(' ');
+    text.push_str(path);
+}
+
+pub fn check_consumers<G:Fn(usize)->u8,D:FnOnce(usize)>(count:usize,grep:G,missing:D) -> (code:u8)
+    requires forall|i:usize| i<count ==> grep.requires((i,)),
+        forall|i:usize| i<count ==> missing.requires((i,)),
+    ensures (code==0 && forall|j:usize| j<count ==> grep.ensures((j,),0u8)) ||
+        (code==1 && exists|i:usize| i<count && #[trigger] missing.ensures((i,),()) &&
+            (exists|e:u8| e!=0 && grep.ensures((i,),e)) &&
+            forall|j:usize| j<i ==> grep.ensures((j,),0u8)),
+{
+    let mut i=0;
+    while i<count
+        invariant i<=count,forall|j:usize| j<count ==> grep.requires((j,)),
+            forall|j:usize| j<count ==> missing.requires((j,)),
+            forall|j:usize| j<i ==> grep.ensures((j,),0u8),
+        decreases count-i,
+    {
+        let found=grep(i);
+        if consumer_exit(found)!=0 {
+            missing(i);
+            assert(exists|e:u8| e!=0 && grep.ensures((i,),e));
+            return 1;
+        }
+        i+=1;
+    }
+    0
+}
+
+pub fn test_setup<G,R:FnOnce(G)->u8>(selection:Option<u8>,runner:Option<G>,fixture:R) -> (code:u8)
+    requires forall|g:G| fixture.requires((g,)),
+    ensures if selection.is_some() && selection.unwrap()!=0 {code==selection.unwrap()}
+        else {match runner {None=>code==0,Some(g)=>fixture.ensures((g,),code)}},
+{
+    if let Some(status)=selection {
+        if status!=0 {return status;}
+    }
+    match runner {None=>0,Some(g)=>fixture(g)}
+}
+
+pub fn closure_failure<E,W:FnOnce(E),M:FnOnce(),I:FnOnce(String)>(
+    error:ClosureError<E>,write:W,missing:M,invalid:I) -> (code:u8)
+    requires forall|e:E| write.requires((e,)),missing.requires(()),
+        forall|s:String| invalid.requires((s,)),
+    ensures match error {
+        ClosureError::Exit(c)=>code==c,
+        ClosureError::Write(e)=>code==1 && write.ensures((e,),()),
+        ClosureError::Missing=>code==5 && missing.ensures((),()),
+        ClosureError::Invalid(s)=>code==5 && invalid.ensures((s,),()),
+    },
+{
+    match error {
+        ClosureError::Exit(c)=>c,
+        ClosureError::Write(e)=>{write(e);1},
+        ClosureError::Missing=>{missing();5},
+        ClosureError::Invalid(s)=>{invalid(s);5},
+    }
+}
+
+pub fn fixture_action<S,F:FnOnce(S)->Result<u8,u8>,D:FnOnce(S)->u8,L:FnOnce(S)->u8,R:FnOnce(S)->Result<u8,u8>>(
+    state:S,step:FixtureStep,find:F,directory:D,link:L,runner:R) -> (result:Result<u8,u8>)
+    requires find.requires((state,)),directory.requires((state,)),link.requires((state,)),runner.requires((state,)),
+    ensures match step {
+        FixtureStep::Find=>find.ensures((state,),result),
+        FixtureStep::Directory=>result.is_ok() && directory.ensures((state,),result->Ok_0),
+        FixtureStep::Link=>result.is_ok() && link.ensures((state,),result->Ok_0),
+        FixtureStep::Runner=>runner.ensures((state,),result),
+    },
+{
+    match step {
+        FixtureStep::Find=>find(state),
+        FixtureStep::Directory=>Ok(directory(state)),
+        FixtureStep::Link=>Ok(link(state)),
+        FixtureStep::Runner=>runner(state),
+    }
+}
+
+pub fn required_git<T,M:FnOnce()>(git:Option<T>,missing:M) -> (out:Result<T,u8>)
+    requires missing.requires(()),
+    ensures match git {None=>out==Err(1u8) && missing.ensures((),()),Some(path)=>out==Ok(path)},
+{
+    match git {Some(path)=>Ok(path),None=>{missing();Err(1)}}
+}
+
+pub fn registration_action<S,F:FnOnce(S)->u8,N:FnOnce(S,Step)->u8,C:FnOnce(S)->u8,
+    B:FnOnce(S)->u8,T:FnOnce(S)->u8,D:FnOnce(S)->u8,G:FnOnce(S)->u8,L:FnOnce(S)->u8>(
+    state:S,step:RegistrationStep,fixture:F,native:N,closure:C,build:B,find:T,mkdir:D,git:G,cli:L) -> (out:u8)
+    requires fixture.requires((state,)),forall|s:Step| native.requires((state,s)),closure.requires((state,)),
+        build.requires((state,)),find.requires((state,)),mkdir.requires((state,)),git.requires((state,)),cli.requires((state,)),
+    ensures match step {
+        RegistrationStep::Fixture=>fixture.ensures((state,),out),
+        RegistrationStep::Product=>native.ensures((state,Step::FormatProduct),out),
+        RegistrationStep::Tests=>native.ensures((state,Step::FormatTests),out),
+        RegistrationStep::Closure=>closure.ensures((state,),out),
+        RegistrationStep::Build=>build.ensures((state,),out),
+        RegistrationStep::FindGit=>find.ensures((state,),out),
+        RegistrationStep::Mkdir=>mkdir.ensures((state,),out),
+        RegistrationStep::Git=>git.ensures((state,),out),
+        RegistrationStep::Cli=>cli.ensures((state,),out),
+        RegistrationStep::Test=>native.ensures((state,Step::Test),out),
+        RegistrationStep::Library=>native.ensures((state,Step::SelectLibrary),out),
+        RegistrationStep::Sources=>native.ensures((state,Step::CheckSources),out),
+    },
+{
+    use self::RegistrationStep::*;
+    match step {
+        Fixture=>fixture(state),
+        Product=>native(state,Step::FormatProduct),
+        Tests=>native(state,Step::FormatTests),
+        Closure=>closure(state),
+        Build=>build(state),
+        FindGit=>find(state),
+        Mkdir=>mkdir(state),
+        Git=>git(state),
+        Cli=>cli(state),
+        Test=>native(state,Step::Test),
+        Library=>native(state,Step::SelectLibrary),
+        Sources=>native(state,Step::CheckSources),
+    }
+}
+
 /// Apply optional command settings without fabricating a value when a binding is absent.
 pub fn command_setting<S,T,F:FnOnce(S,T)->S>(state:S,value:Option<T>,set:F) -> (out:S)
     requires forall|t:T| set.requires((state,t)),
@@ -1502,17 +1638,13 @@ pub mod command {
     }
 
     // Render translated bytes once. Program names are opaque, including percent signs.
-    // verus-boundary 9946c4a74c45b48440c502ff13534d83f3fc67a00f6926f6240c2369b64fafb3 Parse native translated OsStr bytes and provide each token to render_token with the opaque program name and decimal line.
+    // verus-boundary 13558b7558f6b443f8138d7993760a83992e1ee17d132d33a9bed1328126d5ce Adapt OsStr bytes and advance through the format with verified token widths and substitutions.
     fn translated(format: &OsStr, name: &OsStr, line: usize) -> Vec<u8> {
         let mut bytes = format.as_bytes();
         let mut output = Vec::new();
         let number = line.to_string();
         while !bytes.is_empty() {
-            let len = match bytes {
-                [b'%', b'1' | b'2', b'$', _, ..] => 4,
-                [b'%', _, ..] => 2,
-                _ => 1,
-            };
+            let len = super::token_width(bytes);
             let used = super::render_token(
                 &mut output,
                 &bytes[..len],
@@ -1528,12 +1660,11 @@ pub mod command {
 
     // Bash 3 prints the source command (including unexpanded variables)
     // and both members of an interrupted foreground pipeline.
-    // verus-boundary d6c91ab4a3f99218135ed8bdd4a573e75c8c2d7e006a35eede47ff4fc0fc40cd Render the native diagnostic string with each declared OS path in source order.
+    // verus-boundary cd0e425a22d847c2bf054660117265a46ae5acd2c43296b7f13d35e1d8ac46ff Enumerate recipe sources and convert OS paths lossily for verified diagnostic argument appends.
     fn source_check(recipe: &Recipe) -> String {
         let mut text = r#"chrono-host-bootstrap check-compiler-sources native "$stem""#.to_owned();
         for path in &recipe.sources {
-            text.push(' ');
-            text.push_str(&path.to_string_lossy());
+            super::source_argument(&mut text, &path.to_string_lossy());
         }
         text
     }
@@ -1959,7 +2090,7 @@ pub mod command {
             )
         }
 
-        // verus-boundary a5aa285c774b857d0923929daf917caf5dc50b850e783239d2fdfe1d3e2f39de Set up native Cargo test arguments and pipe handles, sending both child statuses and the runner or grep commands to consumer_check.
+        // verus-boundary feda5eb0e0b06292c705129d9df358a82c190b56bc8fbe1f2e3cb5d2e1f03cc9 Configure native Cargo and tee handles, environment and signal diagnostics, with verified setup, pipeline status and first missing consumer.
         fn test(&mut self) -> u8 {
             let recipe = self.recipe;
             let site = Site(self.entry, recipe.lines.test);
@@ -1984,22 +2115,21 @@ pub mod command {
                     test.env(name, target.join("debug").join(binary));
                 }
                 if let Some(temporary) = &recipe.temporary {
-                    if let Some(binary) = &temporary.select_binary {
-                        let status = self.select_executable(binary, &mut test);
-                        if status != 0 {
-                            return status;
-                        }
-                    }
-                    if let Some(lines) = &temporary.git_runner {
-                        let mut fixture = Fixture {
-                            native: self,
-                            lines,
-                            test: &mut test,
-                        };
-                        let status = execute(&super::fixture_steps(), &mut fixture);
-                        if status != 0 {
-                            return status;
-                        }
+                    let selection = temporary
+                        .select_binary
+                        .as_ref()
+                        .map(|binary| self.select_executable(binary, &mut test));
+                    let status =
+                        super::test_setup(selection, temporary.git_runner.as_ref(), |lines| {
+                            let mut fixture = Fixture {
+                                native: self,
+                                lines,
+                                test: &mut test,
+                            };
+                            execute(&super::fixture_steps(), &mut fixture)
+                        });
+                    if status != 0 {
+                        return status;
                     }
                     let debug = Path::new(&self.target).join("debug");
                     if let Some((name, program)) = &temporary.test_binary {
@@ -2133,26 +2263,29 @@ pub mod command {
                     )
                 },
                 || {
-                    for name in &consumers.required {
-                        let found = Site(self.entry, consumers.grep_line).foreground(
-                            self.child("grep")
-                                .arg("-Fxq")
-                                .arg(format!("test {name} ... ok"))
-                                .arg(&log),
-                            self.bash3,
-                            || {
-                                (
-                                    consumers.grep_line.saturating_sub(1),
-                                    r#"grep -Fxq "test $consumer ... ok" "$scratch/tests.log""#
-                                        .to_owned(),
-                                )
-                            },
-                        );
-                        if super::consumer_exit(found) != 0 {
-                            return coverage(&format!("{}: {name}", consumers.failure));
-                        }
-                    }
-                    0
+                    super::check_consumers(
+                        consumers.required.len(),
+                        |i| {
+                            let name = &consumers.required[i];
+                            Site(self.entry, consumers.grep_line).foreground(
+                                self.child("grep")
+                                    .arg("-Fxq")
+                                    .arg(format!("test {name} ... ok"))
+                                    .arg(&log),
+                                self.bash3,
+                                || {
+                                    (
+                                        consumers.grep_line.saturating_sub(1),
+                                        r#"grep -Fxq "test $consumer ... ok" "$scratch/tests.log""#
+                                            .to_owned(),
+                                    )
+                                },
+                            )
+                        },
+                        |i| {
+                            coverage(&format!("{}: {}", consumers.failure, consumers.required[i]));
+                        },
+                    )
                 },
             )
         }
@@ -2215,45 +2348,50 @@ pub mod command {
     }
 
     impl Operations<super::FixtureStep> for Fixture<'_, '_> {
-        // verus-boundary 8300bc960a0beb24e19720464c272e0331c8d4fb48452964d7b00386fb9eda71 Run the selected fixture_steps command, using capture_result for runner JSON and stop_after_wait for pending signals.
+        // verus-boundary 84f797701dba3c801b4582728dfb18d0450caed73704f7f02f80db77771308d0 Supply executable lookup, symlink and runner commands to verified fixture dispatch and capture pending signals after ordinary returns.
         fn apply(&mut self, step: super::FixtureStep) -> u8 {
-            use super::FixtureStep::*;
-            let native = &mut self.native;
-            let bin = native.scratch.join("test-bin");
-            let status = match step {
-                Find => {
-                    let Some(path) =
-                        super::super::development::executable(OsStr::new("chrono-test-git"))
-                    else {
-                        eprintln!("chrono-test-git is required by filemap tests");
-                        return 1;
-                    };
-                    self.test.env("CHRONO_TEST_GIT", &path);
-                    *native.test_git = Some(path);
-                    0
-                }
-                Directory => Site(native.entry, self.lines.mkdir).foreground(
-                    native.child("mkdir").arg(&bin),
-                    native.bash3,
-                    || (self.lines.mkdir, r#"mkdir "$scratch/test-bin""#.into()),
-                ),
-                Link => Site(native.entry, self.lines.link).foreground(
-                    native
-                        .child("ln")
-                        .arg("-s")
-                        .arg(native.test_git.as_ref().unwrap())
-                        .arg(bin.join("git")),
-                    native.bash3,
-                    || {
-                        (
-                            self.lines.link,
-                            r#"ln -s "$CHRONO_TEST_GIT" "$scratch/test-bin/git""#.into(),
-                        )
-                    },
-                ),
-                Runner => {
+            let bin = self.native.scratch.join("test-bin");
+            let status = super::fixture_action(
+                self,
+                step,
+                |fixture| {
+                    let path = super::required_git(
+                        super::super::development::executable(OsStr::new("chrono-test-git")),
+                        || eprintln!("chrono-test-git is required by filemap tests"),
+                    )?;
+                    fixture.test.env("CHRONO_TEST_GIT", &path);
+                    *fixture.native.test_git = Some(path);
+                    Ok(0)
+                },
+                |fixture| {
+                    let native = &mut fixture.native;
+                    Site(native.entry, fixture.lines.mkdir).foreground(
+                        native.child("mkdir").arg(&bin),
+                        native.bash3,
+                        || (fixture.lines.mkdir, r#"mkdir "$scratch/test-bin""#.into()),
+                    )
+                },
+                |fixture| {
+                    let native = &mut fixture.native;
+                    Site(native.entry, fixture.lines.link).foreground(
+                        native
+                            .child("ln")
+                            .arg("-s")
+                            .arg(native.test_git.as_ref().unwrap())
+                            .arg(bin.join("git")),
+                        native.bash3,
+                        || {
+                            (
+                                fixture.lines.link,
+                                r#"ln -s "$CHRONO_TEST_GIT" "$scratch/test-bin/git""#.into(),
+                            )
+                        },
+                    )
+                },
+                |fixture| {
+                    let native = &mut fixture.native;
                     let mut path = OsString::from("PATH=");
-                    path.push(bin);
+                    path.push(&bin);
                     path.push(":");
                     path.push(env::var_os("PATH").unwrap_or_default());
                     let output = native
@@ -2264,28 +2402,25 @@ pub mod command {
                         .stdin(Stdio::inherit())
                         .stderr(Stdio::inherit())
                         .output();
-                    let mut bytes = match output {
-                        Ok(out) => match super::capture_result(
-                            out.status.success(),
-                            status_code(out.status),
-                            out.stdout,
-                        ) {
-                            Ok(bytes) => bytes,
-                            Err(code) => return code,
+                    let mut bytes = super::temporary_output(
+                        output
+                            .map(|out| (out.status.success(), status_code(out.status), out.stdout)),
+                        |error| {
+                            Site(native.entry, fixture.lines.encode)
+                                .launch_error(OsStr::new("jq"), error)
                         },
-                        Err(error) => {
-                            return Site(native.entry, self.lines.encode)
-                                .launch_error(OsStr::new("jq"), error);
-                        }
-                    };
+                    )?;
                     bytes.truncate(crate::template::command_path_end(&bytes));
                     let mut value = OsString::from("target.'cfg(all())'.runner=");
                     value.push(OsString::from_vec(bytes));
-                    self.test.arg("--config").arg(value);
-                    0
-                }
-            };
-            super::stop_after_wait(status, PENDING.load(Ordering::Relaxed))
+                    fixture.test.arg("--config").arg(value);
+                    Ok(0)
+                },
+            );
+            match status {
+                Err(code) => code,
+                Ok(code) => super::stop_after_wait(code, PENDING.load(Ordering::Relaxed)),
+            }
         }
     }
 
@@ -2576,9 +2711,7 @@ pub mod command {
     }
 
     mod managed {
-        use super::super::{
-            ClosureError, RegistrationStep, closure_reply, metadata_input, registration_steps,
-        };
+        use super::super::{RegistrationStep, closure_reply, metadata_input, registration_steps};
         use super::*;
         use crate::verified_bindings::managed_check::recipe::Registration;
 
@@ -2588,48 +2721,53 @@ pub mod command {
         }
 
         impl Operations<RegistrationStep> for RegistrationRun<'_, '_> {
-            // verus-boundary 50d8d402701c2413391d949aa6fed4a09e07102357e6bed614b8d66e9674d837 Run a single registration_steps effect and supply its native status to execute, including tool lookup, mkdir and symlink commands.
+            // verus-boundary b5273a4b1c7d640d3b9294c59970bfd264eb53498098b074c078e3c6ccb37911 Supply recipe commands, Git lookup, exports and symlinks to verified registration dispatch.
             fn apply(&mut self, step: RegistrationStep) -> u8 {
-                use RegistrationStep::*;
-                let native = &mut *self.native;
                 let plan = self.plan;
-                match step {
-                    Fixture => native.format(&plan.fixture, plan.fixture_fmt),
-                    Product => native.apply(Step::FormatProduct),
-                    Tests => native.apply(Step::FormatTests),
-                    Closure => native.closure(plan),
-                    Build => native.build(),
-                    FindGit => {
+                super::super::registration_action(
+                    &mut *self.native,
+                    step,
+                    |native| native.format(&plan.fixture, plan.fixture_fmt),
+                    |native, action| native.apply(action),
+                    |native| native.closure(plan),
+                    |native| native.build(),
+                    |native| {
                         native.exports_active = true;
-                        let Some(git) = crate::verified_bindings::development::executable(
-                            OsStr::new("chrono-test-git"),
-                        ) else {
-                            eprintln!("chrono-test-git is required by registration tests");
-                            return 1;
-                        };
-                        *native.test_git = Some(git);
-                        0
-                    }
-                    Mkdir => Site(native.entry, plan.mkdir)
-                        .run(native.child("mkdir").arg(native.scratch.join("test-bin"))),
-                    Git => Site(native.entry, plan.link_git).run(
-                        native
-                            .child("ln")
-                            .arg("-s")
-                            .arg(native.test_git.as_ref().expect("FindGit succeeded"))
-                            .arg(native.scratch.join("test-bin/git")),
-                    ),
-                    Cli => Site(native.entry, plan.link_cli).run(
-                        native
-                            .child("ln")
-                            .arg("-s")
-                            .arg(Path::new(&native.target).join("debug").join(&plan.test_cli))
-                            .arg(native.scratch.join("test-bin/chrono-harness")),
-                    ),
-                    Test => native.apply(Step::Test),
-                    Library => native.apply(Step::SelectLibrary),
-                    Sources => native.apply(Step::CheckSources),
-                }
+                        let git = crate::verified_bindings::development::executable(OsStr::new(
+                            "chrono-test-git",
+                        ));
+                        super::super::save_library(
+                            git,
+                            |path| *native.test_git = Some(path),
+                            || {
+                                eprintln!("chrono-test-git is required by registration tests");
+                                1
+                            },
+                        )
+                    },
+                    |native| {
+                        Site(native.entry, plan.mkdir)
+                            .run(native.child("mkdir").arg(native.scratch.join("test-bin")))
+                    },
+                    |native| {
+                        Site(native.entry, plan.link_git).run(
+                            native
+                                .child("ln")
+                                .arg("-s")
+                                .arg(native.test_git.as_ref().expect("FindGit succeeded"))
+                                .arg(native.scratch.join("test-bin/git")),
+                        )
+                    },
+                    |native| {
+                        Site(native.entry, plan.link_cli).run(
+                            native
+                                .child("ln")
+                                .arg("-s")
+                                .arg(Path::new(&native.target).join("debug").join(&plan.test_cli))
+                                .arg(native.scratch.join("test-bin/chrono-harness")),
+                        )
+                    },
+                )
             }
         }
 
@@ -2642,7 +2780,7 @@ pub mod command {
                 )
             }
 
-            // verus-boundary 3632665026cc50b2667ec2202532653667e1dea05737d62a12f2535dda6ef41f Capture Cargo metadata and the joined closure-v1 child and pipe results for metadata_input and closure_reply, rendering command diagnostics.
+            // verus-boundary 3770ce8f5f684f30b512327b49e99b86d9bb1e8b7419bbaf88d9a118f2f77fc0 Execute metadata and closure commands and format native diagnostics around verified request, reply precedence and error exit mapping.
             fn closure(&self, plan: &Registration) -> u8 {
                 use io::Write;
                 let output = match self
@@ -2673,17 +2811,13 @@ pub mod command {
                     plan.request(&output.stdout)
                 }) {
                     Ok(request) => request,
-                    Err(ClosureError::Exit(code)) => return code,
-                    Err(ClosureError::Missing) => {
-                        eprintln!("missing Cargo metadata output");
-                        return 5;
-                    }
-                    Err(ClosureError::Invalid(e)) => {
-                        eprintln!("{e}");
-                        return 5;
-                    }
-                    Err(ClosureError::Write(())) => {
-                        unreachable!("no pipe write during metadata decoding")
+                    Err(error) => {
+                        return super::super::closure_failure(
+                            error,
+                            |()| unreachable!("no pipe write during metadata decoding"),
+                            || eprintln!("missing Cargo metadata output"),
+                            |e| eprintln!("{e}"),
+                        );
                     }
                 };
                 let site = Site(self.entry, plan.closure);
@@ -2711,17 +2845,17 @@ pub mod command {
                     || plan.assess(&result.stdout).err(),
                 ) {
                     Ok(()) => 0,
-                    Err(ClosureError::Exit(code)) => code,
-                    Err(ClosureError::Write(e)) => site.report(1, e),
-                    Err(ClosureError::Missing) => {
-                        eprintln!("missing closure output");
-                        5
-                    }
-                    Err(ClosureError::Invalid(e)) => {
-                        let line = result.stdout.split_inclusive(|byte| *byte == b'\n').count();
-                        eprintln!("jq: error (at <stdin>:{line}): {e}");
-                        5
-                    }
+                    Err(error) => super::super::closure_failure(
+                        error,
+                        |e| {
+                            site.report(1, e);
+                        },
+                        || eprintln!("missing closure output"),
+                        |e| {
+                            let line = result.stdout.split_inclusive(|byte| *byte == b'\n').count();
+                            eprintln!("jq: error (at <stdin>:{line}): {e}");
+                        },
+                    ),
                 }
             }
         }

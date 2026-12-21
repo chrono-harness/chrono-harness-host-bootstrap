@@ -2628,6 +2628,369 @@ fn child_bindings_respect_target_isolation_offline_and_export_activation() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn producer_claims_paths_and_reads_stderr_only_after_stdout() {
+    use chrono_host_bootstrap::original::*;
+    assert_eq!(
+        register_input("p", || false).unwrap_err(),
+        "duplicate original producer input: p"
+    );
+    assert_eq!(
+        tool_path(&"x/y".into(), false, true, || Ok("joined".into())).unwrap(),
+        "joined"
+    );
+    assert_eq!(
+        tool_path(&"/x".into(), true, true, || panic!()).unwrap(),
+        "/x"
+    );
+    assert!(environment_entry("RUSTC", None, "").is_err());
+    execution_streams(
+        true,
+        || 0,
+        1,
+        |s| Ok(s + 1),
+        |s| {
+            assert_eq!(s, 2);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        execution_streams(false, || 8, (), |_| panic!(), |_| panic!()),
+        Err(8)
+    );
+    assert_eq!(
+        execution_streams(true, || 0, (), |_| Err(9), |_| panic!()),
+        Err(9)
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn shared_transfer_stops_before_reobservation_and_rejects_collisions() {
+    use chrono_host_bootstrap::{
+        construction::{BuildFailure, ConstructionSteps},
+        shared::*,
+    };
+    struct Build(Vec<usize>);
+    impl ConstructionSteps<BuildFailure> for Build {
+        fn run(&mut self, n: usize) -> Result<(), BuildFailure> {
+            self.0.push(n);
+            if n == 1 { Err("first".into()) } else { Ok(()) }
+        }
+    }
+    let mut steps = Build(vec![]);
+    assert!(produce_profiles(true, 3, &mut steps, || panic!()).is_err());
+    assert!(steps.0.is_empty());
+    assert_eq!(
+        produce_profiles(false, 3, &mut steps, || panic!())
+            .unwrap_err()
+            .message,
+        "first"
+    );
+    assert_eq!(steps.0, [0, 1]);
+    assert!(produce_profiles(false, 0, &mut steps, || Ok(false)).is_err());
+    assert!(build_enabled(false, || panic!()).is_ok());
+    assert!(destination(true, || false).is_err());
+    assert!(destination(false, || panic!()).is_ok());
+    assert!(profile_binding("a", "b", "x", "x", || panic!()).is_err());
+    assert!(profile_binding("a", "a", "x", "x", || false).is_err());
+    assert_eq!(
+        retained_status(Ok(false), true).unwrap_err(),
+        "startup original process stream collision"
+    );
+    assert!(checked_manifest("", || panic!(), |_| panic!()).is_err());
+    let expected = "a".repeat(64);
+    assert_eq!(
+        checked_manifest(
+            &expected,
+            || Ok(vec![5]),
+            |b| {
+                assert_eq!(b, [5]);
+                expected.clone()
+            }
+        )
+        .unwrap(),
+        [5]
+    );
+    assert!(checked_manifest(&expected, || Ok(vec![5]), |_| "b".repeat(64)).is_err());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn cargo_receipt_rejects_unbound_reports_and_changed_inputs_before_writes() {
+    use chrono_host_bootstrap::cargo_proofs::*;
+    let mut pending = Some("first");
+    assert_eq!(
+        record_proof(&mut pending, "second", false, true, || false),
+        Err("unbound verifier reports")
+    );
+    assert_eq!(pending, Some("first"));
+    assert_eq!(
+        record_proof(&mut pending, "artifact", true, true, || panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        unique_entry(Some("a"), true, || panic!(), || "duplicate"),
+        Err("duplicate")
+    );
+    assert_eq!(
+        unique_entry(None::<u8>, false, || "absent", || panic!()),
+        Err("absent")
+    );
+    assert_eq!(
+        remember_target(Some(1), 2, true, || "duplicate"),
+        Err("duplicate")
+    );
+    assert_eq!(
+        identity_row("p", |_| Ok(("digest".into(), 0)), |p| format!("empty {p}")),
+        Err("empty p".into())
+    );
+    let mut files = vec![1];
+    assert_eq!(append_outputs(&mut files, Err("missing")), Err("missing"));
+    append_outputs(&mut files, Ok::<_, &str>((2, vec![3, 4]))).unwrap();
+    assert_eq!(files, [1, 2, 3, 4]);
+    assert_eq!(
+        receipt_files(false, files, |_| panic!(), || "changed"),
+        Err("changed")
+    );
+    let schema = "chrono-cargo-verus-root/v1";
+    assert_eq!(
+        archive_root(
+            true,
+            schema,
+            true,
+            1,
+            true,
+            false,
+            || Err("path".into()),
+            || panic!()
+        ),
+        Err("path".into())
+    );
+    assert_eq!(
+        archive_root(
+            false,
+            schema,
+            true,
+            1,
+            true,
+            false,
+            || panic!(),
+            || panic!()
+        ),
+        Err("Cargo archive root declaration differs".into())
+    );
+    assert_eq!(
+        archive_root(true, schema, true, 1, true, false, || Ok(true), || Ok(true)),
+        Ok(())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn build_reuse_requires_validation_and_preserves_failure_status() {
+    use chrono_host_bootstrap::proved_build::*;
+    assert_eq!(compiler_status(47, |code| code), Err(47));
+    assert_eq!(
+        prior_for_reuse(true, None::<u8>, |_| panic!()),
+        Err("E_VERUS_BUILD: fresh library has no retained original proof".into())
+    );
+    assert_eq!(
+        prior_for_reuse(true, Some("prior"), |id| Err(id.into())),
+        Err("prior".into())
+    );
+    assert_eq!(prior_for_reuse(false, None::<u8>, |_| panic!()), Ok(()));
+    assert_eq!(cache_write::<u8, _>(true, || panic!()), Ok(()));
+    assert_eq!(cache_write(false, || Err(9)), Err(9));
+    assert_eq!(
+        finish_directory(
+            3,
+            Err(7),
+            false,
+            |dir, result, status| {
+                assert_eq!((dir, status), (3, "failed"));
+                result
+            },
+            |_| panic!()
+        ),
+        Err(7)
+    );
+    assert_eq!(
+        finish_directory(3, Ok(()), true, |_, _, status| Err(status), |_| panic!()),
+        Err("recovered")
+    );
+    assert_eq!(
+        finish_directory(3, Ok(()), false, |_, _, _| panic!(), |_| Err("close")),
+        Err("close")
+    );
+    assert_eq!(
+        next_dependency(4096, None, b"bin-", || panic!()),
+        Ok((4096, false))
+    );
+    assert_eq!(
+        next_dependency(4095, Some(b"bin-af.d"), b"bin-", || false),
+        Ok((4096, false))
+    );
+    assert_eq!(
+        next_dependency(4096, Some(b"bin-af.d"), b"bin-", || panic!()),
+        Err("E_VERUS_BUILD: compiler output inventory exceeds its registered bound")
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_consumers_stop_at_first_missing_and_setup_keeps_selection_error() {
+    use policy::component_check::*;
+    assert_eq!(test_setup(Some(9), Some(3), |_| panic!()), 9);
+    assert_eq!(test_setup(Some(0), Some(3), |id| id), 3);
+    assert_eq!(test_setup(None, None::<u8>, |_| panic!()), 0);
+    let calls = std::cell::RefCell::new(Vec::new());
+    let mut missing = None;
+    assert_eq!(
+        check_consumers(
+            4,
+            |index| {
+                calls.borrow_mut().push(index);
+                [0, 2][index]
+            },
+            |index| missing = Some(index)
+        ),
+        1
+    );
+    assert_eq!(calls.into_inner(), [0, 1]);
+    assert_eq!(missing, Some(1));
+    assert_eq!(check_consumers(2, |_| 0, |_| panic!()), 0);
+    assert_eq!(required_git(None::<u8>, || ()), Err(1));
+    assert_eq!(
+        fixture_action(
+            (),
+            FixtureStep::Runner,
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| Err(17)
+        ),
+        Err(17)
+    );
+    assert_eq!(
+        registration_action(
+            (),
+            RegistrationStep::Library,
+            |_| panic!(),
+            |_, step| {
+                assert_eq!(step, Step::SelectLibrary);
+                19
+            },
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!()
+        ),
+        19
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_diagnostics_keep_truncated_tokens_and_closure_error_precedence() {
+    use policy::component_check::*;
+    let mut format = b"%1$s:%2$d %% %1$".as_slice();
+    let mut out = Vec::new();
+    while !format.is_empty() {
+        let used = render_token(&mut out, &format[..token_width(format)], b"name", b"9");
+        format = &format[used..];
+    }
+    assert_eq!(out, b"name:9 % %1$");
+    let mut command = String::from("check");
+    source_argument(&mut command, "a b");
+    source_argument(&mut command, "c");
+    assert_eq!(command, "check a b c");
+    let invalid = closure_reply(7, 6, Err("pipe"), 2, || Some("invalid".to_owned())).unwrap_err();
+    assert_eq!(
+        closure_failure(
+            invalid,
+            |_| panic!(),
+            || panic!(),
+            |s| assert_eq!(s, "invalid")
+        ),
+        5
+    );
+    let exit = closure_reply(7, 6, Err("pipe"), 0, || panic!()).unwrap_err();
+    assert_eq!(
+        closure_failure(exit, |_| panic!(), || panic!(), |_| panic!()),
+        6
+    );
+    assert_eq!(
+        closure_failure(
+            ClosureError::Write("pipe"),
+            |e| assert_eq!(e, "pipe"),
+            || panic!(),
+            |_| panic!()
+        ),
+        1
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn admission_preserves_path_errors_and_rejects_partial_archives() {
+    use chrono_host_bootstrap::{cargo_proofs::*, original::*, shared::*};
+    assert_eq!(
+        archive_stream(
+            true,
+            1,
+            || Err("lexical".into()),
+            9,
+            8,
+            || panic!(),
+            "wanted"
+        ),
+        Err("lexical".into())
+    );
+    assert_eq!(
+        archive_stream(true, 1, || Ok(true), 9, 8, || panic!(), "wanted"),
+        Err("Cargo archive original stream differs".into())
+    );
+    assert_eq!(
+        archive_stream(true, 1, || Ok(true), 8, 8, || "wanted".into(), "wanted"),
+        Ok(())
+    );
+    assert!(original_stdout("a", 8, "b", 8).is_err());
+    assert!(source_coverage(1, 2).is_err());
+    for rows in [
+        vec![Some(true)],
+        vec![Some(true), None],
+        vec![Some(true), Some(false)],
+    ] {
+        assert_eq!(
+            complete_reports(&rows, 2, || "incomplete"),
+            Err("incomplete")
+        );
+    }
+    assert_eq!(
+        complete_reports(&[Some(true); 2], 2, || "incomplete"),
+        Ok(())
+    );
+    assert!(host_declaration(false).is_err());
+    assert_eq!(
+        host_entry("PATH", || panic!()),
+        Err("invalid original producer host variable: PATH".into())
+    );
+    assert_eq!(
+        host_entry("HOME", || Err("path".into())),
+        Err("path".into())
+    );
+    assert!(stream_slot(false).is_err());
+    assert!(tool_slot(false).is_err());
+    assert_eq!(export_mode(0o777), Ok(()));
+    assert!(export_mode(0).is_err());
+    assert!(export_mode(0o1000).is_err());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();

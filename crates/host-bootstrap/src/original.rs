@@ -3,14 +3,15 @@
 use super::{
     Executable, SourceIdentity,
     artifact_identity::{digest_format, equal_text},
-    bad_path_byte, host_path, same_name_list, stream_matches, text_list_equal, unique_method,
-    valid_sha256,
+    bad_path_byte, host_path, host_variable, same_name_list, stream_matches, text_list_equal,
+    unique_method, valid_sha256,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::artifact_identity::equal_text;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::{
-    SourceIdentity, host_path, stream_matches, text_list_equal, unique_method, valid_sha256,
+    SourceIdentity, host_path, host_variable, stream_matches, text_list_equal, unique_method,
+    valid_sha256,
 };
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
@@ -18,6 +19,67 @@ use vstd::prelude::verus;
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 verus! {
+pub fn host_declaration(matches:bool) -> (out:Result<(),&'static str>)
+    ensures out==if matches {Ok(())} else {Err("original producer host environment declaration differs")},
+{
+    if !matches {return Err("original producer host environment declaration differs");}
+    Ok(())
+}
+
+pub fn host_entry<F:FnOnce()->Result<(),String>>(key:&str,check:F) -> (out:Result<(),String>)
+    requires check.requires(()),
+    ensures if key@=="HOME"@ || key@=="CARGO_HOME"@ || key@=="TMPDIR"@ {check.ensures((),out)}
+        else {out.is_err() && out->Err_0@=="invalid original producer host variable: "@+key@},
+{
+    if host_variable(key) {return check();}
+    let mut message="invalid original producer host variable: ".to_string();
+    message.push_str(key);
+    Err(message)
+}
+
+pub fn register_input<F:FnOnce()->bool>(path:&str,insert:F) -> (out:Result<(),String>)
+    requires insert.requires(()),
+    ensures match out {
+        Ok(())=>insert.ensures((),true),
+        Err(e)=>insert.ensures((),false) && e@=="duplicate original producer input: "@+path@,
+    },
+{
+    if insert() {return Ok(());}
+    let mut e="duplicate original producer input: ".to_string();
+    e.push_str(path);
+    Err(e)
+}
+
+pub fn tool_path<F:FnOnce()->Result<String,String>>(configured:&String,absolute:bool,slash:bool,join:F)
+    -> (out:Result<String,String>)
+    requires join.requires(()),
+    ensures if !absolute && slash {join.ensures((),out)} else {out.is_ok() && out->Ok_0@==configured@},
+{
+    if !absolute && slash {join()} else {Ok(configured.clone())}
+}
+
+pub fn environment_entry(key:&str,actual:Option<&str>,expected:&str) -> (out:Result<(),String>)
+    ensures if actual.is_some() && actual.unwrap()@==expected@ {out==Ok(())}
+        else {out.is_err() && out->Err_0@=="original producer environment differs: "@+key@},
+{
+    if recorded_value(actual,expected) {return Ok(());}
+    let mut e="original producer environment differs: ".to_string();
+    e.push_str(key);
+    Err(e)
+}
+
+pub fn execution_streams<S,E,F:FnOnce()->E,O:FnOnce(S)->Result<S,E>,R:FnOnce(S)->Result<(),E>>(
+    valid:bool,error:F,state:S,stdout:O,stderr:R) -> (out:Result<(),E>)
+    requires error.requires(()),stdout.requires((state,)),forall|s:S| stderr.requires((s,)),
+    ensures if !valid {out.is_err() && error.ensures((),out->Err_0)}
+        else {(out.is_err() && stdout.ensures((state,),Err::<S,E>(out->Err_0))) ||
+            exists|s:S| #[trigger] stdout.ensures((state,),Ok::<S,E>(s)) && stderr.ensures((s,),out)},
+{
+    if !valid {return Err(error());}
+    let next=stdout(state)?;
+    stderr(next)
+}
+
 pub fn admit_original(header:bool,source_present:bool,clean:bool,immutable:bool,registrations:bool)
     -> (out:Result<(),&'static str>)
     ensures out==if !header {Err("original producer header differs")}
@@ -237,7 +299,7 @@ pub struct Producer {
 
 #[cfg(not(verus_keep_ghost))]
 impl Producer {
-    // verus-boundary 7109c5a58c0495e92742564c004bc3fb465c7bd9b4e79880bcbe3e4c354b413a Read profile, method rows and registration byte digests via the fixed input callback, using producer_method and registered_bytes for selection.
+    // verus-boundary 427a2f8e76838f2b455ded4460f2bd2497421d847b75c6dcb016331b83b66cfa Bind native registry and method lookups, data and digests to producer_method, registered_bytes and register_input.
     pub fn read(
         config: &str,
         native: &NativePlatform,
@@ -276,9 +338,9 @@ impl Producer {
                 RegisteredBytes::Registry => sha256(&registry),
                 RegisteredBytes::Read => sha256(&input(path)?),
             };
-            if registrations.insert(path.to_owned(), hash).is_some() {
-                return Err(format!("duplicate original producer input: {path}"));
-            }
+            register_input(path, || {
+                registrations.insert(path.to_owned(), hash).is_none()
+            })?;
         }
         Ok(Self {
             profile,
@@ -289,7 +351,7 @@ impl Producer {
     }
 
     /// 核原始源码、执行、SDK 选择与两流。安装集、owner stage 和发布事务由各自调用方另核。
-    // verus-boundary f32836f55fa77ca994b8aec8990366833f52e7159f769588c387cb4708b80dc4 Decode JSON and expose map, path and stream observations to admit_original, producer_bindings, sdk_record, producer_executable, operation_record_matches and original_stream.
+    // verus-boundary c881a54e2f1f673bbbc526c67c96c2994346314aaa1925cf8ca04ce439b89c0a Decode SDK and operation records and observe native paths for verified registration, host environment, executable and ordered stream checks.
     pub fn validate(
         &self,
         raw: &[u8],
@@ -362,16 +424,11 @@ impl Producer {
             return Err("original producer SDK selection differs".into());
         }
         let environment = |key: &str, expected: &str| -> Result<(), String> {
-            if !recorded_value(
-                report
-                    .environment
-                    .get(key)
-                    .and_then(|value| value.as_deref()),
+            environment_entry(
+                key,
+                report.environment.get(key).and_then(|v| v.as_deref()),
                 expected,
-            ) {
-                return Err(format!("original producer environment differs: {key}"));
-            }
-            Ok(())
+            )
         };
         for (key, value) in [
             ("RUSTUP_TOOLCHAIN", self.profile.rust_toolchain.as_str()),
@@ -384,19 +441,16 @@ impl Producer {
         if let Some(value) = crate::environment::incremental_value(self.profile.rust_incremental) {
             environment("CARGO_INCREMENTAL", value)?;
         }
-        if report.host_environment != self.profile.host_environment {
-            return Err("original producer host environment declaration differs".into());
-        }
+        host_declaration(report.host_environment == self.profile.host_environment)?;
         if let Some(values) = &self.profile.host_environment {
             for (key, value) in values {
-                if !policy::host_variable(key) {
-                    return Err(format!("invalid original producer host variable: {key}"));
-                }
-                declared(value, b".chrono-harness/cache/")?;
-                environment(
-                    key,
-                    root.join(value).to_str().ok_or("non UTF-8 producer home")?,
-                )?;
+                host_entry(key, || {
+                    declared(value, b".chrono-harness/cache/")?;
+                    environment(
+                        key,
+                        root.join(value).to_str().ok_or("non UTF-8 producer home")?,
+                    )
+                })?;
             }
         }
         let expected = self
@@ -424,20 +478,22 @@ impl Producer {
                     let configured = self.profile.tools.get(&method.tool).ok_or_else(|| {
                         format!("missing original producer tool: {}", method.tool)
                     })?;
-                    Ok(
-                        if !Path::new(configured).is_absolute() && configured.contains('/') {
-                            root.join(configured)
+                    tool_path(
+                        configured,
+                        Path::new(configured).is_absolute(),
+                        configured.contains('/'),
+                        || {
+                            Ok(root
+                                .join(configured)
                                 .to_str()
                                 .ok_or("non UTF-8 producer tool")?
-                                .into()
-                        } else {
-                            configured.clone()
+                                .into())
                         },
                     )
                 },
             )?;
             let argv = operation_argv(executable, method, Path::new(&row.stdout.path))?;
-            if !policy::operation_record_matches(
+            let valid = policy::operation_record_matches(
                 &row.tool,
                 &method.tool,
                 &row.argv,
@@ -446,13 +502,9 @@ impl Producer {
                 &report.host_root,
                 row.pid,
                 row.exit_code,
-            ) {
-                return Err(format!(
-                    "original producer operation execution differs: {}",
-                    row.operation
-                ));
-            }
-            for descriptor in [&row.stdout, &row.stderr] {
+            );
+            let mut verify = |index: usize| {
+                let descriptor = [&row.stdout, &row.stderr][index];
                 original_stream(
                     &descriptor.path,
                     &descriptor.sha256,
@@ -462,8 +514,23 @@ impl Producer {
                         let bytes = stream(path)?;
                         Ok((sha256(&bytes), bytes.len() as u64))
                     },
-                )?;
-            }
+                )
+            };
+            execution_streams(
+                valid,
+                || {
+                    format!(
+                        "original producer operation execution differs: {}",
+                        row.operation
+                    )
+                },
+                &mut verify,
+                |verify| {
+                    verify(0)?;
+                    Ok(verify)
+                },
+                |verify| verify(1),
+            )?;
         }
         Ok(report)
     }
