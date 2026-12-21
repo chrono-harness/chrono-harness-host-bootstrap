@@ -2991,6 +2991,82 @@ fn admission_preserves_path_errors_and_rejects_partial_archives() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn cache_recovery_preserves_the_first_failed_original_before_retry() {
+    use chrono_host_bootstrap::proved_build::save_rejection;
+    for stop in 0..=6 {
+        let trace = std::cell::RefCell::new(Vec::new());
+        let save = |index: usize| {
+            trace.borrow_mut().push(index);
+            if index == stop {
+                Err(format!("failed {index}"))
+            } else {
+                Ok(())
+            }
+        };
+        let result = save_rejection(
+            true,
+            true,
+            "reason".into(),
+            |reason| {
+                assert_eq!(reason, "reason");
+                save(0)
+            },
+            || save(1),
+            || Some((2, vec![3, 4, 5])),
+            save,
+            |i| save(*i),
+        );
+        assert_eq!(
+            trace.into_inner(),
+            (0..(stop + 1).min(6)).collect::<Vec<_>>()
+        );
+        if stop < 6 {
+            assert_eq!(result, Err(format!("failed {stop}")));
+        } else {
+            assert_eq!(result, Ok(()));
+        }
+    }
+    for (fresh, allowed) in [(false, true), (true, false)] {
+        assert_eq!(
+            save_rejection(
+                fresh,
+                allowed,
+                "rejected".into(),
+                |_| panic!(),
+                || panic!(),
+                || None::<((), Vec<()>)>,
+                |_| panic!(),
+                |_| panic!()
+            ),
+            Err("rejected".into())
+        );
+    }
+    assert_eq!(
+        save_rejection(
+            true,
+            true,
+            "missing".into(),
+            |_| Ok(()),
+            || Ok(()),
+            || None::<((), Vec<()>)>,
+            |_| panic!(),
+            |_| panic!()
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn fixture_failure_bypasses_pending_signals_but_a_completed_command_observes_them() {
+    use policy::component_check::fixture_exit;
+    assert_eq!(fixture_exit(Err(127), || panic!()), 127);
+    assert_eq!(fixture_exit(Ok(4), || 0), 4);
+    assert_eq!(fixture_exit(Ok(4), || 15), 143);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();

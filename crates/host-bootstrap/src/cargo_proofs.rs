@@ -8,6 +8,44 @@ use crate::verified_bindings::{artifact_identity::equal_text, valid_ascii_compon
 use vstd::prelude::*;
 
 verus! {
+pub fn serial_event(record:&cargo::Cargo) -> (event:cargo::SerialEvent)
+    ensures match record {
+        cargo::Cargo::Finished{success}=>event==cargo::SerialEvent::Finished{success:*success},
+        cargo::Cargo::Message{message}=>if message.level@=="warning"@ || message.level@=="note"@ || message.level@=="help"@ {
+            event is Note
+        } else { event is Error },
+        cargo::Cargo::Script{..}=>event is Note,
+        cargo::Cargo::Artifact(_)=>event is Error,
+    },
+{
+    match record {
+        cargo::Cargo::Finished{success}=>cargo::SerialEvent::Finished{success:*success},
+        cargo::Cargo::Message{message} if !cargo::diagnostic_rejected(&message.level)=>cargo::SerialEvent::Note,
+        cargo::Cargo::Script{..}=>cargo::SerialEvent::Note,
+        _=>cargo::SerialEvent::Error,
+    }
+}
+
+pub fn replay_source<'a,T,E,F:FnOnce(T)->Option<(bool,&'a str,String)>,D:FnOnce(T)->E>(
+    relative:Option<T>,digest:&str,length:&str,lookup:F,differ:D) -> (out:Result<(),E>)
+    where T:Copy,
+    requires forall|p:T| lookup.requires((p,)),forall|p:T| differ.requires((p,)),
+    ensures match relative {
+        None=>out==Ok(()),
+        Some(p)=>(out==Ok(()) && lookup.ensures((p,),None::<(bool,&str,String)>)) ||
+            (exists|v:(bool,&str,String)| #[trigger] lookup.ensures((p,),Some(v)) &&
+            if v.0 && digest@==v.1@ && length@==v.2@ {out==Ok(())}
+            else {out.is_err() && differ.ensures((p,),out->Err_0)}),
+    },
+{
+    let Some(p)=relative else {return Ok(());};
+    let Some(row)=lookup(p) else {return Ok(());};
+    if !cargo::archive_source_matches(row.0,digest,row.1,length,&row.2) {
+        return Err(differ(p));
+    }
+    Ok(())
+}
+
 pub fn archive_stream<L:FnOnce()->Result<bool,String>,D:FnOnce()->String>(
     absolute:bool,roots:usize,lexical:L,length:u64,expected:u64,digest:D,wanted:&str)
     -> (out:Result<(),String>)
@@ -527,7 +565,7 @@ fn io_error(error: io::Error) -> String {
 /// Cargo supplies the package ID and target. With --jobs 1 the verifier's raw
 /// object precedes its own library artifact. No work is launched by the reader.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2ff06692d8cd7f7f500051d57345808e1e6ce90af0aa79803c97b526d4edebe3 Decode the Cargo JSON stream and index native target records around verified serial transitions and pending proof selection.
+// verus-boundary 0e7c1f528732f09c42064384098a36ca1a1419cb6fa6c9acf2f1143bf75d0478 Decode the Cargo byte stream and bind native target indexes with verified diagnostics, serial transitions and pending proofs.
 fn collect_records<'a>(
     mut bytes: &'a [u8],
     libraries: &'a BTreeMap<String, Library>,
@@ -620,15 +658,7 @@ fn collect_records<'a>(
                 }
             }
             other => {
-                let event = match other {
-                    Cargo::Finished { success } => SerialEvent::Finished { success },
-                    Cargo::Message { message } if !cargo::diagnostic_rejected(&message.level) => {
-                        SerialEvent::Note
-                    }
-                    Cargo::Script { .. } => SerialEvent::Note,
-                    _ => SerialEvent::Error,
-                };
-                if !state.accept(event) {
+                if !state.accept(serial_event(&other)) {
                     return Err("invalid Cargo evidence sequence".into());
                 }
             }
@@ -1138,7 +1168,7 @@ fn lexical(path: &Path) -> Result<PathBuf, String> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Replay {
-    // verus-boundary 8aaf21d1824fbee498c96b0fc92e8762422e05a1c88c219a4e746c0b3582a6e8 Decode archive records, normalize paths and enumerate source checksums under verified stream, root, source count and whole-proof rejection.
+    // verus-boundary 99173ba87df0d1267eebed8251ec8e991970e2bc90e92532a20b860327e91e9c Parse archive records, normalize paths and index checksums under verified invocation, target, source selection and completeness checks.
     pub fn validate(
         &self,
         check: impl FnOnce(&OutputContract, &[&str]) -> Result<Vec<Option<bool>>, String>,
@@ -1244,23 +1274,21 @@ impl Replay {
                     .ok_or("malformed Cargo checksum")?;
                 let (length, path) = tail.split_once(' ').ok_or("malformed Cargo source path")?;
                 let physical = lexical(&base.join(path))?;
-                let Ok(relative) = physical.strip_prefix(cwd) else {
-                    continue;
-                };
-                if let Some((wanted, bytes)) = selected.sources.get(relative) {
-                    if !cargo::archive_source_matches(
-                        used.insert(relative.to_owned()),
-                        digest,
-                        wanted,
-                        length,
-                        &bytes.to_string(),
-                    ) {
-                        return Err(format!(
-                            "Cargo candidate source differs: {}",
-                            relative.display()
-                        ));
-                    }
-                }
+                replay_source(
+                    physical.strip_prefix(cwd).ok(),
+                    digest,
+                    length,
+                    |relative| {
+                        selected.sources.get(relative).map(|(wanted, bytes)| {
+                            (
+                                used.insert(relative.to_owned()),
+                                wanted.as_str(),
+                                bytes.to_string(),
+                            )
+                        })
+                    },
+                    |path| format!("Cargo candidate source differs: {}", path.display()),
+                )?;
             }
             source_coverage(used.len(), selected.sources.len())?;
         }
