@@ -9,6 +9,97 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn reuse_or_build<A,T,N:FnOnce()->T,R:FnOnce(A)->Result<T,String>>(
+    candidate:Result<Option<A>,String>,empty:N,reuse:R,
+) -> (out:Result<T,String>)
+    requires empty.requires(()),forall|a:A| reuse.requires((a,)),
+    ensures match candidate {
+        Err(e) => out == Err(e),
+        Ok(None) => out.is_ok() && empty.ensures((),out->Ok_0),
+        Ok(Some(a)) => reuse.ensures((a,),out),
+    },
+{
+    match candidate? { None => Ok(empty()), Some(a) => reuse(a) }
+}
+
+pub fn require_same<'a,D:FnOnce(&'a str)->String>(first:Option<&'a str>,difference:D)
+    -> (out:Result<(),String>)
+    requires forall|key:&'a str| difference.requires((key,)),
+    ensures match first {
+        None => out == Ok(()),
+        Some(key) => out.is_err() && difference.ensures((key,),out->Err_0),
+    },
+{
+    match first { None => Ok(()), Some(key) => Err(difference(key)) }
+}
+
+pub fn reuse_row<T,F:FnOnce(&T)->bool,D:FnOnce(&T)->String>(row:Option<T>,same:F,changed:D)
+    -> (out:Result<T,String>)
+    requires forall|t:&T| same.requires((t,)),forall|t:&T| changed.requires((t,)),
+    ensures match row {
+        None => out.is_err() && out->Err_0@ == "owner construction is missing a declared operation"@,
+        Some(r) => (out == Ok(r) && same.ensures((&r,),true)) ||
+            (out.is_err() && same.ensures((&r,),false) && changed.ensures((&r,),out->Err_0)),
+    },
+{
+    let Some(r)=row else {return Err("owner construction is missing a declared operation".to_string());};
+    if same(&r) { Ok(r) } else { Err(changed(&r)) }
+}
+
+pub fn stage_inputs<'a,T,F:FnOnce(&'a str,&'a str)->Result<T,String>,L:FnOnce()->T>(
+    origin:Option<(&'a str,&'a str)>,fixed:F,local:L,
+) -> (out:Result<T,String>)
+    requires forall|c:&'a str,t:&'a str| fixed.requires((c,t)),local.requires(()),
+    ensures match origin {
+        Some((commit,tree)) => fixed.ensures((commit,tree),out),
+        None => out.is_ok() && local.ensures((),out->Ok_0),
+    },
+{
+    match origin { Some((commit,tree)) => fixed(commit,tree), None => Ok(local()) }
+}
+
+pub fn stage_declaration<F:FnOnce()->bool>(declared:bool,path:F) -> (out:Result<(),&'static str>)
+    requires path.requires(()),
+    ensures if !declared { out == Err("owner stage declaration differs") }
+        else { (out == Ok(()) && path.ensures((),true))
+            || (out == Err("owner stage declaration differs") && path.ensures((),false)) },
+{
+    if !declared || !path() { Err("owner stage declaration differs") } else { Ok(()) }
+}
+
+pub fn installed_files<F:Fn(usize)->Result<bool,String>>(same_paths:bool,count:usize,check:F)
+    -> (out:Result<(),String>)
+    requires forall|i:usize| i<count ==> check.requires((i,)),
+    ensures if !same_paths { out.is_err() && out->Err_0@ == "selected owner original installed set differs"@ }
+        else { match out {
+            Ok(()) => forall|i:usize| i<count ==> check.ensures((i,),Ok(true)),
+            Err(e) => exists|i:usize,r:Result<bool,String>| i<count && #[trigger] check.ensures((i,),r)
+                && (r == Err(e) || (r == Ok(false) && e@ == "selected owner original installed bytes differ"@))
+                && forall|j:usize| j<i ==> check.ensures((j,),Ok(true)),
+        }},
+{
+    if !same_paths { return Err("selected owner original installed set differs".to_string()); }
+    let mut i=0;
+    while i<count
+        invariant same_paths, i<=count, forall|j:usize| j<count ==> check.requires((j,)),
+            forall|j:usize| j<i ==> check.ensures((j,),Ok(true)),
+        decreases count-i,
+    {
+        let result=check(i);
+        assert(check.ensures((i,),result));
+        match result {
+            Err(e) => { assert(check.ensures((i,),Err(e))); return Err(e); },
+            Ok(false) => {
+                assert(check.ensures((i,),Ok(false)));
+                return Err("selected owner original installed bytes differ".to_string());
+            },
+            Ok(true) => { assert(check.ensures((i,),Ok(true))); },
+        }
+        i+=1;
+    }
+    Ok(())
+}
+
 pub fn recovered_report(count:usize,directory:Option<&str>)->(out:Result<String,&'static str>)
     ensures if count==1 && directory.is_some() {
         out.is_ok() && out->Ok_0@==directory.unwrap()@+"/report.json"@
@@ -679,7 +770,7 @@ pub struct Reuse {
 
 /// 原操作只沿用当前 adoption 指向的原始构建，保留 PID、退出和两流，不伪造第二次执行。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a1a167a35fb82b91a502cfbb68d1dede11d0ed2a7e0d5f11f50d82df253a3dd6 Read adopted JSON and operation maps, pass coordinator and adoption to reuse_candidate and field comparisons to first_difference.
+// verus-boundary b70bc743d29c28aff36d782bb3c3409bc569766736b5f36f1c9031f04b7f5fda Read adoption, policy and tool maps for reuse_or_build, first_difference, require_same and reuse_row.
 pub fn reuse_construction(
     root: &Path,
     environment: &Environment,
@@ -688,7 +779,7 @@ pub fn reuse_construction(
     result: &Report,
     observed: &source::SourceObservation,
 ) -> Result<Reuse, String> {
-    let Some(adoption) = reuse_candidate(
+    let candidate = reuse_candidate(
         !profile.reuse_owner_operations.is_empty(),
         || coordinator_root(root, profile, environment).map(|path| path == root),
         || {
@@ -707,91 +798,94 @@ pub fn reuse_construction(
             })
         },
         observed.commit.as_deref(),
-    )?
-    else {
-        return Ok(Reuse {
+    );
+    reuse_or_build(
+        candidate,
+        || Reuse {
             operations: BTreeMap::new(),
             source: None,
-        });
-    };
-    let qualification = qualified_publication(
-        root,
-        environment,
-        native,
-        &adoption,
-        &profile.participation.program,
-        profile
-            .report_path
-            .as_deref()
-            .ok_or("owner construction requires a current report path")?,
-    )?;
-    let qualified = stage_report(
-        root,
-        environment,
-        native,
-        &qualification.path,
-        Some(&qualification.sha256),
-        None,
-        qualification.report_slot.as_deref(),
-    )?;
-    let previous = serde_json::to_value(&qualified.profile).map_err(|error| error.to_string())?;
-    let candidate = serde_json::to_value(profile).map_err(|error| error.to_string())?;
-    if let Some(field) = first_difference(
-        &[
-            "projects",
-            "rust_toolchain",
-            "rust_incremental",
-            "require_tool_bindings",
-            "tool_bindings_registry",
-            "host_environment",
-            "environment",
-        ],
-        |field| previous.get(field) == candidate.get(field),
-    ) {
-        return Err(format!("owner construction selection differs: {field}"));
-    }
-    let original = serde_json::to_value(&qualified.report).map_err(|error| error.to_string())?;
-    let actual = serde_json::to_value(result).map_err(|error| error.to_string())?;
-    if let Some(field) = first_difference(
-        &[
-            "environment",
-            "executables",
-            "selection",
-            "versions",
-            "host_environment",
-        ],
-        |field| original.get(field) == actual.get(field),
-    ) {
-        return Err(format!("owner construction observation differs: {field}"));
-    }
-    let mut rows: BTreeMap<_, _> = qualified
-        .report
-        .operations
-        .into_iter()
-        .map(|row| (row.operation.clone(), row))
-        .collect();
-    let mut reused = BTreeMap::new();
-    for name in &profile.reuse_owner_operations {
-        let mut row = rows
-            .remove(name)
-            .ok_or("owner construction is missing a declared operation")?;
-        if qualified.profile.tools.get(&row.tool) != profile.tools.get(&row.tool) {
-            return Err(format!(
-                "owner construction selection differs: tool {}",
-                row.tool
-            ));
-        }
-        row.reused_from = Some(crate::execution::StreamOrigin {
-            path: qualification.path.clone(),
-            sha256: qualification.sha256.clone(),
-        });
-        reused.insert(name.clone(), row);
-    }
-    let source = profile::path(root, &qualified.stage.staged.path, STAGES.as_bytes())?;
-    Ok(Reuse {
-        operations: reused,
-        source: Some(source),
-    })
+        },
+        |adoption| {
+            let qualification = qualified_publication(
+                root,
+                environment,
+                native,
+                &adoption,
+                &profile.participation.program,
+                profile
+                    .report_path
+                    .as_deref()
+                    .ok_or("owner construction requires a current report path")?,
+            )?;
+            let qualified = stage_report(
+                root,
+                environment,
+                native,
+                &qualification.path,
+                Some(&qualification.sha256),
+                None,
+                qualification.report_slot.as_deref(),
+            )?;
+            let previous =
+                serde_json::to_value(&qualified.profile).map_err(|error| error.to_string())?;
+            let candidate = serde_json::to_value(profile).map_err(|error| error.to_string())?;
+            require_same(
+                first_difference(
+                    &[
+                        "projects",
+                        "rust_toolchain",
+                        "rust_incremental",
+                        "require_tool_bindings",
+                        "tool_bindings_registry",
+                        "host_environment",
+                        "environment",
+                    ],
+                    |field| previous.get(field) == candidate.get(field),
+                ),
+                |field| format!("owner construction selection differs: {field}"),
+            )?;
+            let original =
+                serde_json::to_value(&qualified.report).map_err(|error| error.to_string())?;
+            let actual = serde_json::to_value(result).map_err(|error| error.to_string())?;
+            require_same(
+                first_difference(
+                    &[
+                        "environment",
+                        "executables",
+                        "selection",
+                        "versions",
+                        "host_environment",
+                    ],
+                    |field| original.get(field) == actual.get(field),
+                ),
+                |field| format!("owner construction observation differs: {field}"),
+            )?;
+            let mut rows: BTreeMap<_, _> = qualified
+                .report
+                .operations
+                .into_iter()
+                .map(|row| (row.operation.clone(), row))
+                .collect();
+            let mut reused = BTreeMap::new();
+            for name in &profile.reuse_owner_operations {
+                let mut row = reuse_row(
+                    rows.remove(name),
+                    |row| qualified.profile.tools.get(&row.tool) == profile.tools.get(&row.tool),
+                    |row| format!("owner construction selection differs: tool {}", row.tool),
+                )?;
+                row.reused_from = Some(crate::execution::StreamOrigin {
+                    path: qualification.path.clone(),
+                    sha256: qualification.sha256.clone(),
+                });
+                reused.insert(name.clone(), row);
+            }
+            let source = profile::path(root, &qualified.stage.staged.path, STAGES.as_bytes())?;
+            Ok(Reuse {
+                operations: reused,
+                source: Some(source),
+            })
+        },
+    )
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1020,7 +1114,7 @@ pub fn stage(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 869a1bac6736fca68b7dfe9358cb3a55289c244396a3fc870b7264071b81d049 Read retained JSON, Git or local inputs and the staged file using stage_digest, stage_origin and retained_stage.
+// verus-boundary 644f8b8e1d7d36f3b4d33841a6b1654e670fecf0c2cb18703952230e04d7af39 Read and decode producer files for stage_origin, stage_inputs, stage_declaration and retained_stage.
 pub fn stage_report(
     root: &Path,
     environment: &Environment,
@@ -1046,17 +1140,21 @@ pub fn stage_report(
             .as_ref()
             .map(|s| (s.commit.as_deref(), s.tree.as_deref())),
     )?;
-    let fixed;
-    let input: Box<dyn Fn(&str) -> Result<Vec<u8>, String> + '_>;
-    let observed;
-    if let Some((commit, tree)) = origin {
-        fixed = source::Committed::new(root, environment, commit, tree)?;
-        observed = fixed.observation();
-        input = Box::new(|path| fixed.read(path));
-    } else {
-        observed = source::observe(root, environment);
-        input = Box::new(|path| profile::read(root, path, b".chrono-harness/"));
-    }
+    type ReadStage<'a> = Box<dyn Fn(&str) -> Result<Vec<u8>, String> + 'a>;
+    let (observed, input) = stage_inputs(
+        origin,
+        |commit, tree| {
+            let fixed = source::Committed::new(root, environment, commit, tree)?;
+            let observed = fixed.observation();
+            let input: ReadStage<'_> = Box::new(move |path| fixed.read(path));
+            Ok((observed, input))
+        },
+        || {
+            let input: ReadStage<'_> =
+                Box::new(|path| profile::read(root, path, b".chrono-harness/"));
+            (source::observe(root, environment), input)
+        },
+    )?;
     let producer = crate::original::Producer::read(&decoded.config, native, &input)?;
     let report = producer.validate(&raw, &observed, &|path| {
         profile::read_original(root, path, b".chrono-harness/state/", report_slot)
@@ -1069,15 +1167,15 @@ pub fn stage_report(
     )
     .map_err(|error| error.to_string())?;
     let declared = producer.profile.owner_stage.as_ref();
-    if !policy::owner_stage_input(
-        report.installed.is_empty(),
-        declared.is_some(),
-        &stage.selected,
-        declared.map(|item| item.selected.as_str()).unwrap_or(""),
-    ) || !policy::host_path(stage.selected.as_bytes(), b".chrono-harness/bin/")
-    {
-        return Err("owner stage declaration differs".into());
-    }
+    stage_declaration(
+        policy::owner_stage_input(
+            report.installed.is_empty(),
+            declared.is_some(),
+            &stage.selected,
+            declared.map(|item| item.selected.as_str()).unwrap_or(""),
+        ),
+        || policy::host_path(stage.selected.as_bytes(), b".chrono-harness/bin/"),
+    )?;
     let staged = profile::path(root, &stage.staged.path, STAGES.as_bytes())?;
     let actual = file_binding(&staged)?;
     retained_stage(
@@ -1257,7 +1355,7 @@ pub(crate) fn qualified_publication(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a84312d88da9a1142f5e4cc5a3d2ddfc4135af9e551e7e4de7ec84995753ff04 Provide the adoption query, fixed profile, native file bindings and reread bytes to qualify_original, selected_destination and recheck_selected.
+// verus-boundary 5b39839e8698d929a9d9b60a1de25083354b21553de099b26c35bd61dd58a2f1 Read publication and installed file identities for qualify_original, installed_files and recheck_selected.
 pub fn qualified_selected_original(
     root: &Path,
     environment: &Environment,
@@ -1310,19 +1408,19 @@ pub fn qualified_selected_original(
                 .iter()
                 .map(|item| item.path.clone())
                 .collect();
-            if !policy::text_list_equal(&installed_paths, &expected_paths) {
-                return Err("selected owner original installed set differs".into());
-            }
-            for installed in &report.installed {
-                let actual = file_binding(&profile::path(
-                    root,
-                    &installed.path,
-                    b".chrono-harness/bin/",
-                )?)?;
-                if actual.sha256 != installed.sha256 {
-                    return Err("selected owner original installed bytes differ".into());
-                }
-            }
+            installed_files(
+                policy::text_list_equal(&installed_paths, &expected_paths),
+                report.installed.len(),
+                |i| {
+                    let installed = &report.installed[i];
+                    let actual = file_binding(&profile::path(
+                        root,
+                        &installed.path,
+                        b".chrono-harness/bin/",
+                    )?)?;
+                    Ok(actual.sha256 == installed.sha256)
+                },
+            )?;
             recheck_selected(
                 &raw,
                 &profile::read(root, reference, b".chrono-harness/state/")?,

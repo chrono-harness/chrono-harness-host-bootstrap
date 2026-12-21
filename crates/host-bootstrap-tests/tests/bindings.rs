@@ -2154,6 +2154,79 @@ fn owner_receipt_rejects_changed_dependency_before_reading_report() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn owner_construction_stops_on_the_first_difference_or_missing_tool() {
+    use chrono_host_bootstrap::owner::*;
+    assert_eq!(
+        reuse_or_build::<u8, u8, _, _>(Err("query".into()), || panic!(), |_| panic!()),
+        Err("query".into())
+    );
+    assert_eq!(
+        reuse_or_build(Ok(Some(4)), || panic!(), |_| Err::<u8, _>("stage".into())),
+        Err("stage".into())
+    );
+    assert_eq!(reuse_or_build(Ok(None::<u8>), || 1, |_| panic!()), Ok(1));
+    let first = first_difference(&["projects", "versions", "environment"], |f| match f {
+        "projects" => true,
+        "versions" => false,
+        _ => panic!(),
+    });
+    assert_eq!(require_same(first, str::to_string), Err("versions".into()));
+    assert_eq!(
+        reuse_row(None::<u8>, |_| panic!(), |_| panic!()),
+        Err("owner construction is missing a declared operation".into())
+    );
+    assert_eq!(
+        reuse_row(Some(7), |_| false, |_| "tool".into()),
+        Err("tool".into())
+    );
+    assert_eq!(reuse_row(Some(7), |_| true, |_| panic!()), Ok(7));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn owner_fixed_source_errors_cannot_fall_back_or_skip_installed_files() {
+    use chrono_host_bootstrap::owner::*;
+    assert_eq!(
+        stage_inputs(
+            Some(("commit", "tree")),
+            |c, t| {
+                assert_eq!((c, t), ("commit", "tree"));
+                Err::<u8, _>("read".into())
+            },
+            || panic!()
+        ),
+        Err("read".into())
+    );
+    assert_eq!(stage_inputs(None, |_, _| panic!(), || 3), Ok(3));
+    assert_eq!(
+        stage_declaration(false, || panic!()),
+        Err("owner stage declaration differs")
+    );
+    assert!(stage_declaration(true, || false).is_err());
+    assert_eq!(
+        installed_files(false, 3, |_| panic!()),
+        Err("selected owner original installed set differs".into())
+    );
+    assert_eq!(
+        installed_files(true, 3, |i| match i {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => panic!(),
+        }),
+        Err("selected owner original installed bytes differ".into())
+    );
+    assert_eq!(
+        installed_files(true, 2, |i| match i {
+            0 => Err("read".into()),
+            _ => panic!(),
+        }),
+        Err("read".into())
+    );
+    assert_eq!(installed_files(true, 2, |_| Ok(true)), Ok(()));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
