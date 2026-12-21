@@ -256,7 +256,7 @@ fn bootstrap(host: &str, config: &str, stage_only: bool) -> Result<(), BuildFail
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0d06379efea01984dee27c39a6c7e88d70ab6691e6219a7082602cef8703153b Decode native argv and streams, delegating command selection to owner_source_arguments, native_library_arguments, cargo_command and shared_command.
+// verus-boundary 24a36e1340396ce130d7f9d20734a7035ea01305f26baf1e1976e5d01d46293d Decode native subcommands, run owner and Cargo operations and supply proof_root and publish_proof with receipt and stdout observations.
 fn run() -> Result<(), BuildFailure> {
     let arguments: Vec<String> = std::env::args_os()
         .skip(1)
@@ -407,9 +407,8 @@ fn run() -> Result<(), BuildFailure> {
             commit,
             sources @ ..,
         ] if command == "collect-compiler-proof" => {
-            let source = sources
-                .first()
-                .ok_or_else(|| BuildFailure::from("E_VERUS_COVERAGE: missing proof root"))?;
+            let source = chrono_host_bootstrap::owner_proof::proof_root(sources)
+                .map_err(BuildFailure::from)?;
             let root = std::env::current_dir().map_err(|e| BuildFailure::from(e.to_string()))?;
             let contract = chrono_host_bootstrap::compiler::OutputContract {
                 version: version.clone(),
@@ -429,11 +428,13 @@ fn run() -> Result<(), BuildFailure> {
                     chrono_host_bootstrap::compiler::compiler,
                 )
             })
-            .map_err(|e| BuildFailure::from(format!("E_VERUS_COVERAGE: {e}")))?;
-            std::io::stdout()
-                .lock()
-                .write_all(original.as_bytes())
-                .map_err(|e| BuildFailure::from(e.to_string()))
+            .map_err(|e| BuildFailure::from(format!("E_VERUS_COVERAGE: {e}")));
+            chrono_host_bootstrap::owner_proof::publish_proof(original, |original| {
+                std::io::stdout()
+                    .lock()
+                    .write_all(original.as_bytes())
+                    .map_err(|e| BuildFailure::from(e.to_string()))
+            })
         }
         [command, version, commit, report, output, sources @ ..]
             if command == "check-compiler-proof" =>
@@ -575,22 +576,18 @@ fn logged(root: &Path, operation: &str) -> Result<u8, String> {
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 072e873c4eead11b9d442066bdbb00be1f7e1b027cf66c3adddb8c2c139de6de Route OS command arguments to their native handlers and use log_host for the host and operation passed to logged.
+// verus-boundary 711aa886c8f412473732e3096f0d1ee5a92930790b3e1f8439a5829f3cd2ae84 Decode OS arguments, route component checks via component_entry and handle other CLI commands and logging.
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    match arguments.as_slice() {
-        [command, entry, bash_major, recipe, rest @ ..]
-            if command == "component-check-v1" || command == "component-check-inner-v1" =>
-        {
-            return chrono_host_bootstrap::verified_bindings::component_check::command::run(
-                command == "component-check-inner-v1",
-                entry,
-                bash_major,
-                Path::new(recipe),
-                rest,
-            )
-            .into();
+    if let [command, entry, bash_major, recipe, rest @ ..] = arguments.as_slice() {
+        use chrono_host_bootstrap::verified_bindings::component_check;
+        if let Some(code) = component_check::component_entry(command.as_encoded_bytes(), |inner| {
+            component_check::command::run(inner, entry, bash_major, Path::new(recipe), rest)
+        }) {
+            return code.into();
         }
+    }
+    match arguments.as_slice() {
         [command, entry, target, runner, rest @ ..] if command == "development-check" => {
             let base = match rest {
                 [] => None,

@@ -1799,6 +1799,517 @@ fn template_early_zero_still_stops_compiler_binding() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn component_recipe_errors_and_split_dispatch_preserve_precedence() {
+    use policy::component_check::*;
+    assert_eq!(
+        component_recipe(Mode::Usage, Err::<u8, _>("decode"), |_| panic!()),
+        Err(RecipeError::Usage)
+    );
+    assert_eq!(
+        component_recipe(Mode::Native, Err::<u8, _>("decode"), |_| panic!()),
+        Err(RecipeError::Decode("decode"))
+    );
+    assert_eq!(
+        component_recipe(Mode::Usage, Ok::<_, u8>(7), |_| false),
+        Err(RecipeError::Incompatible)
+    );
+    assert_eq!(
+        run_component(
+            Err(true),
+            || panic!(),
+            || panic!(),
+            || panic!(),
+            || 9,
+            || panic!()
+        ),
+        9
+    );
+    assert_eq!(
+        run_component(
+            Err(false),
+            || panic!(),
+            || panic!(),
+            || panic!(),
+            || panic!(),
+            || {}
+        ),
+        2
+    );
+    assert_eq!(
+        run_component(
+            Ok(Mode::Native),
+            || panic!(),
+            || panic!(),
+            || 17,
+            || panic!(),
+            || panic!()
+        ),
+        17
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_install_does_not_fall_back_after_a_managed_failure() {
+    use policy::component_check::*;
+    use policy::managed_check::Installer;
+    assert_eq!(
+        run_local(
+            LocalStep::Install,
+            Some(31),
+            |code| code,
+            || panic!(),
+            || panic!()
+        ),
+        31
+    );
+    assert_eq!(
+        run_local(LocalStep::Run, Some(1), |_| panic!(), || panic!(), || 17),
+        17
+    );
+    assert_eq!(
+        install_with::<u8, _, _, _, _>(
+            Installer::Missing,
+            || panic!(),
+            || panic!(),
+            || {},
+            |_| panic!()
+        ),
+        1
+    );
+    assert_eq!(
+        install_with(
+            Installer::Hosted,
+            || 8,
+            || panic!(),
+            || panic!(),
+            |code| code
+        ),
+        8
+    );
+    assert_eq!(
+        install_with(Installer::Mise, || panic!(), || 9, || panic!(), |code| code),
+        9
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_selection_keeps_the_program_on_library_failure() {
+    use policy::component_check::*;
+    let (mut program, mut library) = (1, 2);
+    assert_eq!(choose_library(1, Some(3), |a, b| a + b, |_| panic!()), 4);
+    assert_eq!(save_library(None::<u8>, |_| panic!(), || 5), 5);
+    assert_eq!(save_candidate(Err(10), &mut program, &mut library), 10);
+    assert_eq!((program, library), (1, 2));
+    assert_eq!(
+        save_candidate(Ok((3, Err(11))), &mut program, &mut library),
+        11
+    );
+    assert_eq!((program, library), (3, 2));
+    assert_eq!(
+        save_candidate(Ok((4, Ok(5))), &mut program, &mut library),
+        0
+    );
+    assert_eq!((program, library), (4, 5));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_native_plan_passes_the_exact_state_and_status_to_its_consumer() {
+    use policy::component_check::*;
+    assert_eq!(
+        execute_plan(
+            1,
+            NativePlan::<u8, _>::Candidate(7),
+            |_, _| panic!(),
+            |s, first| {
+                assert!(first);
+                (s + 1, 11)
+            },
+            |_, _| panic!(),
+            |s, plan, code| {
+                assert_eq!((s, plan, code), (2, 7, 11));
+                code
+            },
+            |_, _| panic!()
+        ),
+        11
+    );
+    assert_eq!(
+        execute_plan(
+            1,
+            NativePlan::<u8, u8>::Dependencies(false),
+            |_, _| panic!(),
+            |_, _| panic!(),
+            |s, each| {
+                assert!(!each);
+                (s, 12)
+            },
+            |_, _, _| panic!(),
+            |s, code| s + code
+        ),
+        13
+    );
+    assert_eq!(
+        execute_plan(
+            1,
+            NativePlan::<u8, u8>::Registration(14),
+            |_, r| r,
+            |_, _| panic!(),
+            |_, _| panic!(),
+            |_, _, _| panic!(),
+            |_, _| panic!()
+        ),
+        14
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_receipt_dispatch_keeps_missing_source_and_diagnostics_distinct() {
+    use policy::component_check::*;
+    use policy::managed_check::{Dispatch, ProofMode, Receipt};
+    assert_eq!(
+        receipt_command(Receipt::<u8>::Missing, |_, _| panic!(), |_, _| panic!()),
+        None
+    );
+    assert_eq!(
+        receipt_command(
+            Receipt::Run(3),
+            |cmd, r| {
+                assert_eq!(cmd, "run-compiler-proof");
+                r
+            },
+            |_, _| panic!()
+        ),
+        Some(3)
+    );
+    assert_eq!(
+        receipt_command(
+            Receipt::<u8>::Project,
+            |_, _| panic!(),
+            |cmd, p| {
+                assert_eq!(cmd, "collect-compiler-proof");
+                collect_command(p, 4, |s| s, |_| panic!())
+            }
+        ),
+        Some(4)
+    );
+    assert_eq!(
+        receipt_command(
+            Receipt::<u8>::Collect,
+            |_, _| panic!(),
+            |_, p| collect_command(p, 5, |_| panic!(), |s| s)
+        ),
+        Some(5)
+    );
+    assert_eq!(
+        report_receipt(
+            ProofMode::CandidateRun,
+            true,
+            17,
+            || panic!(),
+            || panic!(),
+            || panic!()
+        ),
+        17
+    );
+    assert_eq!(
+        report_receipt(
+            ProofMode::CacheRun,
+            false,
+            17,
+            || {},
+            || panic!(),
+            || panic!()
+        ),
+        1
+    );
+    assert_eq!(
+        report_receipt(ProofMode::Collect, true, 8, || panic!(), || {}, || panic!()),
+        1
+    );
+    assert_eq!(
+        report_receipt(
+            ProofMode::Collect,
+            false,
+            8,
+            || panic!(),
+            || panic!(),
+            || {}
+        ),
+        1
+    );
+    assert_eq!(
+        split_dispatch(
+            Dispatch::MissingScratch,
+            || panic!(),
+            || panic!(),
+            || 1,
+            || panic!(),
+            || panic!()
+        ),
+        1
+    );
+    assert_eq!(
+        split_dispatch(
+            Dispatch::SplitUsage,
+            || panic!(),
+            || {},
+            || panic!(),
+            || panic!(),
+            || panic!()
+        ),
+        2
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_cli_and_owner_collection_preserve_errors() {
+    use chrono_host_bootstrap::owner_proof::*;
+    use policy::component_check::component_entry;
+    assert_eq!(
+        component_entry(b"component-check-v1", |inner| {
+            assert!(!inner);
+            7
+        }),
+        Some(7)
+    );
+    assert_eq!(
+        component_entry(b"component-check-inner-v1", |inner| {
+            assert!(inner);
+            8
+        }),
+        Some(8)
+    );
+    assert_eq!(component_entry(b"component-check", |_| panic!()), None);
+    assert_eq!(
+        proof_root::<u8>(&[]),
+        Err("E_VERUS_COVERAGE: missing proof root")
+    );
+    assert_eq!(proof_root(&[3, 4]), Ok(&3));
+    assert_eq!(
+        publish_proof(Err::<u8, _>("proof"), |_| panic!()),
+        Err("proof")
+    );
+    assert_eq!(
+        publish_proof(Ok("report"), |r| {
+            assert_eq!(r, "report");
+            Err("write")
+        }),
+        Err("write")
+    );
+    let args = proof_arguments("src/lib.rs", "work/proof.rlib");
+    assert_eq!(
+        args[7],
+        "--emit=link=work/proof.rlib,dep-info=work/proof.rlib.d"
+    );
+    assert_eq!(args[8], "src/lib.rs");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn owner_receipt_rejects_changed_dependency_before_reading_report() {
+    use chrono_host_bootstrap::owner_proof::*;
+    assert_eq!(
+        collect_original(
+            true,
+            ("lib".into(), 7),
+            || Ok(("lib".into(), 7)),
+            ("dep".into(), 5),
+            || Ok(("dep".into(), 6)),
+            ("err".into(), 0),
+            || panic!(),
+            ("report".into(), 4),
+            || panic!(),
+            |_| panic!(),
+            "identity".into(),
+            "stdout".into()
+        ),
+        Err("identity".into())
+    );
+    assert_eq!(
+        invocation(
+            "p",
+            "p",
+            true,
+            "verus",
+            "verus",
+            &vec![],
+            &vec![],
+            "root",
+            Some("root"),
+            9,
+            0,
+            "tool",
+            || panic!(),
+            true,
+            true
+        ),
+        Ok(false)
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn owner_construction_stops_on_the_first_difference_or_missing_tool() {
+    use chrono_host_bootstrap::owner::*;
+    assert_eq!(
+        reuse_or_build::<u8, u8, _, _>(Err("query".into()), || panic!(), |_| panic!()),
+        Err("query".into())
+    );
+    assert_eq!(
+        reuse_or_build(Ok(Some(4)), || panic!(), |_| Err::<u8, _>("stage".into())),
+        Err("stage".into())
+    );
+    assert_eq!(reuse_or_build(Ok(None::<u8>), || 1, |_| panic!()), Ok(1));
+    let first = first_difference(&["projects", "versions", "environment"], |f| match f {
+        "projects" => true,
+        "versions" => false,
+        _ => panic!(),
+    });
+    assert_eq!(require_same(first, str::to_string), Err("versions".into()));
+    assert_eq!(
+        reuse_row(None::<u8>, |_| panic!(), |_| panic!()),
+        Err("owner construction is missing a declared operation".into())
+    );
+    assert_eq!(
+        reuse_row(Some(7), |_| false, |_| "tool".into()),
+        Err("tool".into())
+    );
+    assert_eq!(reuse_row(Some(7), |_| true, |_| panic!()), Ok(7));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn owner_fixed_source_errors_cannot_fall_back_or_skip_installed_files() {
+    use chrono_host_bootstrap::owner::*;
+    assert_eq!(
+        stage_inputs(
+            Some(("commit", "tree")),
+            |c, t| {
+                assert_eq!((c, t), ("commit", "tree"));
+                Err::<u8, _>("read".into())
+            },
+            || panic!()
+        ),
+        Err("read".into())
+    );
+    assert_eq!(stage_inputs(None, |_, _| panic!(), || 3), Ok(3));
+    assert_eq!(
+        stage_declaration(false, || panic!()),
+        Err("owner stage declaration differs")
+    );
+    assert!(stage_declaration(true, || false).is_err());
+    assert_eq!(
+        installed_files(false, 3, |_| panic!()),
+        Err("selected owner original installed set differs".into())
+    );
+    assert_eq!(
+        installed_files(true, 3, |i| match i {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => panic!(),
+        }),
+        Err("selected owner original installed bytes differ".into())
+    );
+    assert_eq!(
+        installed_files(true, 2, |i| match i {
+            0 => Err("read".into()),
+            _ => panic!(),
+        }),
+        Err("read".into())
+    );
+    assert_eq!(installed_files(true, 2, |_| Ok(true)), Ok(()));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_sources_keep_native_failures_and_the_selected_program() {
+    use policy::component_check::*;
+    let mut program = 7;
+    remember_program(false, &mut program, || panic!());
+    remember_program(true, &mut program, || None);
+    assert_eq!(program, 7);
+    remember_program(true, &mut program, || Some(8));
+    assert_eq!(program, 8);
+    assert_eq!(
+        source_status(0, Some("closure"), false, "fallback", |_| panic!()),
+        0
+    );
+    assert_eq!(source_status(17, None, true, "fallback", |_| panic!()), 17);
+    assert_eq!(
+        source_status(17, Some("closure"), false, "fallback", |s| {
+            assert_eq!(s, "closure");
+            1
+        }),
+        1
+    );
+    assert_eq!(
+        native_action(
+            3,
+            Step::CheckSources,
+            |_, _| panic!(),
+            |_| panic!(),
+            |_, _| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |s| s
+        ),
+        3
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_phase_checks_sources_before_receipts_and_keeps_link_errors() {
+    use policy::component_check::*;
+    use policy::managed_check::PhaseStep;
+    assert_eq!(
+        phase_action(
+            5,
+            PhaseStep::Sources,
+            |_| panic!(),
+            |_| panic!(),
+            |n, s| {
+                assert!(matches!(s, Step::CheckSources));
+                n
+            },
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!()
+        ),
+        5
+    );
+    assert_eq!(
+        phase_action(
+            8,
+            PhaseStep::Receipts,
+            |_| panic!(),
+            |_| panic!(),
+            |_, _| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |n| n
+        ),
+        8
+    );
+    let mut error = None;
+    assert!(link_observation(Err(7), |code| error = Some(code)).is_empty());
+    assert_eq!(error, Some(7));
+    assert_eq!(
+        link_observation(Ok::<_, u8>(b"target".to_vec()), |_| panic!()),
+        b"target"
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();

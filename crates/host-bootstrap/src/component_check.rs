@@ -1,8 +1,329 @@
 //! Dispatch the component's original check command and select its native build steps.
 use super::artifact_identity::equal_bytes;
+use super::managed_check as checks;
 use vstd::prelude::*;
 
 verus! {
+pub fn native_action<S,M:FnOnce(S,bool)->u8,O:FnOnce(S),F:FnOnce(S,bool)->u8,B:FnOnce(S)->u8,
+    T:FnOnce(S)->u8,L:FnOnce(S)->u8,C:FnOnce(S)->u8>(
+    state:S,step:Step,metadata:M,offline:O,format:F,build:B,test:T,library:L,sources:C,
+) -> (out:u8)
+    requires forall|b:bool| metadata.requires((state,b)),offline.requires((state,)),
+        forall|b:bool| format.requires((state,b)),build.requires((state,)),test.requires((state,)),
+        library.requires((state,)),sources.requires((state,)),
+    ensures match step {
+        Step::MetadataProduct => metadata.ensures((state,false),out),
+        Step::MetadataTests => metadata.ensures((state,true),out),
+        Step::Offline => out == 0 && offline.ensures((state,),()),
+        Step::FormatProduct => format.ensures((state,false),out),
+        Step::FormatTests => format.ensures((state,true),out),
+        Step::Build => build.ensures((state,),out),
+        Step::Test => test.ensures((state,),out),
+        Step::SelectLibrary => library.ensures((state,),out),
+        Step::CheckSources => sources.ensures((state,),out),
+    },
+{
+    match step {
+        Step::MetadataProduct => metadata(state,false),
+        Step::MetadataTests => metadata(state,true),
+        Step::Offline => { offline(state); 0 },
+        Step::FormatProduct => format(state,false),
+        Step::FormatTests => format(state,true),
+        Step::Build => build(state),
+        Step::Test => test(state),
+        Step::SelectLibrary => library(state),
+        Step::CheckSources => sources(state),
+    }
+}
+
+pub fn remember_program<T,F:FnOnce()->Option<T>>(proofs:bool,program:&mut T,lookup:F)
+    requires lookup.requires(()),
+    ensures if proofs { lookup.ensures((),Some(*final(program))) ||
+        (lookup.ensures((),None) && *final(program)==*old(program)) } else { *final(program)==*old(program) },
+{
+    if proofs {
+        if let Some(path)=lookup() { *program=path; }
+    }
+}
+
+pub fn source_status<'a,F:FnOnce(&'a str)->u8>(status:u8,registration:Option<&'a str>,bootstrap:bool,
+    default:&'a str,report:F) -> (out:u8)
+    requires forall|m:&'a str| report.requires((m,)),
+    ensures if status==0 { out==0 } else { match registration {
+        Some(message) => report.ensures((message,),out),
+        None => if bootstrap { out==status } else { report.ensures((default,),out) },
+    }},
+{
+    if status==0 { return 0; }
+    match registration {
+        Some(message) => report(message),
+        None => if bootstrap { status } else { report(default) },
+    }
+}
+
+pub fn phase_action<S,M:FnOnce(S)->u8,P:FnOnce(S)->u8,N:FnOnce(S,Step)->u8,
+    B:FnOnce(S)->u8,L:FnOnce(S)->u8,T:FnOnce(S)->u8,R:FnOnce(S)->u8>(
+    state:S,step:checks::PhaseStep,mkdir:M,physical:P,native:N,build:B,links:L,test:T,receipts:R,
+) -> (out:u8)
+    requires mkdir.requires((state,)),physical.requires((state,)),forall|s:Step| native.requires((state,s)),
+        build.requires((state,)),links.requires((state,)),test.requires((state,)),receipts.requires((state,)),
+    ensures match step {
+        checks::PhaseStep::Mkdir => mkdir.ensures((state,),out),
+        checks::PhaseStep::Physical => physical.ensures((state,),out),
+        checks::PhaseStep::Product => native.ensures((state,Step::FormatProduct),out),
+        checks::PhaseStep::Tests => native.ensures((state,Step::FormatTests),out),
+        checks::PhaseStep::Build => build.ensures((state,),out),
+        checks::PhaseStep::Prepare => links.ensures((state,),out),
+        checks::PhaseStep::Test => test.ensures((state,),out),
+        checks::PhaseStep::Library => native.ensures((state,Step::SelectLibrary),out),
+        checks::PhaseStep::Sources => native.ensures((state,Step::CheckSources),out),
+        checks::PhaseStep::Receipts => receipts.ensures((state,),out),
+    },
+{
+    match step {
+        checks::PhaseStep::Mkdir => mkdir(state),
+        checks::PhaseStep::Physical => physical(state),
+        checks::PhaseStep::Product => native(state,Step::FormatProduct),
+        checks::PhaseStep::Tests => native(state,Step::FormatTests),
+        checks::PhaseStep::Build => build(state),
+        checks::PhaseStep::Prepare => links(state),
+        checks::PhaseStep::Test => test(state),
+        checks::PhaseStep::Library => native(state,Step::SelectLibrary),
+        checks::PhaseStep::Sources => native(state,Step::CheckSources),
+        checks::PhaseStep::Receipts => receipts(state),
+    }
+}
+
+pub fn link_observation<E,F:FnOnce(E)>(read:Result<Vec<u8>,E>,report:F) -> (out:Vec<u8>)
+    requires forall|e:E| report.requires((e,)),
+    ensures match read { Ok(bytes) => out@==bytes@, Err(e) => out.len()==0 && report.ensures((e,),()) },
+{
+    match read { Ok(bytes) => bytes, Err(e) => { report(e); Vec::new() } }
+}
+
+pub fn component_entry<F:FnOnce(bool)->u8>(command:&[u8],run:F) -> (out:Option<u8>)
+    requires run.requires((true,)),run.requires((false,)),
+    ensures if command@ == b"component-check-v1"@ {
+        out.is_some() && run.ensures((false,),out.unwrap())
+    } else if command@ == b"component-check-inner-v1"@ {
+        out.is_some() && run.ensures((true,),out.unwrap())
+    } else { out == None },
+{
+    if equal_bytes(command,b"component-check-v1") { Some(run(false)) }
+    else if equal_bytes(command,b"component-check-inner-v1") { Some(run(true)) }
+    else { None }
+}
+
+pub fn execute_plan<S,R,B,Reg,Native,Deps,Candidate,Proofs>(
+    state:S, plan:NativePlan<R,B>, register:Reg, native:Native, dependencies:Deps, receipts:Candidate, proofs:Proofs,
+) -> (out:u8)
+    where Reg:FnOnce(S,R)->u8,Native:FnOnce(S,bool)->(S,u8),Deps:FnOnce(S,bool)->(S,u8),
+        Candidate:FnOnce(S,B,u8)->u8,Proofs:FnOnce(S,u8)->u8,
+    requires forall|r:R| register.requires((state,r)), forall|b:bool| native.requires((state,b)),
+        forall|b:bool| dependencies.requires((state,b)),
+        forall|s:S,b:B,c:u8| receipts.requires((s,b,c)), forall|s:S,c:u8| proofs.requires((s,c)),
+    ensures match plan {
+        NativePlan::Registration(r) => register.ensures((state,r),out),
+        NativePlan::Candidate(b) => exists|p:(S,u8)| #[trigger] native.ensures((state,true),p)
+            && receipts.ensures((p.0,b,p.1),out),
+        NativePlan::Dependencies(each) => exists|p:(S,u8)| #[trigger] dependencies.ensures((state,each),p)
+            && proofs.ensures((p.0,p.1),out),
+        NativePlan::Direct(first) => exists|p:(S,u8)| #[trigger] native.ensures((state,first),p)
+            && proofs.ensures((p.0,p.1),out),
+    },
+{
+    match plan {
+        NativePlan::Registration(r) => register(state,r),
+        NativePlan::Candidate(b) => {
+            let p=native(state,true);
+            assert(native.ensures((state,true),p));
+            receipts(p.0,b,p.1)
+        },
+        NativePlan::Dependencies(each) => {
+            let p=dependencies(state,each);
+            assert(dependencies.ensures((state,each),p));
+            proofs(p.0,p.1)
+        },
+        NativePlan::Direct(first) => {
+            let p=native(state,first);
+            assert(native.ensures((state,first),p));
+            proofs(p.0,p.1)
+        },
+    }
+}
+
+pub fn receipt_command<T,R:FnOnce(&'static str,T)->u8,C:FnOnce(&'static str,bool)->u8>(
+    request:checks::Receipt<T>,run:R,collect:C,
+) -> (out:Option<u8>)
+    requires forall|t:T| run.requires(("run-compiler-proof",t)),
+        forall|p:bool| collect.requires(("collect-compiler-proof",p)),
+    ensures match request {
+        checks::Receipt::Missing => out.is_none(),
+        checks::Receipt::Run(t) => out.is_some() && run.ensures(("run-compiler-proof",t),out.unwrap()),
+        checks::Receipt::Collect => out.is_some() && collect.ensures(("collect-compiler-proof",false),out.unwrap()),
+        checks::Receipt::Project => out.is_some() && collect.ensures(("collect-compiler-proof",true),out.unwrap()),
+    },
+{
+    match request {
+        checks::Receipt::Missing => None,
+        checks::Receipt::Run(t) => Some(run("run-compiler-proof",t)),
+        checks::Receipt::Collect => Some(collect("collect-compiler-proof",false)),
+        checks::Receipt::Project => Some(collect("collect-compiler-proof",true)),
+    }
+}
+
+pub fn report_receipt<V:FnOnce(),C:FnOnce(),R:FnOnce()>(
+    mode:checks::ProofMode,candidate:bool,code:u8,verifier:V,failed_candidate:C,required:R,
+) -> (out:u8)
+    requires verifier.requires(()),failed_candidate.requires(()),required.requires(()),
+    ensures out == if mode is CandidateRun || code == 0 { code } else { 1u8 },
+        mode is CacheRun && code != 0 ==> verifier.ensures((),()),
+        mode is Collect && candidate && code != 0 ==> failed_candidate.ensures((),()),
+        mode is Collect && !candidate && code != 0 ==> required.ensures((),()),
+{
+    let (status,diagnostic)=checks::proof_outcome(mode,candidate,code);
+    match diagnostic {
+        checks::Diagnostic::Quiet => (),
+        checks::Diagnostic::Verifier => verifier(),
+        checks::Diagnostic::Candidate => failed_candidate(),
+        checks::Diagnostic::Required => required(),
+    }
+    status
+}
+
+pub fn collect_command<P,R:FnOnce(P)->u8,C:FnOnce(P)->u8>(project:bool,program:P,render:R,collect:C) -> (out:u8)
+    requires render.requires((program,)),collect.requires((program,)),
+    ensures if project { render.ensures((program,),out) } else { collect.ensures((program,),out) },
+{
+    if project { render(program) } else { collect(program) }
+}
+
+pub fn split_dispatch<U:FnOnce(),S:FnOnce(),M:FnOnce()->u8,O:FnOnce()->u8,E:FnOnce()->u8>(
+    decision:checks::Dispatch,usage:U,invalid:S,missing:M,supervisor:O,execute:E,
+) -> (out:u8)
+    requires usage.requires(()),invalid.requires(()),missing.requires(()),supervisor.requires(()),execute.requires(()),
+    ensures match decision {
+        checks::Dispatch::Usage => out == 2 && usage.ensures((),()),
+        checks::Dispatch::SplitUsage => out == 2 && invalid.ensures((),()),
+        checks::Dispatch::MissingScratch => missing.ensures((),out),
+        checks::Dispatch::Supervisor => supervisor.ensures((),out),
+        checks::Dispatch::Execute => execute.ensures((),out),
+    },
+{
+    match decision {
+        checks::Dispatch::Usage => { usage(); 2 },
+        checks::Dispatch::SplitUsage => { invalid(); 2 },
+        checks::Dispatch::MissingScratch => missing(),
+        checks::Dispatch::Supervisor => supervisor(),
+        checks::Dispatch::Execute => execute(),
+    }
+}
+
+pub fn component_recipe<T,E,F:FnOnce(&T)->bool>(mode:Mode, recipe:Result<T,E>, compatible:F)
+    -> (out:Result<T,RecipeError<E>>)
+    requires forall|v:&T| compatible.requires((v,)),
+    ensures match recipe {
+        Err(e) => out == if mode is Usage { Err(RecipeError::Usage) } else { Err(RecipeError::Decode(e)) },
+        Ok(r) => (out == Ok(r) && compatible.ensures((&r,),true))
+            || (out == Err(RecipeError::Incompatible) && compatible.ensures((&r,),false)),
+    },
+{
+    match recipe {
+        Err(e) => if matches!(mode,Mode::Usage) { Err(RecipeError::Usage) } else { Err(RecipeError::Decode(e)) },
+        Ok(r) => if compatible(&r) { Ok(r) } else { Err(RecipeError::Incompatible) },
+    }
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub enum RecipeError<E> { Usage, Decode(E), Incompatible }
+
+pub fn run_component<L:FnOnce()->u8,S:FnOnce()->u8,N:FnOnce()->u8,P:FnOnce()->u8,U:FnOnce()>(
+    mode:Result<Mode,bool>, local:L,scratch:S,native:N,split:P,usage:U,
+) -> (out:u8)
+    requires local.requires(()),scratch.requires(()),native.requires(()),split.requires(()),usage.requires(()),
+    ensures match mode {
+        Ok(Mode::Local) => local.ensures((),out),
+        Ok(Mode::Scratch) => scratch.ensures((),out),
+        Ok(Mode::Native) => native.ensures((),out),
+        Err(true) => split.ensures((),out),
+        _ => out == 2 && usage.ensures((),()),
+    },
+{
+    match mode {
+        Ok(Mode::Local) => local(),
+        Ok(Mode::Scratch) => scratch(),
+        Ok(Mode::Native) => native(),
+        Err(true) => split(),
+        _ => { usage(); 2 }
+    }
+}
+
+pub fn run_local<T,I:FnOnce(T)->u8,S:FnOnce()->u8,R:FnOnce()->u8>(
+    step:LocalStep,bootstrap:Option<T>,install:I,shell:S,run:R,
+) -> (out:u8)
+    requires forall|t:T| install.requires((t,)), shell.requires(()), run.requires(()),
+    ensures match step {
+        LocalStep::Run => run.ensures((),out),
+        LocalStep::Install => match bootstrap { Some(t) => install.ensures((t,),out), None => shell.ensures((),out) },
+    },
+{
+    match local_action(step,bootstrap) {
+        LocalAction::Managed(t) => install(t),
+        LocalAction::Shell => shell(),
+        LocalAction::Check => run(),
+    }
+}
+
+pub fn install_with<T,H:FnOnce()->T,M:FnOnce()->T,F:FnOnce(),R:FnOnce(T)->u8>(
+    source:super::managed_check::Installer,hosted:H,mise:M,missing:F,run:R,
+) -> (out:u8)
+    requires hosted.requires(()),mise.requires(()),missing.requires(()),forall|t:T| run.requires((t,)),
+    ensures match source {
+        super::managed_check::Installer::Missing => out == 1 && missing.ensures((),()),
+        super::managed_check::Installer::Hosted => exists|t:T| #[trigger] hosted.ensures((),t) && run.ensures((t,),out),
+        super::managed_check::Installer::Mise => exists|t:T| #[trigger] mise.ensures((),t) && run.ensures((t,),out),
+    },
+{
+    match source {
+        super::managed_check::Installer::Missing => { missing(); 1 },
+        super::managed_check::Installer::Hosted => { let cmd=hosted(); assert(hosted.ensures((),cmd)); run(cmd) },
+        super::managed_check::Installer::Mise => { let cmd=mise(); assert(mise.ensures((),cmd)); run(cmd) },
+    }
+}
+
+pub fn choose_library<S,T,C:FnOnce(S,T)->u8,N:FnOnce(S)->u8>(state:S,bootstrap:Option<T>,candidate:C,normal:N)
+    -> (out:u8)
+    requires forall|t:T| candidate.requires((state,t)),normal.requires((state,)),
+    ensures match bootstrap { Some(plan) => candidate.ensures((state,plan),out), None => normal.ensures((state,),out) },
+{
+    match bootstrap { Some(plan) => candidate(state,plan), None => normal(state) }
+}
+
+pub fn save_library<T,F:FnOnce(T),E:FnOnce()->u8>(path:Option<T>,store:F,missing:E) -> (out:u8)
+    requires forall|p:T| store.requires((p,)), missing.requires(()),
+    ensures match path {
+        Some(p) => out == 0 && store.ensures((p,),()),
+        None => missing.ensures((),out),
+    },
+{
+    match path { Some(p) => { store(p); 0 }, None => missing() }
+}
+
+/// The selected program is retained even if its library query failed.
+pub fn save_candidate<T,U>(pair:Result<(T,Result<U,u8>),u8>,program:&mut T,library:&mut U) -> (out:u8)
+    ensures match pair {
+        Err(code) => out == code && *final(program) == *old(program) && *final(library) == *old(library),
+        Ok((p,r)) => *final(program) == p && match r {
+            Err(code) => out == code && *final(library) == *old(library),
+            Ok(lib) => out == 0 && *final(library) == lib,
+        },
+    },
+{
+    let (p,result)=match pair { Ok(pair) => pair, Err(code) => return code };
+    *program=p;
+    match result { Err(code) => code, Ok(lib) => { *library=lib; 0 } }
+}
+
 pub fn render_token(output:&mut Vec<u8>,token:&[u8],name:&[u8],line:&[u8]) -> (used:usize)
     requires token.len()>0,
     ensures ({
@@ -1191,16 +1512,17 @@ pub mod command {
     }
 
     impl Operations<LocalStep> for Local<'_> {
-        // verus-boundary f4cc4ae9ffce49d67f497b891d5bc6502bf60093e5cb372b252f4537ff0a3e2a Execute the native installer or check program selected by local_action with OS path and check source.
+        // verus-boundary 296b4c8c86e69b83e3905fca3f457ae325902dfc1021de767af0c5beb014240e Supply native install and harness invocations to run_local.
         fn apply(&mut self, step: LocalStep) -> u8 {
-            use super::{LocalAction, local_action};
-            match local_action(step, self.bootstrap) {
-                LocalAction::Managed(plan) => {
-                    managed::install(Site(self.entry, self.lines.install), plan)
-                }
-                LocalAction::Shell => Site(self.entry, self.lines.install)
-                    .run(Command::new("/bin/sh").arg(".chrono-harness/ci/install.sh")),
-                LocalAction::Check => {
+            super::run_local(
+                step,
+                self.bootstrap,
+                |plan| managed::install(Site(self.entry, self.lines.install), plan),
+                || {
+                    Site(self.entry, self.lines.install)
+                        .run(Command::new("/bin/sh").arg(".chrono-harness/ci/install.sh"))
+                },
+                || {
                     let mut path = env::var_os("PWD").unwrap_or_default();
                     path.push("/.chrono-harness/bin:");
                     path.push(env::var_os("PATH").unwrap_or_default());
@@ -1214,8 +1536,8 @@ pub mod command {
                             ),
                         self.bash_major,
                     )
-                }
-            }
+                },
+            )
         }
     }
 
@@ -1630,46 +1952,54 @@ pub mod command {
             )
         }
 
-        // verus-boundary b7cae45ee7d3aa10ad0661bcf3a0d6fc6f366aca1a9071d10527bb08e2361bcc Observe compiler-output status and child signals for selection_output and normalize OS bytes with command_path_end and shell_bytes.
+        // verus-boundary 4d89ce1fb6b0178c1951174e48ac89e607bc90d073c9959019f152e8156df715 Read current directory and process output for choose_library and save_library.
         fn select(&mut self) -> u8 {
-            if let Some(Managed::Bootstrap(plan)) = &self.recipe.managed {
-                return self.select_candidate(plan);
-            }
-            let mut cmd = self.child("chrono-host-bootstrap");
-            let cwd = match env::current_dir() {
-                Ok(dir) => dir,
-                Err(error) => {
-                    eprintln!("{error}");
-                    return coverage("native library was not identified");
-                }
+            let bootstrap = match &self.recipe.managed {
+                Some(Managed::Bootstrap(plan)) => Some(plan),
+                _ => None,
             };
-            cmd.arg("select-native-cargo-library")
-                .arg(cwd.join(&self.recipe.product))
-                .arg(self.scratch.join("build.jsonl"))
-                .stdin(Stdio::inherit())
-                .stderr(Stdio::inherit());
-            let output = cmd.output();
-            if let Ok(result) = &output {
-                observe_child(result.status.signal());
-            }
-            let selected = super::selection_output(
-                output
-                    .map(|result| (result.status.success(), result.stdout))
-                    .map_err(|e| {
-                        Site(self.entry, self.recipe.lines.select)
-                            .launch_error(cmd.get_program(), e)
-                    }),
-            );
-            match selected {
-                Some(bytes) => {
-                    let end = crate::template::command_path_end(&bytes);
-                    self.library = OsString::from_vec(
-                        crate::verified_bindings::hosted_setup::shell_bytes(&bytes[..end]),
+            super::choose_library(
+                self,
+                bootstrap,
+                |native, plan| native.select_candidate(plan),
+                |native| {
+                    let mut cmd = native.child("chrono-host-bootstrap");
+                    let cwd = match env::current_dir() {
+                        Ok(dir) => dir,
+                        Err(error) => {
+                            eprintln!("{error}");
+                            return coverage("native library was not identified");
+                        }
+                    };
+                    cmd.arg("select-native-cargo-library")
+                        .arg(cwd.join(&native.recipe.product))
+                        .arg(native.scratch.join("build.jsonl"))
+                        .stdin(Stdio::inherit())
+                        .stderr(Stdio::inherit());
+                    let output = cmd.output();
+                    if let Ok(result) = &output {
+                        observe_child(result.status.signal());
+                    }
+                    let selected = super::selection_output(
+                        output
+                            .map(|result| (result.status.success(), result.stdout))
+                            .map_err(|e| {
+                                Site(native.entry, native.recipe.lines.select)
+                                    .launch_error(cmd.get_program(), e)
+                            }),
                     );
-                    0
-                }
-                None => coverage("native library was not identified"),
-            }
+                    super::save_library(
+                        selected,
+                        |bytes| {
+                            let end = crate::template::command_path_end(&bytes);
+                            native.library = OsString::from_vec(
+                                crate::verified_bindings::hosted_setup::shell_bytes(&bytes[..end]),
+                            );
+                        },
+                        || coverage("native library was not identified"),
+                    )
+                },
+            )
         }
     }
 
@@ -1774,70 +2104,79 @@ pub mod command {
     }
 
     impl Operations<Step> for Native<'_> {
-        // verus-boundary 5e15d178916230dd752c04960a9c902af300f1854fb9ba25e90c1c96f1456d14 Perform the chosen native_steps or dependency_steps effect between before_effect and stop_after_wait using the pending signal atomic.
+        // verus-boundary 82275e9f3cd3a2f165a10e137ceb49c2233588e13ac595f5aa9b3e7467dedf67 Read pending signals and run selected metadata, build and source commands through native_action and source_status.
         fn apply(&mut self, step: Step) -> u8 {
             let r = self.recipe;
             let pending = PENDING.load(Ordering::Relaxed);
             super::before_effect(pending, || {
-                let status =
-                    match step {
-                        Step::MetadataProduct => self.metadata(false),
-                        Step::MetadataTests => self.metadata(true),
-                        Step::Offline => {
-                            self.offline = true;
-                            0
-                        }
-                        Step::FormatProduct => self.format(&r.product, r.lines.format_product),
-                        Step::FormatTests => self.format(&r.tests, r.lines.format_tests),
-                        Step::Build => self.build(),
-                        Step::Test => self.test(),
-                        Step::SelectLibrary => self.select(),
-                        Step::CheckSources => {
-                            // Bash remembers the lookup from the first foreground call,
-                            // including the symlink name if the tool later disappears.
-                            if !r.proofs.is_empty() {
-                                if let Some(path) = super::super::development::executable(
-                                    OsStr::new("chrono-host-bootstrap"),
-                                ) {
-                                    self.proof_program = path;
-                                }
-                            }
-                            let status = Site(self.entry, r.lines.sources).foreground(
-                                self.child(&self.proof_program)
-                                    .args(["check-compiler-sources", "native"])
-                                    .arg(&self.library)
-                                    .args(&r.sources),
-                                self.bash3,
-                                || {
-                                    (
-                                        r.temporary.as_ref().map_or(r.lines.sources, |t| {
-                                            t.source_signal_line
-                                                .unwrap_or_else(|| t.cleanup_line.saturating_sub(1))
-                                        }),
-                                        source_check(r),
-                                    )
-                                },
-                            );
-                            if status == 0 {
-                                0
-                            } else {
-                                match &r.managed {
-                                    Some(Managed::Closure(plan)) => coverage(&plan.source_failure),
-                                    Some(Managed::Bootstrap(_)) => status,
-                                    _ => coverage(r.dependencies.as_ref().map_or(
-                                        "native library differs from required sources",
-                                        |d| d.source_failure.as_str(),
-                                    )),
-                                }
-                            }
-                        }
-                    };
+                let status = super::native_action(
+                    self,
+                    step,
+                    |native, tests| native.metadata(tests),
+                    |native| native.offline = true,
+                    |native, tests| {
+                        let (manifest, line) = if tests {
+                            (&r.tests, r.lines.format_tests)
+                        } else {
+                            (&r.product, r.lines.format_product)
+                        };
+                        native.format(manifest, line)
+                    },
+                    |native| native.build(),
+                    |native| native.test(),
+                    |native| native.select(),
+                    |native| {
+                        // Bash retains the first lookup for subsequent proof commands.
+                        super::remember_program(
+                            !r.proofs.is_empty(),
+                            &mut native.proof_program,
+                            || {
+                                super::super::development::executable(OsStr::new(
+                                    "chrono-host-bootstrap",
+                                ))
+                            },
+                        );
+                        let status = Site(native.entry, r.lines.sources).foreground(
+                            native
+                                .child(&native.proof_program)
+                                .args(["check-compiler-sources", "native"])
+                                .arg(&native.library)
+                                .args(&r.sources),
+                            native.bash3,
+                            || {
+                                (
+                                    r.temporary.as_ref().map_or(r.lines.sources, |t| {
+                                        t.source_signal_line
+                                            .unwrap_or_else(|| t.cleanup_line.saturating_sub(1))
+                                    }),
+                                    source_check(r),
+                                )
+                            },
+                        );
+
+                        let registration = match &r.managed {
+                            Some(Managed::Closure(plan)) => Some(plan.source_failure.as_str()),
+                            _ => None,
+                        };
+                        super::source_status(
+                            status,
+                            registration,
+                            matches!(&r.managed, Some(Managed::Bootstrap(_))),
+                            r.dependencies
+                                .as_ref()
+                                .map_or("native library differs from required sources", |d| {
+                                    d.source_failure.as_str()
+                                }),
+                            coverage,
+                        )
+                    },
+                );
                 super::stop_after_wait(status, PENDING.load(Ordering::Relaxed))
             })
         }
     }
 
-    // verus-boundary 76f2ddad44507d714835dd060a23d34f1ac0a939334cc6361958f0b00aabd6d6 Initialize native paths and adapt the decoded recipe to native_plan, execute, compiler_receipts and check_proofs.
+    // verus-boundary 42840c0a93aa5994fc93f155407989320a11f4c7e6f0fb2f1ea5ff29db486a57 Initialize native paths and supply registered, candidate, dependency and direct work to execute_plan.
     fn run_native(
         recipe: &Recipe,
         entry: &Entry<'_>,
@@ -1864,24 +2203,29 @@ pub mod command {
             Some(Managed::Bootstrap(plan)) => (None, Some(plan)),
             _ => (None, None),
         };
-        use super::NativePlan;
-        let result = match super::native_plan(
+        let plan = super::native_plan(
             registration,
             bootstrap,
             recipe.dependencies.as_ref().map(|d| d.format_each),
             recipe.consumers.is_some(),
             recipe.temporary.is_some(),
             recipe.inner.is_some(),
-        ) {
-            NativePlan::Registration(plan) => return native.registration(plan),
-            NativePlan::Candidate(plan) => {
-                let code = execute(&native_steps(true), &mut native);
-                return native.compiler_receipts(&plan.compiler, code, true);
-            }
-            NativePlan::Dependencies(each) => execute(&super::dependency_steps(each), &mut native),
-            NativePlan::Direct(first) => execute(&native_steps(first), &mut native),
-        };
-        super::check_proofs(result, recipe.proofs.len(), &mut native)
+        );
+        super::execute_plan(
+            &mut native,
+            plan,
+            |state, plan| state.registration(plan),
+            |state, first| {
+                let code = execute(&native_steps(first), state);
+                (state, code)
+            },
+            |state, each| {
+                let code = execute(&super::dependency_steps(each), state);
+                (state, code)
+            },
+            |state, plan, code| state.compiler_receipts(&plan.compiler, code, true),
+            |state, code| super::check_proofs(code, recipe.proofs.len(), state),
+        )
     }
 
     struct Directory<'a> {
@@ -2159,31 +2503,31 @@ pub mod command {
             }
         }
         use crate::verified_bindings::managed_check::{
-            self as policy, Dispatch, Installer, Phase, ProofMode,
+            self as policy, Phase, ProofMode,
             recipe::{self, Bootstrap, Compiler, Split},
         };
 
-        // verus-boundary 30828c370807ecd3b4f0c52d147b343b5e73cd7fae65eed3ccde15fe27f4ac37 Adapt environment and executable lookup to install_source and pass decoded arguments to check_request for command launch.
+        // verus-boundary 6f8a132f4436044b004838bcb280c69e866111df02cc210a44bec9b3f0786165 Read Action and mise availability and execute the program selected by install_with.
         pub(super) fn install(site: Site<'_>, plan: &Bootstrap) -> u8 {
             let explicit = nonempty("CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE");
             let actions = env::var_os("GITHUB_ACTIONS").as_deref() == Some(OsStr::new("true"));
             let mise =
                 || crate::verified_bindings::development::executable(OsStr::new("mise")).is_some();
-            let mut program = match policy::install_source(actions, explicit.is_some(), mise) {
-                Installer::Hosted => Command::new(explicit.unwrap()),
-                Installer::Mise => {
+            super::super::install_with(
+                policy::install_source(actions, explicit.is_some(), mise),
+                || Command::new(explicit.unwrap()),
+                || {
                     let mut command = Command::new("mise");
                     command.args(["exec", "--", &plan.binary]);
                     command
-                }
-                Installer::Missing => {
-                    eprintln!("Install mise and run mise trust in the checkout");
-                    return 1;
-                }
-            };
-            crate::verified_bindings::hosted_setup::check_request(
-                recipe::declaration(),
-                |arguments| site.run(program.args(arguments)),
+                },
+                || eprintln!("Install mise and run mise trust in the checkout"),
+                |mut program| {
+                    crate::verified_bindings::hosted_setup::check_request(
+                        recipe::declaration(),
+                        |arguments| site.run(program.args(arguments)),
+                    )
+                },
             )
         }
 
@@ -2205,7 +2549,7 @@ pub mod command {
         }
 
         impl Native<'_> {
-            // verus-boundary 47d516364213e261cf890718d8e977978aaaf227ec6342707017324222a43e34 Feed compiler-output-v1 and native library command substitutions to candidate_pair and store the selected OS paths.
+            // verus-boundary b12d0d3fe0e24515bec65589316279a8ebf537ad2eec5548818e933d601190f0 Read the Cargo log and obtain candidate and library paths for candidate_pair and save_candidate.
             pub(super) fn select_candidate(&mut self, plan: &Bootstrap) -> u8 {
                 let site = Site(self.entry, plan.select_bin);
                 let product = match env::current_dir() {
@@ -2234,16 +2578,11 @@ pub mod command {
                             .stdin(Stdio::inherit()),
                     )
                 });
-                let (program, library) = match pair {
-                    Ok(pair) => pair,
-                    Err(code) => return code,
-                };
-                self.proof_program = PathBuf::from(program);
-                self.library = match library {
-                    Ok(value) => value,
-                    Err(code) => return code,
-                };
-                0
+                super::super::save_candidate(
+                    pair.map(|(program, library)| (PathBuf::from(program), library)),
+                    &mut self.proof_program,
+                    &mut self.library,
+                )
             }
         }
 
@@ -2254,7 +2593,7 @@ pub mod command {
             mode: ProofMode,
         }
 
-        // verus-boundary 7d0d7b8c775f95f987cad986f33640a4e2b2e6ee90a2ba641d1e6ca42e03f7dd Decode OS arguments using internal_phase and phase_name, then execute the cache_dispatch choice with the registered environment.
+        // verus-boundary 3a29a5660f160b3206e762233e0d1daa655022a435b38f396fe7bd13929dd4b0 Read OS arguments and scratch environment and supply effects to cache_dispatch and split_dispatch.
         pub(super) fn split(
             recipe: &Recipe,
             plan: &Split,
@@ -2268,38 +2607,39 @@ pub mod command {
             let phase = policy::phase_name(params.first().map_or(&[][..], |s| s.as_bytes()));
             let scratch = nonempty("CHRONO_NATIVE_SCRATCH");
             let target = nonempty("CARGO_TARGET_DIR");
-            match policy::cache_dispatch(
-                internal,
-                scratch.is_some(),
-                phase,
-                params.len() == 1,
-                target.is_some(),
-            ) {
-                Dispatch::Usage => {
-                    eprintln!("usage: ./check.sh [--native|build|verify]");
-                    2
-                }
-                Dispatch::SplitUsage => {
+            super::super::split_dispatch(
+                policy::cache_dispatch(
+                    internal,
+                    scratch.is_some(),
+                    phase,
+                    params.len() == 1,
+                    target.is_some(),
+                ),
+                || eprintln!("usage: ./check.sh [--native|build|verify]"),
+                || {
                     eprintln!(
                         "split native checks need a caller-owned CARGO_TARGET_DIR and a single phase"
-                    );
-                    2
-                }
-                Dispatch::MissingScratch => Site(entry, recipe.lines.scratch)
-                    .report(1, "CHRONO_NATIVE_SCRATCH: missing native check directory"),
-                Dispatch::Supervisor => Site(entry, recipe.lines.scratch_owner).exec(
-                    Command::new("chrono-host-bootstrap")
-                        .args([
-                            "native-scratch",
-                            "run",
-                            "/bin/bash",
-                            "./check.sh",
-                            "--native-in-directory",
-                        ])
-                        .arg(&params[0]),
-                    bash_major,
-                ),
-                Dispatch::Execute => {
+                    )
+                },
+                || {
+                    Site(entry, recipe.lines.scratch)
+                        .report(1, "CHRONO_NATIVE_SCRATCH: missing native check directory")
+                },
+                || {
+                    Site(entry, recipe.lines.scratch_owner).exec(
+                        Command::new("chrono-host-bootstrap")
+                            .args([
+                                "native-scratch",
+                                "run",
+                                "/bin/bash",
+                                "./check.sh",
+                                "--native-in-directory",
+                            ])
+                            .arg(&params[0]),
+                        bash_major,
+                    )
+                },
+                || {
                     let scratch = PathBuf::from(scratch.unwrap());
                     let mut test_git = None;
                     let mut native = Native {
@@ -2315,8 +2655,8 @@ pub mod command {
                         offline: false,
                     };
                     native.split_steps(plan, phase.unwrap())
-                }
-            }
+                },
+            )
         }
 
         struct PhaseRun<'a, 'b> {
@@ -2325,15 +2665,19 @@ pub mod command {
         }
 
         impl Operations<policy::PhaseStep> for PhaseRun<'_, '_> {
-            // verus-boundary c14c34a6ec12be9599e1cea32624f1f5af02fc3ea6de2806eeffa4455bb1d07a Supply native directory, Cargo and compiler receipt effects to execute for the phase_steps plan.
+            // verus-boundary b57569c9c3a9d0f5974fd588f2fad998ab92a98c34a7114abf7d10916774fd31 Resolve directories and supply native Cargo, link and compiler operations to phase_action.
             fn apply(&mut self, step: policy::PhaseStep) -> u8 {
-                use policy::PhaseStep::*;
-                let native = &mut *self.native;
                 let plan = self.plan;
-                match step {
-                    Mkdir => Site(native.entry, plan.mkdir)
-                        .run(native.child("mkdir").arg("-p").arg(&native.target)),
-                    Physical => {
+                super::super::phase_action(
+                    self,
+                    step,
+                    |run| {
+                        let native = &mut *run.native;
+                        Site(native.entry, plan.mkdir)
+                            .run(native.child("mkdir").arg("-p").arg(&native.target))
+                    },
+                    |run| {
+                        let native = &mut *run.native;
                         native.target = match fs::canonicalize(&native.target) {
                             Ok(path) if path.is_dir() => path.into_os_string(),
                             result => {
@@ -2353,15 +2697,17 @@ pub mod command {
                         };
 
                         0
-                    }
-                    Product => native.apply(Step::FormatProduct),
-                    Tests => native.apply(Step::FormatTests),
-                    Build => native.build(),
-                    Prepare => execute(
-                        &crate::verified_bindings::hosted_setup::check_steps(plan.links.len()),
-                        self,
-                    ),
-                    Test => {
+                    },
+                    |run, step| run.native.apply(step),
+                    |run| run.native.build(),
+                    |run| {
+                        execute(
+                            &crate::verified_bindings::hosted_setup::check_steps(plan.links.len()),
+                            run,
+                        )
+                    },
+                    |run| {
+                        let native = &mut *run.native;
                         let mut path = Path::new(&native.target).join("debug").into_os_string();
                         path.push(":");
                         path.push(env::var_os("PATH").unwrap_or_default());
@@ -2373,16 +2719,14 @@ pub mod command {
                                 .args(["--", "--test-threads=2"])
                                 .env("PATH", path),
                         )
-                    }
-                    Library => native.apply(Step::SelectLibrary),
-                    Sources => native.apply(Step::CheckSources),
-                    Receipts => native.compiler_receipts(&plan.compiler, 0, false),
-                }
+                    },
+                    |run| run.native.compiler_receipts(&plan.compiler, 0, false),
+                )
             }
         }
 
         impl Operations<usize> for PhaseRun<'_, '_> {
-            // verus-boundary 8cc32a222071426a84b86ba5ecf7507d0f2dd259340d4199861a0f64953cb7db Run Cargo test compilation and readlink or ln with check_step and link_owner for each registered link.
+            // verus-boundary f4c4c68d88b854af9b1856e763ed92d77200e1209ef9e59c8b160b8f741bea8f Read native link output through link_observation and apply check_step and link_owner to each link.
             fn apply(&mut self, index: usize) -> u8 {
                 let native = &*self.native;
                 let plan = self.plan;
@@ -2400,20 +2744,19 @@ pub mod command {
                         let link = Path::new(&native.target)
                             .join("debug")
                             .join(&plan.links[position]);
-                        let mut current = match native
-                            .child("readlink")
-                            .arg(&link)
-                            .stdin(Stdio::inherit())
-                            .stderr(Stdio::inherit())
-                            .output()
-                        {
-                            Ok(out) => out.stdout,
-                            Err(error) => {
+                        let mut current = super::super::link_observation(
+                            native
+                                .child("readlink")
+                                .arg(&link)
+                                .stdin(Stdio::inherit())
+                                .stderr(Stdio::inherit())
+                                .output()
+                                .map(|out| out.stdout),
+                            |error| {
                                 Site(native.entry, plan.readlink)
                                     .launch_error(OsStr::new("readlink"), error);
-                                Vec::new()
-                            }
-                        };
+                            },
+                        );
                         current.truncate(crate::template::command_path_end(&current));
 
                         policy::link_owner(&current, plan.owner.as_bytes(), || {
@@ -2458,79 +2801,82 @@ pub mod command {
         }
 
         impl Operations<usize> for Receipts<'_, '_> {
-            // verus-boundary 38b72b3dd5f14ae10845dfdf7bbb58fd8e1576e531a789e0a3db3ec310aaa1bf Use receipt to build the native verifier or collector command and feed stdout and status to projected and proof_outcome.
+            // verus-boundary 99486ade3a3b472c1027b3980546bf6fb57d30248e420d6ff3766fe513169a42 Launch the receipt_command and collect_command choices and supply observed statuses to projected and report_receipt.
             fn apply(&mut self, index: usize) -> u8 {
                 let native = self.native;
                 let compiler = self.compiler;
                 let root = &compiler.roots[index];
-                use policy::{Diagnostic, Receipt};
                 let request = policy::receipt(self.mode, self.candidate, root.sources.first());
-                if request == Receipt::Missing {
-                    return coverage("missing proof source");
-                }
-                let mut program = native.child(&native.proof_program);
-                let collect = !matches!(request, Receipt::Run(_));
-                program
-                    .arg(if collect {
-                        "collect-compiler-proof"
-                    } else {
-                        "run-compiler-proof"
-                    })
-                    .arg(&native.scratch)
-                    .arg(&root.operation)
-                    .arg(nonempty("VERUS").unwrap_or_else(|| "verus".into()));
-                let code = if let Receipt::Run(source) = request {
-                    Site(native.entry, compiler.run).run(program.arg(source))
-                } else {
-                    let site = Site(native.entry, compiler.collect);
+                let prepare = |command: &str| {
+                    let mut program = native.child(&native.proof_program);
                     program
-                        .arg(&compiler.version)
-                        .arg(&compiler.revision)
-                        .args(&root.sources);
-                    if request == Receipt::Project {
-                        match program
-                            .stdin(Stdio::inherit())
-                            .stderr(Stdio::inherit())
-                            .output()
-                        {
-                            Ok(out) => {
-                                let (status, diagnostic) = policy::projected(
-                                    status_code(out.status),
-                                    recipe::project(&out.stdout),
-                                );
-                                if let Some(error) = diagnostic {
-                                    eprintln!("{error}");
-                                }
-                                status
-                            }
-                            Err(e) => site.launch_error(program.get_program(), e),
-                        }
-                    } else {
-                        site.run(&mut program)
-                    }
+                        .arg(command)
+                        .arg(&native.scratch)
+                        .arg(&root.operation)
+                        .arg(nonempty("VERUS").unwrap_or_else(|| "verus".into()));
+                    program
                 };
-                let (status, diagnostic) = policy::proof_outcome(self.mode, self.candidate, code);
-                match diagnostic {
-                    Diagnostic::Quiet => (),
-                    Diagnostic::Verifier => {
+                let code = super::super::receipt_command(
+                    request,
+                    |command, source| {
+                        Site(native.entry, compiler.run).run(prepare(command).arg(source))
+                    },
+                    |command, project| {
+                        let site = Site(native.entry, compiler.collect);
+                        let mut program = prepare(command);
+                        program
+                            .arg(&compiler.version)
+                            .arg(&compiler.revision)
+                            .args(&root.sources);
+                        super::super::collect_command(
+                            project,
+                            &mut program,
+                            |program| match program
+                                .stdin(Stdio::inherit())
+                                .stderr(Stdio::inherit())
+                                .output()
+                            {
+                                Ok(out) => {
+                                    let (status, diagnostic) = policy::projected(
+                                        status_code(out.status),
+                                        recipe::project(&out.stdout),
+                                    );
+                                    if let Some(error) = diagnostic {
+                                        eprintln!("{error}");
+                                    }
+                                    status
+                                }
+                                Err(e) => site.launch_error(program.get_program(), e),
+                            },
+                            |program| site.run(program),
+                        )
+                    },
+                );
+                let Some(code) = code else {
+                    return coverage("missing proof source");
+                };
+                super::super::report_receipt(
+                    self.mode,
+                    self.candidate,
+                    code,
+                    || {
                         coverage(&format!("{}: verifier execution failed", root.operation));
-                    }
-                    Diagnostic::Candidate => {
+                    },
+                    || {
                         coverage(&root.operation);
-                    }
-                    Diagnostic::Required => {
+                    },
+                    || {
                         coverage(&format!(
                             "{}: required proof execution was not admitted",
                             root.operation
                         ));
-                    }
-                }
-                status
+                    },
+                )
             }
         }
     }
 
-    // verus-boundary c282b4c4d7d3cb07eb43f1a4b850ee316d7dc52fd975236a6abb7c5ea0ee42a4 Decode the OS arguments and managed recipe, dispatching the selected native or split plan through dispatch_mode and in_temporary_directory.
+    // verus-boundary 847324bc1e8b45a09bf655c9917d6dcb45e94c82b45634fb3ccb81f66e68b478 Decode shell arguments and recipe fields, supply OS scratch and native operations to component_recipe and run_component.
     pub fn run(
         inner: bool,
         name: &OsStr,
@@ -2575,68 +2921,57 @@ pub mod command {
                 args.first().map_or(&[], |value| value.as_bytes()),
             )
         };
-        let recipe: Recipe = match fs::read(recipe_path)
+        let decoded: Result<Recipe, String> = fs::read(recipe_path)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
-        {
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()));
+        use super::RecipeError;
+        let recipe = match super::component_recipe(selected, decoded, Recipe::accepts_managed) {
             Ok(recipe) => recipe,
-            Err(_) if selected == Mode::Usage => {
+            Err(RecipeError::Usage) => {
                 eprintln!("usage: ./check.sh [--native]");
                 return 2;
             }
-            Err(error) => {
+            Err(RecipeError::Decode(error)) => {
                 eprintln!("{}: {error}", recipe_path.display());
                 return 1;
             }
+            Err(RecipeError::Incompatible) => {
+                eprintln!(
+                    "{}: incompatible or incomplete managed check",
+                    recipe_path.display()
+                );
+                return 1;
+            }
         };
-        if !recipe.accepts_managed() {
-            eprintln!(
-                "{}: incompatible or incomplete managed check",
-                recipe_path.display()
-            );
-            return 1;
-        }
         let split = match &recipe.managed {
             Some(Managed::Split(plan)) => Some(plan),
             _ => None,
         };
-        let selected = match super::dispatch_mode(
+        let selected = super::dispatch_mode(
             selected,
             recipe.temporary.is_some(),
             recipe.inner.is_some(),
             inner,
             args.len(),
             split.is_some(),
-        ) {
-            Ok(mode) => mode,
-            Err(true) => {
-                return managed::split(
-                    &recipe,
-                    split.expect("selected split plan"),
-                    entry,
-                    bash_major,
-                    args,
-                );
-            }
-            Err(false) => {
-                eprintln!("usage: ./check.sh [--native]");
-                return 2;
-            }
-        };
-        match selected {
-            Mode::Local => execute(
-                &local_steps(),
-                &mut Local {
-                    entry,
-                    bash_major,
-                    lines: &recipe.lines,
-                    bootstrap: match &recipe.managed {
-                        Some(Managed::Bootstrap(plan)) => Some(plan),
-                        _ => None,
+        );
+        super::run_component(
+            selected,
+            || {
+                execute(
+                    &local_steps(),
+                    &mut Local {
+                        entry,
+                        bash_major,
+                        lines: &recipe.lines,
+                        bootstrap: match &recipe.managed {
+                            Some(Managed::Bootstrap(plan)) => Some(plan),
+                            _ => None,
+                        },
                     },
-                },
-            ),
-            Mode::Scratch => {
+                )
+            },
+            || {
                 if let Some(temporary) = &recipe.temporary {
                     let signals = match Signals::install() {
                         Ok(signals) => signals,
@@ -2663,8 +2998,8 @@ pub mod command {
                     command.args(["./check.sh", "--native-in-directory"]);
                 }
                 Site(entry, recipe.lines.scratch_owner).exec(&mut command, bash_major)
-            }
-            Mode::Native => {
+            },
+            || {
                 let Some(scratch) = nonempty("CHRONO_NATIVE_SCRATCH").map(PathBuf::from) else {
                     let reason = recipe
                         .inner
@@ -2674,8 +3009,17 @@ pub mod command {
                         .report(1, format_args!("CHRONO_NATIVE_SCRATCH: {reason}"));
                 };
                 run_native(&recipe, entry, scratch, None, &mut None)
-            }
-            Mode::Usage => unreachable!(),
-        }
+            },
+            || {
+                managed::split(
+                    &recipe,
+                    split.expect("selected split plan"),
+                    entry,
+                    bash_major,
+                    args,
+                )
+            },
+            || eprintln!("usage: ./check.sh [--native]"),
+        )
     }
 }
