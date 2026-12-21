@@ -201,9 +201,9 @@ pub fn stage_location<T,P,M:FnOnce()->u8,S:FnOnce(T)->Result<Result<P,u8>,String
         }},
     },
 {
-    match temp {
-        None => if public { Ok(Err(missing())) } else { Err("RUNNER_TEMP: parameter not set".to_string()) },
-        Some(t) => if public || recipe { shell(t) } else { Ok(Ok(native(t)?)) },
+    match fixed_temp(temp,public,missing)? {
+        Err(code) => Ok(Err(code)),
+        Ok(t) => if public || recipe { shell(t) } else { Ok(Ok(native(t)?)) },
     }
 }
 
@@ -296,6 +296,147 @@ pub fn request_url(mut url:String, filtered:bool, request:&str) -> (out:String)
         url.push_str(request);
     }
     url
+}
+
+pub fn fixed_selection<F:FnOnce()->bool>(switched:bool,hosted:bool,read:F) -> (fixed:bool)
+    requires read.requires(()),
+    ensures if switched { read.ensures((),fixed) } else { fixed == hosted },
+{
+    if switched { read() } else { hosted }
+}
+
+pub fn tool_declaration<'a,F:FnOnce()->String>(pair:Option<(&'a str,&'a str)>,invalid:F)
+    -> (out:Result<(&'a str,&'a str),String>)
+    requires invalid.requires(()),
+    ensures match pair {
+        None => out == Ok(("","")),
+        Some((name,variable)) => if token(vstd::utf8::encode_utf8(name@),Token::Name) &&
+            vstd::utf8::encode_utf8(name@)[0]!=45 && token(vstd::utf8::encode_utf8(variable@),Token::Variable) {
+            out == Ok((name,variable))
+        } else { out.is_err() && invalid.ensures((),out->Err_0) },
+    },
+{
+    let Some((name,variable))=pair else { return Ok(("","")); };
+    if valid_declaration(name.as_bytes(),variable.as_bytes()) { Ok((name,variable)) }
+    else { Err(invalid()) }
+}
+
+pub fn link_source<T,F:FnOnce()->Result<Result<T,u8>,String>,G:FnOnce()->Result<Result<T,u8>,String>>(
+    fixed:bool,mapped:bool,output:F,manager:G,
+) -> (out:Result<Result<T,u8>,String>)
+    requires output.requires(()), manager.requires(()),
+    ensures if fixed && mapped { output.ensures((),out) } else { manager.ensures((),out) },
+{
+    if use_component_output(fixed,mapped) { output() } else { manager() }
+}
+
+pub fn missing_output<F:FnOnce(u32)->u8,E:FnOnce()->String>(
+    component:Option<(u32,bool)>,public_line:Option<u32>,mac:bool,report:F,error:E,
+) -> (out:Result<u8,String>)
+    requires forall|line:u32| report.requires((line,)), error.requires(()),
+    ensures match component {
+        Some((line,trap)) => out.is_ok() && (exists|code:u8| #[trigger] report.ensures((line,),code)
+            && out == Ok(if mac && trap { 0u8 } else { code })),
+        None => match public_line {
+            Some(line) => out.is_ok() && report.ensures((line,),out->Ok_0),
+            None => out.is_err() && error.ensures((),out->Err_0),
+        },
+    },
+{
+    if let Some((line,trap))=component {
+        let code=report(line);
+        assert(report.ensures((line,),code));
+        return Ok(fixed_output_status(mac,trap,code));
+    }
+    match public_line { Some(line) => Ok(report(line)), None => Err(error()) }
+}
+
+pub fn admit_fixed<T,I:FnOnce()->String,D:FnOnce()>(state:FixedTool,value:T,invalid:I,denied:D)
+    -> (out:Result<Result<T,u8>,String>)
+    requires invalid.requires(()), denied.requires(()),
+    ensures match state {
+        FixedTool::Invalid => out.is_err() && invalid.ensures((),out->Err_0),
+        FixedTool::NotExecutable => out == Ok(Err(1u8)) && denied.ensures((),()),
+        FixedTool::Use => out == Ok(Ok(value)),
+    },
+{
+    match state {
+        FixedTool::Invalid => Err(invalid()),
+        FixedTool::NotExecutable => { denied(); Ok(Err(1)) },
+        FixedTool::Use => Ok(Ok(value)),
+    }
+}
+
+pub fn path_diagnostic<'a>(mac:bool,missing:bool,reason:&'a str) -> (out:(u8,&'static str,&'a str))
+    ensures out == if mac { (1u8,"",reason) }
+        else { (2u8,"cannot create ",if missing { "Directory nonexistent" } else { reason }) },
+{
+    if mac { (1,"",reason) }
+    else { (2,"cannot create ",if missing { "Directory nonexistent" } else { reason }) }
+}
+
+pub fn publish_path<T,E,F:FnOnce(T)->Result<u8,E>>(linked:Result<u8,E>,path:Option<T>,append:F)
+    -> (out:Result<Option<u8>,E>)
+    requires forall|t:T| append.requires((t,)),
+    ensures match linked {
+        Err(e) => out == Err(e),
+        Ok(0) => match path {
+            None => out == Ok(None),
+            Some(t) => match out {
+                Err(e) => append.ensures((t,),Err(e)),
+                Ok(None) => append.ensures((t,),Ok(0u8)),
+                Ok(Some(code)) => code != 0 && append.ensures((t,),Ok(code)),
+            },
+        },
+        Ok(code) => out == Ok(Some(code)),
+    },
+{
+    let code=linked?;
+    if code != 0 { return Ok(Some(code)); }
+    let status=optional_step(path,append)?;
+    if status == 0 { Ok(None) } else { Ok(Some(status)) }
+}
+
+/// Some(0) still terminates a tool sequence. Only None may bind rustc.
+pub fn finish_links<T,E,B:FnOnce(T)->Result<u8,E>,D:FnOnce()>(
+    sequence:Result<Option<u8>,E>,binding:Option<T>,bind:B,done:D,
+) -> (out:Result<u8,E>)
+    requires forall|t:T| bind.requires((t,)), done.requires(()),
+    ensures match sequence {
+        Err(e) => out == Err(e),
+        Ok(Some(code)) => out == Ok(code),
+        Ok(None) => match binding {
+            None => out == Ok(0u8) && done.ensures((),()),
+            Some(t) => bind.ensures((t,),out) && (out == Ok(0u8) ==> done.ensures((),())),
+        },
+    },
+{
+    if let Some(code)=sequence? { return Ok(code); }
+    let code=optional_step(binding,bind)?;
+    if code == 0 { done(); }
+    Ok(code)
+}
+
+pub fn compiler_link<E,F:FnOnce()->Result<u8,E>>(success:bool,code:u8,link:F) -> (out:Result<u8,E>)
+    requires link.requires(()),
+    ensures if success { link.ensures((),out) } else { out == Ok(code) },
+{
+    if success { link() } else { Ok(code) }
+}
+
+pub fn fixed_temp<T,F:FnOnce()->u8>(temp:Option<T>,public:bool,missing:F)
+    -> (out:Result<Result<T,u8>,String>)
+    requires missing.requires(()),
+    ensures match temp {
+        Some(path) => out == Ok(Ok(path)),
+        None => if public { out.is_ok() && out->Ok_0.is_err() && missing.ensures((),out->Ok_0->Err_0) }
+            else { out.is_err() && out->Err_0@ == "RUNNER_TEMP: parameter not set"@ },
+    },
+{
+    match temp {
+        Some(path) => Ok(Ok(path)),
+        None => if public { Ok(Err(missing())) } else { Err("RUNNER_TEMP: parameter not set".to_string()) },
+    }
 }
 
 pub fn origin_parts<'a>(url:Option<Option<(&'a str,&'a str)>>, scp:Option<(&'a str,&'a str)>)
@@ -2335,7 +2476,7 @@ pub fn ci_link_tools(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary bed00f2df820677580e63f814aba40917718d4d0f854dd8b0b7d40d6cf64f547 Supply native tool and environment lookups, process results and path file appends to link_sequence, valid_declaration, fixed_tool, resolve_tool and on_success.
+// verus-boundary 771595e8f373ab070c0e115bba4edac44b1ca2e1831f938fffa812b2234664a6 Supply native tool names, environment, permissions and command observations to link_source, missing_output, admit_fixed, publish_path and finish_links.
 fn link_tools_at(
     manager: &std::ffi::OsStr,
     tools: &[std::ffi::OsString],
@@ -2354,20 +2495,23 @@ fn link_tools_at(
     }
 
     let hosted = std::env::var_os("GITHUB_ACTIONS").as_deref() == Some(OsStr::new("true"));
-    let fixed = if component.is_some_and(|(plan, _, _)| plan.fixed_components_switch) {
-        std::env::var_os("CHRONO_CI_FIXED_COMPONENTS").as_deref() == Some(OsStr::new("1"))
-    } else {
-        hosted
-    };
+    let fixed = fixed_selection(
+        component.is_some_and(|(plan, _, _)| plan.fixed_components_switch),
+        hosted,
+        || std::env::var_os("CHRONO_CI_FIXED_COMPONENTS").as_deref() == Some(OsStr::new("1")),
+    );
     let path_file = std::env::var_os("GITHUB_PATH").filter(|path| !path.is_empty());
     let links = Path::new(".chrono-harness/bin");
     let lines = component.map(|(p, _, _)| &p.lines);
     let configured = |name: &OsStr| {
-        let mut cmd = Command::new(name);
-        if let Some((_, dir, true)) = component {
-            cmd.env("MISE_TRUSTED_CONFIG_PATHS", dir);
-        }
-        cmd
+        configure_path(
+            Command::new(name),
+            component.filter(|(_, _, hosted)| *hosted),
+            |mut cmd, (_, dir, _)| {
+                cmd.env("MISE_TRUSTED_CONFIG_PATHS", dir);
+                cmd
+            },
+        )
     };
     *cleanup_line = lines.map_or(45, |l| l.bin);
     let status = entry_run(
@@ -2395,136 +2539,152 @@ fn link_tools_at(
         } else {
             Some(item.to_str().ok_or("invalid CI tool declaration")?)
         };
-        let (name, variable) = match declaration {
-            Some(declaration) => {
-                let (name, variable) = declaration.split_once('=').unwrap_or((declaration, ""));
-                if !valid_declaration(name.as_bytes(), variable.as_bytes()) {
-                    return Err(format!("invalid CI tool declaration: {declaration}"));
-                }
-                (name, variable)
-            }
-            None => ("", ""),
-        };
+        let (name, variable) = tool_declaration(
+            declaration.map(|value| value.split_once('=').unwrap_or((value, ""))),
+            || {
+                format!(
+                    "invalid CI tool declaration: {}",
+                    declaration.unwrap_or_default()
+                )
+            },
+        )?;
         let tool = if requested.is_some() {
             item.as_os_str()
         } else {
             OsStr::new(name)
         };
-        let executable = if use_component_output(fixed, !variable.is_empty()) {
-            let Some(value) = std::env::var_os(variable).filter(|v| !v.is_empty()) else {
-                let subject = if component.is_some_and(|(plan, _, _)| {
-                    plan.generic_fixed_error
-                        || plan.generic_fixed_tools.iter().any(|tool| tool == name)
-                }) {
-                    "executable"
-                } else {
-                    name
-                };
-                let detail = format!("missing fixed {subject} from the installation Action");
-                if let Some((p, _, _)) = component {
-                    line.set(p.fixed_lines[name]);
-                    let status = missing_parameter(line.get(), variable, Some(&detail));
-                    // The macOS shell uses its EXIT trap status for a failed
-                    // parameter expansion after the component stage exists.
-                    let has_trap = p.recipe.is_some() || manager != OsStr::new("mise");
-                    return Ok(Some(fixed_output_status(
+        let executable = link_source(
+            fixed,
+            !variable.is_empty(),
+            || {
+                let Some(value) = std::env::var_os(variable).filter(|v| !v.is_empty()) else {
+                    let subject = if component.is_some_and(|(plan, _, _)| {
+                        plan.generic_fixed_error
+                            || plan.generic_fixed_tools.iter().any(|tool| tool == name)
+                    }) {
+                        "executable"
+                    } else {
+                        name
+                    };
+                    let detail = format!("missing fixed {subject} from the installation Action");
+                    let diagnostic = component.map(|(p, _, _)| {
+                        (
+                            p.fixed_lines[name],
+                            p.recipe.is_some() || manager != OsStr::new("mise"),
+                        )
+                    });
+                    let public_line = event_path(
+                        component.is_none() && std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some(),
+                        || {
+                            let order = [
+                                "chrono-ci",
+                                "chrono-host-bootstrap",
+                                "chrono-harness",
+                                "chrono-worktree",
+                                "chrono-diagnostics",
+                                "chrono-judge-ci",
+                                "chrono-judge-routes",
+                                "chrono-judge-registration",
+                                "chrono-judge-projects",
+                                "chrono-judge-filemap",
+                            ];
+                            order
+                                .iter()
+                                .position(|tool| *tool == name)
+                                .map(|index| 50 + index as u32)
+                        },
+                    );
+                    return missing_output(
+                        diagnostic,
+                        public_line,
                         cfg!(target_os = "macos"),
-                        has_trap,
-                        status,
-                    )));
-                }
-                if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() {
-                    let order = [
-                        "chrono-ci",
-                        "chrono-host-bootstrap",
-                        "chrono-harness",
-                        "chrono-worktree",
-                        "chrono-diagnostics",
-                        "chrono-judge-ci",
-                        "chrono-judge-routes",
-                        "chrono-judge-registration",
-                        "chrono-judge-projects",
-                        "chrono-judge-filemap",
-                    ];
-                    if let Some(index) = order.iter().position(|tool| *tool == name) {
-                        line.set(50 + index as u32);
-                        return Ok(Some(missing_parameter(line.get(), variable, Some(&detail))));
-                    }
-                }
-                return Err(format!("{variable}: {detail}"));
-            };
-            let Some(mut prefix) = std::env::var_os("RUNNER_TEMP") else {
-                if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() {
-                    line.set(lines.map_or(63, |l| l.case_path.unwrap_or(l.fixed_path)));
-                    return Ok(Some(missing_parameter(line.get(), "RUNNER_TEMP", None)));
-                }
-                return Err("RUNNER_TEMP: parameter not set".into());
-            };
-            prefix.push("/chrono-component.");
-            match fixed_tool(
-                value.as_bytes(),
-                prefix.as_bytes(),
-                format!("/{name}").as_bytes(),
-                || rustix::fs::access(Path::new(&value), rustix::fs::Access::EXEC_OK).is_ok(),
-            ) {
-                FixedTool::Invalid => {
-                    line.set(lines.map_or(65, |l| l.invalid_path));
-                    return Err(format!("Invalid verified executable path for {name}"));
-                }
-                FixedTool::NotExecutable => {
-                    line.set(lines.map_or(63, |l| l.fixed_path));
-                    return Ok(Some(1));
-                }
-                FixedTool::Use => value,
-            }
-        } else {
-            let manager_command = || -> Result<Command, String> {
-                let mut command = configured(manager);
-                if let Some((plan, directory, _)) = component {
-                    if plan.recipe.is_some() {
-                        command.arg("-C").arg(directory);
-                    }
-                }
-                if trust_checkout {
-                    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-                    command.env("MISE_TRUSTED_CONFIG_PATHS", cwd);
-                }
-                Ok(command)
-            };
-            let which = || -> Result<Command, String> {
-                let mut command = manager_command()?;
-                command.arg("which").arg(tool).stdout(Stdio::piped());
-                Ok(command)
-            };
-            let found = which()?
-                .stderr(Stdio::null())
-                .output()
-                .map_err(|e| e.to_string())?;
-            let resolved = resolve_tool(
-                found.status.success(),
-                found.stdout,
-                || {
-                    let mut package = OsString::from("http:");
-                    package.push(tool);
-                    entry_run(
-                        manager_command()?.arg("install").arg(package),
-                        lines.map_or(68, |l| l.install),
+                        |at| {
+                            line.set(at);
+                            missing_parameter(at, variable, Some(&detail))
+                        },
+                        || format!("{variable}: {detail}"),
                     )
-                },
-                || {
-                    let found = entry_output(
-                        which()?.stderr(Stdio::inherit()),
-                        lines.map_or(69, |l| l.which),
-                    )?;
-                    Ok((found.status.success(), exit(found.status), found.stdout))
-                },
-            )?;
-            let mut bytes = match resolved {
-                Ok(path) => path,
-                Err(status) => return Ok(Some(status)),
-            };
-            bytes.truncate(command_path_end(&bytes));
-            OsString::from_vec(bytes)
+                    .map(Err);
+                };
+                let mut prefix = match fixed_temp(
+                    std::env::var_os("RUNNER_TEMP"),
+                    std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some(),
+                    || {
+                        line.set(lines.map_or(63, |l| l.case_path.unwrap_or(l.fixed_path)));
+                        missing_parameter(line.get(), "RUNNER_TEMP", None)
+                    },
+                )? {
+                    Ok(prefix) => prefix,
+                    Err(code) => return Ok(Err(code)),
+                };
+                prefix.push("/chrono-component.");
+                let state = fixed_tool(
+                    value.as_bytes(),
+                    prefix.as_bytes(),
+                    format!("/{name}").as_bytes(),
+                    || rustix::fs::access(Path::new(&value), rustix::fs::Access::EXEC_OK).is_ok(),
+                );
+                admit_fixed(
+                    state,
+                    value,
+                    || {
+                        line.set(lines.map_or(65, |l| l.invalid_path));
+                        format!("Invalid verified executable path for {name}")
+                    },
+                    || line.set(lines.map_or(63, |l| l.fixed_path)),
+                )
+            },
+            || {
+                let manager_command = || -> Result<Command, String> {
+                    let mut command = configured(manager);
+                    if let Some((plan, directory, _)) = component {
+                        if plan.recipe.is_some() {
+                            command.arg("-C").arg(directory);
+                        }
+                    }
+                    if trust_checkout {
+                        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+                        command.env("MISE_TRUSTED_CONFIG_PATHS", cwd);
+                    }
+                    Ok(command)
+                };
+                let which = || -> Result<Command, String> {
+                    let mut command = manager_command()?;
+                    command.arg("which").arg(tool).stdout(Stdio::piped());
+                    Ok(command)
+                };
+                let found = which()?
+                    .stderr(Stdio::null())
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                let resolved = resolve_tool(
+                    found.status.success(),
+                    found.stdout,
+                    || {
+                        let mut package = OsString::from("http:");
+                        package.push(tool);
+                        entry_run(
+                            manager_command()?.arg("install").arg(package),
+                            lines.map_or(68, |l| l.install),
+                        )
+                    },
+                    || {
+                        let found = entry_output(
+                            which()?.stderr(Stdio::inherit()),
+                            lines.map_or(69, |l| l.which),
+                        )?;
+                        Ok((found.status.success(), exit(found.status), found.stdout))
+                    },
+                )?;
+                Ok(resolved.map(|mut bytes| {
+                    bytes.truncate(command_path_end(&bytes));
+                    OsString::from_vec(bytes)
+                }))
+            },
+        )?;
+        let executable = match executable {
+            Ok(path) => path,
+            Err(status) => return Ok(Some(status)),
         };
         let mut destination = OsString::from(".chrono-harness/bin/");
         destination.push(tool);
@@ -2535,82 +2695,66 @@ fn link_tools_at(
                 .arg(destination),
             lines.map_or(71, |l| l.link),
         );
-        let status = on_success(linked, || {
-            if let Some(path) = &path_file {
-                let output = match fs::OpenOptions::new().create(true).append(true).open(path) {
-                    Ok(file) => file,
-                    Err(error) if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() => {
-                        let path = Path::new(path).display();
-                        let text = error.to_string();
-                        let reason = text.split(" (os error ").next().unwrap_or(&text);
-                        let (status, message) = if cfg!(target_os = "macos") {
-                            (1, format!("{path}: {reason}"))
-                        } else {
-                            let reason = if error.kind() == io::ErrorKind::NotFound {
-                                "Directory nonexistent"
-                            } else {
-                                reason
-                            };
-                            (2, format!("cannot create {path}: {reason}"))
-                        };
-                        eprintln!("{}", entry_message(lines.map_or(73, |l| l.path), &message));
-                        return Ok(status);
-                    }
-                    Err(error) => return Err(error.to_string()),
-                };
-                let status = exit(
-                    entry_output(
-                        configured(OsStr::new("dirname"))
-                            .arg(executable)
-                            .stdin(Stdio::inherit())
-                            .stdout(output)
-                            .stderr(Stdio::inherit()),
-                        lines.map_or(73, |l| l.path),
-                    )?
-                    .status,
-                );
-                return Ok(status);
-            }
-            Ok(0)
-        })?;
-        Ok((status != 0).then_some(status))
+        publish_path(linked, path_file.as_ref(), |path| {
+            let output = match fs::OpenOptions::new().create(true).append(true).open(path) {
+                Ok(file) => file,
+                Err(error) if std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some() => {
+                    let path = Path::new(path).display();
+                    let text = error.to_string();
+                    let reason = text.split(" (os error ").next().unwrap_or(&text);
+                    let (status, prefix, reason) = path_diagnostic(
+                        cfg!(target_os = "macos"),
+                        error.kind() == io::ErrorKind::NotFound,
+                        reason,
+                    );
+                    let message = format!("{prefix}{path}: {reason}");
+                    eprintln!("{}", entry_message(lines.map_or(73, |l| l.path), &message));
+                    return Ok(status);
+                }
+                Err(error) => return Err(error.to_string()),
+            };
+            let status = exit(
+                entry_output(
+                    configured(OsStr::new("dirname"))
+                        .arg(executable)
+                        .stdin(Stdio::inherit())
+                        .stdout(output)
+                        .stderr(Stdio::inherit()),
+                    lines.map_or(73, |l| l.path),
+                )?
+                .status,
+            );
+            Ok(status)
+        })
     });
+    let result = finish_links(
+        sequence,
+        component.and_then(|(plan, _, _)| plan.rustc_binding.as_ref()),
+        |binding| {
+            line.set(binding.resolve_line);
+            let out = entry_output(
+                configured(OsStr::new("rustup"))
+                    .env_remove("RUSTUP_TOOLCHAIN")
+                    .args(["which", "rustc"])
+                    .stderr(Stdio::inherit()),
+                binding.resolve_line,
+            )?;
+
+            compiler_link(out.status.success(), exit(out.status), || {
+                line.set(binding.link_line);
+                let path =
+                    std::ffi::OsStr::from_bytes(&out.stdout[..command_path_end(&out.stdout)]);
+                entry_run(
+                    configured(OsStr::new("ln"))
+                        .arg("-sfn")
+                        .arg(path)
+                        .arg(".chrono-harness/bin/rustc"),
+                    line.get(),
+                )
+            })
+        },
+        || line.set(lines.map_or(76, |l| l.done)),
+    );
     *cleanup_line = line.get();
-    if let Some(code) = sequence? {
-        return Ok(code);
-    }
-    // A missing fixed output can exit with status zero on macOS. Bind
-    // the compiler only after the entire tool loop has completed.
-    if let Some(binding) = component.and_then(|(plan, _, _)| plan.rustc_binding.as_ref()) {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::process::ExitStatusExt;
-        *cleanup_line = binding.resolve_line;
-        let out = entry_output(
-            configured(OsStr::new("rustup"))
-                .env_remove("RUSTUP_TOOLCHAIN")
-                .args(["which", "rustc"])
-                .stderr(Stdio::inherit()),
-            binding.resolve_line,
-        )?;
-        if !out.status.success() {
-            return Ok(crate::verified_bindings::native_policy::shell_exit(
-                out.status.code(),
-                out.status.signal(),
-            ));
-        }
-        *cleanup_line = binding.link_line;
-        let path = std::ffi::OsStr::from_bytes(&out.stdout[..command_path_end(&out.stdout)]);
-        let code = entry_run(
-            configured(OsStr::new("ln"))
-                .arg("-sfn")
-                .arg(path)
-                .arg(".chrono-harness/bin/rustc"),
-            *cleanup_line,
-        )?;
-        if code != 0 {
-            return Ok(code);
-        }
-    }
-    *cleanup_line = lines.map_or(76, |l| l.done);
-    Ok(0)
+    result
 }

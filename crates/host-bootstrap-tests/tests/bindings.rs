@@ -1687,6 +1687,118 @@ fn template_stage_and_permissions_preserve_shell_and_native_errors() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn template_fixed_tool_failures_never_fall_back_to_manager() {
+    use chrono_host_bootstrap::template::*;
+    assert!(fixed_selection(false, true, || panic!()));
+    assert!(!fixed_selection(true, true, || false));
+    assert_eq!(tool_declaration(None, || panic!()), Ok(("", "")));
+    assert_eq!(
+        tool_declaration(Some(("-bad", "VAR")), || "invalid".into()),
+        Err("invalid".into())
+    );
+    assert_eq!(
+        link_source::<u8, _, _>(true, true, || Err("missing".into()), || panic!()),
+        Err("missing".into())
+    );
+    assert_eq!(
+        link_source(false, true, || panic!(), || Ok(Ok(7))),
+        Ok(Ok(7))
+    );
+    assert_eq!(
+        missing_output(
+            Some((17, true)),
+            None,
+            true,
+            |n| {
+                assert_eq!(n, 17);
+                1
+            },
+            || panic!()
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        missing_output(Some((17, false)), None, true, |_| 1, || panic!()),
+        Ok(1)
+    );
+    assert_eq!(
+        missing_output(
+            None,
+            Some(53),
+            false,
+            |n| {
+                assert_eq!(n, 53);
+                2
+            },
+            || panic!()
+        ),
+        Ok(2)
+    );
+    assert_eq!(
+        missing_output(None, None, false, |_| panic!(), || "missing".into()),
+        Err("missing".into())
+    );
+    assert_eq!(
+        admit_fixed(FixedTool::Invalid, 7, || "invalid".into(), || panic!()),
+        Err("invalid".into())
+    );
+    assert_eq!(
+        admit_fixed(FixedTool::NotExecutable, 7, || panic!(), || {}),
+        Ok(Err(1))
+    );
+    assert_eq!(
+        admit_fixed(FixedTool::Use, 7, || panic!(), || panic!()),
+        Ok(Ok(7))
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn template_early_zero_still_stops_compiler_binding() {
+    use chrono_host_bootstrap::template::*;
+    assert_eq!(compiler_link::<u8, _>(false, 0, || panic!()), Ok(0));
+    assert_eq!(compiler_link(true, 0, || Err(10)), Err(10));
+    assert_eq!(fixed_temp(None::<u8>, true, || 2), Ok(Err(2)));
+    assert_eq!(
+        fixed_temp(None::<u8>, false, || panic!()),
+        Err("RUNNER_TEMP: parameter not set".into())
+    );
+    assert_eq!(
+        publish_path(Ok::<_, u8>(7), Some(1), |_| panic!()),
+        Ok(Some(7))
+    );
+    assert_eq!(publish_path(Ok(0), Some(1), |p| Err(p)), Err(1));
+    assert_eq!(
+        publish_path(Ok::<_, u8>(0), Some(2), |p| Ok(p)),
+        Ok(Some(2))
+    );
+    assert_eq!(path_diagnostic(true, true, "file"), (1, "", "file"));
+    assert_eq!(
+        path_diagnostic(false, true, "file"),
+        (2, "cannot create ", "Directory nonexistent")
+    );
+    assert_eq!(
+        finish_links(Ok::<_, u8>(Some(0)), Some(1), |_| panic!(), || panic!()),
+        Ok(0)
+    );
+    assert_eq!(
+        finish_links(Err(9), Some(1), |_| panic!(), || panic!()),
+        Err(9)
+    );
+    assert_eq!(
+        finish_links(Ok::<_, u8>(None), Some(23), Ok, || panic!()),
+        Ok(23)
+    );
+    let mut done = false;
+    assert_eq!(
+        finish_links(Ok::<_, u8>(None), Some(0), Ok, || done = true),
+        Ok(0)
+    );
+    assert!(done);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
