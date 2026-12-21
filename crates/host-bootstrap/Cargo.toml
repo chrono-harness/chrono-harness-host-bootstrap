@@ -25,7 +25,7 @@ rustix = {version = "1", features = ["fs", "net"]}
 vstd = "=0.0.0-2026-12-13-1030"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-serde_jcs = "=0.4.0"
+serde_jcs = "=1.0.0"
 tempfile = "3"
 
 [profile.dev.package.sha2]
