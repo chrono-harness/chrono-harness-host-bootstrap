@@ -2084,7 +2084,10 @@ fn component_cli_and_owner_collection_preserve_errors() {
         }),
         Some(8)
     );
-    assert_eq!(component_entry(b"component-check", |_| panic!()), None);
+    assert_eq!(
+        component_entry(b"component-check", |_| -> u8 { panic!() }),
+        None
+    );
     assert_eq!(
         proof_root::<u8>(&[]),
         Err("E_VERUS_COVERAGE: missing proof root")
@@ -2305,6 +2308,15 @@ fn component_phase_checks_sources_before_receipts_and_keeps_link_errors() {
     assert_eq!(
         link_observation(Ok::<_, u8>(b"target".to_vec()), |_| panic!()),
         b"target"
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn report_query_never_enters_component_mode() {
+    assert_eq!(
+        policy::component_check::component_entry(b"original-report-v1", |_| -> u8 { panic!() }),
+        None
     );
 }
 

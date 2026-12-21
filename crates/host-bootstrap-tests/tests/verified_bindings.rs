@@ -70,6 +70,49 @@ fn selection_requires_all_registered_profiles(selected: &Vec<String>, declared: 
 }
 
 
+    fn positional_log_and_execution_can_have_different_owners() {
+        use policy::cargo_commands::*;
+        let words=["compile","host","produce"];
+        let log=logging_target(&words);
+        assert(log.0==Some(0usize) && log.1@=="produce"@);
+        let args=vec!["compile".to_string(),"host".to_string(),"produce".to_string()];
+        let actual=request(args.as_slice());
+        assert(actual is Compile);
+        let staged=vec!["construct-owner-stage".to_string(),"config".to_string(),"produce".to_string()];
+        let shared=request(staged.as_slice());
+        assert(shared is Produce);
+        let flags=["x","--host-root","first","--host-root","last"];
+        let root=flag_root(&flags);
+        assert(root==Some(2usize));
+    }
+
+    fn cli_rejects_extra_values_and_invalid_template_names() {
+        use policy::cargo_commands::*;
+        assert(vstd::utf8::encode_utf8("development-check"@).len()==17) by (compute);
+        let a=[1u8,2,3,4,5,6];
+        let dev=entry(&a,"development-check","",None);
+        assert(dev is Usage);
+        let template=entry(&[1u8,2,3],"prepare-template","--template-repository",None);
+        assert(template is Usage);
+        let original=entry(&[1u8,2],"original-report-v1","",None);
+        assert(original is Usage);
+        let code=cli_exit(Ok::<u8,u8>(19),1,|_:u8| {});
+        assert(code==19);
+    }
+
+    fn maintenance_rejects_extra_arguments_and_keeps_a_child_failure() {
+        use policy::native_maintain::offline;
+        let child=|_:u8| -> (r:Result<u8,u8>) ensures r==Ok(23u8) {Ok(23)};
+        let status=offline(Some(1u8),true,child,||{},|_:u8|{});
+        assert(status==2);
+        let child=|_:u8| -> (r:Result<u8,u8>) ensures r==Ok(23u8) {Ok(23)};
+        let status=offline(Some(1u8),false,child,||{},|_:u8|{});
+        assert(status==23);
+        let error=|_:u8| -> (r:Result<u8,u8>) ensures r==Err(4u8) {Err(4)};
+        let status=offline(Some(1u8),false,error,||{},|_:u8|{});
+        assert(status==1);
+    }
+
     fn cli_dispatch_keeps_the_action_index_and_failure() {
         use policy::cargo_commands::*;
         let pre = |_:u8| -> (r:Result<(),usize>) ensures r==Err(1usize) { Err(1) };
