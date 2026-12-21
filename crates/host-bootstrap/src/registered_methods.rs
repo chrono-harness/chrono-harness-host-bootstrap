@@ -5,6 +5,23 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+/// Executable resolution errors take precedence over an absent search path.
+pub fn query_environment<P,S,F:FnOnce()->Option<S>>(program:Result<P,String>, path:F)
+    -> (out:Result<(P,S),String>)
+    requires path.requires(()),
+    ensures match program {
+        Err(e) => out == Err(e),
+        Ok(file) => match out {
+            Ok((p,s)) => file == p && path.ensures((),Some(s)),
+            Err(e) => path.ensures((),None) && e@ == "PATH is missing"@,
+        }
+    },
+{
+    let executable = program?;
+    let Some(search) = path() else { return Err("PATH is missing".to_string()); };
+    Ok((executable,search))
+}
+
 /// The registration protocol drops exactly one trailing LF from decoded diagnostics.
 pub fn diagnostic_length(bytes: &[u8]) -> (length: usize)
     ensures length == if bytes@.len() > 0 && bytes@[bytes@.len() - 1] == 10 {
@@ -23,7 +40,7 @@ pub fn diagnostic_length(bytes: &[u8]) -> (length: usize)
 }
 
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_bindings::{CompilerError, compiler_output};
+use crate::verified_bindings::query_bytes;
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
@@ -59,38 +76,38 @@ pub fn read_methods(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5ceddf348442b326a758d9ab94b7bc22da8aba302906d21cfc60b813ef1ae333 Decode OS output using compiler_output and truncate the diagnostic at diagnostic_length.
+// verus-boundary 58924008264cb9b0843d14c3a288f288b082d90affde69646974e9d64f2c127c Decode OS output and truncate UTF-8 diagnostics at diagnostic_length for query_bytes.
 fn query_methods(
     registry: &[u8],
     invoke: impl FnOnce(&str, &str, &[u8]) -> Result<(Output, std::io::Result<()>), String>,
 ) -> Result<BTreeMap<String, Vec<Method>>, String> {
     let (output, written) = invoke("chrono-judge-registration", "execution-methods", registry)?;
-    let stdout = compiler_output(
+    let stdout = query_bytes(
         output.status.success(),
         output.stdout,
         output.stderr,
         written,
-    )
-    .map_err(|error| match error {
-        CompilerError::Status => format!("registration query failed: {}", output.status),
-        CompilerError::Write(error) => error.to_string(),
-        CompilerError::Diagnostic(bytes) => match String::from_utf8(bytes) {
+        || format!("registration query failed: {}", output.status),
+        |bytes| match String::from_utf8(bytes) {
             Ok(mut reason) => {
                 reason.truncate(diagnostic_length(reason.as_bytes()));
                 reason
             }
             Err(error) => error.to_string(),
         },
-    })?;
+        |error| error.to_string(),
+    )?;
     crate::codec::decode(&stdout)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2d82cd580048664b984ab388224e4668aa6d49fcd1f3689960c66853f50ab728 Spawn the registration command and join the stdin writer for query_result.
+// verus-boundary 60e6f9eb34e9231fca3f0772e83e1a3e5b217b9997f9d152e10875d09c13ee4e Supply PATH to query_environment, spawn the registration child and join the writer for query_result.
 pub(crate) fn methods(registry: &[u8]) -> Result<BTreeMap<String, Vec<Method>>, String> {
     query_methods(registry, |program, argument, input| {
-        let executable = crate::files::resolve_program(std::path::Path::new("."), program, None)?;
-        let search = std::env::var_os("PATH").ok_or("PATH is missing")?;
+        let (executable, search) = query_environment(
+            crate::files::resolve_program(std::path::Path::new("."), program, None),
+            || std::env::var_os("PATH"),
+        )?;
         let mut child = Command::new(executable)
             .env_clear()
             .env("PATH", search)

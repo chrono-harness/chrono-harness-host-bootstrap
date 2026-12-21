@@ -126,6 +126,74 @@ fn program_path(bytes: &[u8]) -> (direct: bool)
     false
 }
 
+pub fn transfer_chunk<T, E, W, H>(read: Result<usize,E>, hash:T, write:W, update:H)
+    -> (out:Result<(T,usize),E>)
+    where W:FnOnce(usize)->Result<(),E>, H:FnOnce(T,usize)->T,
+    requires forall|n:usize| write.requires((n,)) && update.requires((hash,n)),
+    ensures match read {
+        Err(e) => out == Err(e),
+        Ok(n) => if n == 0 { out == Ok((hash,0usize)) } else {
+            match out {
+                Ok((next,size)) => size == n && write.ensures((n,),Ok::<(),E>(()))
+                    && update.ensures((hash,n),next),
+                Err(e) => write.ensures((n,),Err::<(),E>(e)),
+            }
+        },
+    },
+{
+    let n = read?;
+    if n == 0 { return Ok((hash,0)); }
+    write(n)?;
+    Ok((update(hash,n),n))
+}
+
+pub fn lookup<T,E,D:FnOnce()->Result<T,E>,S:FnOnce()->Result<T,E>>(program:&[u8], direct:D, search:S)
+    -> (result:Result<T,E>)
+    requires direct.requires(()), search.requires(()),
+    ensures if exists|i:int| 0 <= i < program.len() && program[i] == 47 {
+        direct.ensures((),result)
+    } else { search.ensures((),result) },
+{
+    if program_path(program) { direct() } else { search() }
+}
+
+fn selected_file<S,T,E,F:FnOnce()->E>(result:Visit<S,T>, missing:F) -> (out:Result<T,E>)
+    requires missing.requires(()),
+    ensures match result {
+        Visit::Stop(file) => out == Ok(file),
+        Visit::Next(_) => out.is_err() && missing.ensures((),out->Err_0),
+    },
+{
+    match result {
+        Visit::Stop(file) => Ok(file),
+        Visit::Next(_) => Err(missing()),
+    }
+}
+
+fn prefix_result<P,S,E>(result:Visit<(P,S),PrefixError<(P,S),E>>) -> (out:Result<P,PrefixError<P,E>>)
+    ensures out == match result {
+        Visit::Next((path,_)) => Ok(path),
+        Visit::Stop(PrefixError::Io(e)) => Err(PrefixError::Io(e)),
+        Visit::Stop(PrefixError::Link((path,_))) => Err(PrefixError::Link(path)),
+    },
+{
+    match result {
+        Visit::Next((path,_)) => Ok(path),
+        Visit::Stop(PrefixError::Io(e)) => Err(PrefixError::Io(e)),
+        Visit::Stop(PrefixError::Link((path,_))) => Err(PrefixError::Link(path)),
+    }
+}
+
+fn wire_result<E,F:FnOnce()->E>(path:&[u8], invalid:F) -> (out:Result<(),E>)
+    requires invalid.requires(()),
+    ensures out.is_ok() == (path.len() > 0 && path[0] != 47
+        && !(path[0] == 46 && (path.len() == 1 || path[1] == 47))
+        && forall|i: int| 0 <= i < path.len() ==> #[trigger] allowed_at(path@, i)),
+        out.is_err() ==> invalid.ensures((),out->Err_0),
+{
+    if wire_path(path) { Ok(()) } else { Err(invalid()) }
+}
+
 /// Each successful nonempty read must have been written and hashed before
 /// its length is included. The native transfer supplies those observations.
 #[verifier::prophetic]
@@ -209,16 +277,20 @@ pub fn sha256(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4c8aa6f3addd76d986e4230048d89f2ddc88acef8f6e53bb28423ba0d0d62b3a Read and write native streams and feed SHA-256 in the transfer callback of copy_stream.
+// verus-boundary fa849eebfc909d188a845856768f80f1d6c8e4a93f29a9d2bf626ee4fb71e958 Read and write native streams and update sha2 through transfer_chunk inside copy_stream.
 pub fn copy_hashed(mut input: impl Read, mut output: impl Write) -> Result<(String, u64), String> {
     let mut buffer = [0u8; 65536];
     let initial = (&mut input, &mut output, &mut buffer[..], Sha256::new());
-    let ((_, _, _, hash), total) = copy_stream(initial, |(reader, writer, bytes, mut hash)| {
-        let n = reader.read(bytes).map_err(|e| e.to_string())?;
-        if n != 0 {
-            writer.write_all(&bytes[..n]).map_err(|e| e.to_string())?;
-            hash.update(&bytes[..n]);
-        }
+    let ((_, _, _, hash), total) = copy_stream(initial, |(reader, writer, bytes, hash)| {
+        let (hash, n) = transfer_chunk(
+            reader.read(bytes).map_err(|e| e.to_string()),
+            hash,
+            |n| writer.write_all(&bytes[..n]).map_err(|e| e.to_string()),
+            |mut hash, n| {
+                hash.update(&bytes[..n]);
+                hash
+            },
+        )?;
         Ok::<_, String>(((reader, writer, bytes, hash), n as u64))
     })
     .map_err(|failure| match failure {
@@ -236,7 +308,7 @@ pub fn file_identity(path: &Path) -> Result<(String, u64), String> {
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c1842b17b9f7f2cb1936ed37908dcff90eb1b7e4f3b65cc6bd14bb736c106afb Read the native PATH and probe file types for program_path, physical and visit_until.
+// verus-boundary 53e22599f5080a085279d88bc3c8484866d804147eb8a1ad688a31fc466d4970 Supply PATH directories and regular file probes to lookup, visit_until and selected_file.
 pub fn resolve_program(
     root: &Path,
     program: &str,
@@ -244,25 +316,28 @@ pub fn resolve_program(
 ) -> Result<PathBuf, String> {
     let root = std::path::absolute(root).map_err(|e| e.to_string())?;
     let error = || format!("executable not found: {program}");
-    if program_path(program.as_bytes()) {
-        let candidate = root.join(program);
-        let regular = candidate.is_file();
-        return physical(candidate, regular).ok_or_else(error);
-    }
-    let path = search
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"))
-        .ok_or("PATH is missing")?;
-    let search = std::env::split_paths(&path);
-    match visit_until(search, std::env::split_paths(&path).count(), |mut dirs| {
-        let dir = dirs.next().expect("counted PATH entry");
-        let candidate = root.join(dir).join(program);
-        let regular = candidate.is_file();
-        file_candidate(dirs, candidate, regular)
-    }) {
-        Visit::Stop(selected) => Ok(selected),
-        Visit::Next(_) => Err(error()),
-    }
+    lookup(
+        program.as_bytes(),
+        || {
+            let candidate = root.join(program);
+            let regular = candidate.is_file();
+            physical(candidate, regular).ok_or_else(error)
+        },
+        || {
+            let path = search
+                .map(std::ffi::OsString::from)
+                .or_else(|| std::env::var_os("PATH"))
+                .ok_or("PATH is missing")?;
+            let search = std::env::split_paths(&path);
+            let selected = visit_until(search, std::env::split_paths(&path).count(), |mut dirs| {
+                let dir = dirs.next().expect("counted PATH entry");
+                let candidate = root.join(dir).join(program);
+                let regular = candidate.is_file();
+                file_candidate(dirs, candidate, regular)
+            });
+            selected_file(selected, error)
+        },
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 4e5fe5eb896d2706ac471581e055922d7fa31121a480b21d8acd6dacd544e470 Read device and inode from symlink_metadata after physical admits the file.
@@ -278,30 +353,27 @@ pub fn identity(path: &Path) -> Result<String, String> {
 
 /// Check the runner wire's lexical relative path before using native host filesystem APIs.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 35dbb874f9175bd8f65e62b6578aa664577f66ef501c49365e0eaf18424a5012 Format the invalid input diagnostic for the wire_path result.
+// verus-boundary c92aa7ddcc7cb4418487aff76ccbdcbdf2d0609934a7ca392312e7d63d58ed37 Render the wire_result rejection with the original path.
 pub fn relative_path(relative: &str) -> Result<(), String> {
-    if !wire_path(relative.as_bytes()) {
-        return Err(format!("invalid relative path: {relative:?}"));
-    }
-    Ok(())
+    wire_result(relative.as_bytes(), || {
+        format!("invalid relative path: {relative:?}")
+    })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c13384bdddfb1e0e458980eaec1358425ef869e00d8529595f82668e9416831d Supply OS components and symlink_metadata to the verified visit_until and prefix decisions.
+// verus-boundary e0e663dd2bf21e1bf50edeb23eeef2bddd0f2049b710b23669cc61a80d3e0e70 Pass OS components and symlink_metadata to visit_until and prefix, then format prefix_result errors.
 pub fn checked_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
     relative_path(relative)?;
     let parts = Path::new(relative).components();
     let count = parts.clone().count();
-    match visit_until((root.to_owned(), parts), count, |(mut path, mut rest)| {
+    let walked = visit_until((root.to_owned(), parts), count, |(mut path, mut rest)| {
         path.push(rest.next().expect("counted path component"));
         let status = fs::symlink_metadata(&path)
             .map(|m| m.file_type().is_symlink())
             .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e));
         prefix((path, rest), status)
-    }) {
-        Visit::Stop(PrefixError::Link((path, _))) => {
-            Err(format!("symlink path is not allowed: {}", path.display()))
-        }
-        Visit::Stop(PrefixError::Io(error)) => Err(error.to_string()),
-        Visit::Next((path, _)) => Ok(path),
-    }
+    });
+    prefix_result(walked).map_err(|error| match error {
+        PrefixError::Link(path) => format!("symlink path is not allowed: {}", path.display()),
+        PrefixError::Io(error) => error.to_string(),
+    })
 }

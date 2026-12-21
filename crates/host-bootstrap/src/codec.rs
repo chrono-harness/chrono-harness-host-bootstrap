@@ -13,6 +13,24 @@ use vstd::prelude::*;
 verus! {
 pub const DUPLICATE_HEADER: &'static str = "duplicate entry with key ";
 
+fn json_diagnostic(message:&str, header: Option<&str>, member: Option<&str>, location: Option<&str>)
+    -> (out:String)
+    ensures out@ == match (header,member,location) {
+        (Some(label),Some(key),Some(at)) if label@ == DUPLICATE_HEADER@ =>
+            "duplicate JSON member "@ + key@ + " at line "@ + at@,
+        _ => message@,
+    },
+{
+    let Some((key,at)) = duplicate_member(header,member,location) else {
+        return message.to_string();
+    };
+    let mut reason = "duplicate JSON member ".to_string();
+    reason.push_str(key);
+    reason.push_str(" at line ");
+    reason.push_str(at);
+    reason
+}
+
 /// Serde supplies the message and location. The literal decoder supplies the original member name.
 pub fn duplicate_member<'a>(
     header: Option<&str>, member: Option<&'a str>, location: Option<&'a str>,
@@ -30,7 +48,7 @@ pub fn duplicate_member<'a>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 217cb6502d2b35c7f0897ef78c636c6244d43b193cf37b2dcc59e79c40be7045 Decode with serde and litrs, then use duplicate_member for the duplicate-key diagnostic.
+// verus-boundary 1f1d940ff17408c12a2b64cd27f102d3e05faf5f538ac6e789372eebdaeed1f3 Extract serde locations and litrs keys for json_diagnostic.
 pub fn json(bytes: &[u8]) -> Result<Value, String> {
     let value: serde_yaml_ng::Value =
         serde_json::from_slice(bytes).map_err(|error: serde_json::Error| {
@@ -40,12 +58,12 @@ pub fn json(bytes: &[u8]) -> Result<Value, String> {
                 .and_then(|text| text.split_at_checked(DUPLICATE_HEADER.len()))
                 .unzip();
             let member = quoted.and_then(|text| litrs::StringLit::parse(text).ok());
-            if let Some((key, at)) =
-                duplicate_member(header, member.as_ref().map(|key| key.value()), location)
-            {
-                return format!("duplicate JSON member {key} at line {at}");
-            }
-            message
+            json_diagnostic(
+                &message,
+                header,
+                member.as_ref().map(|key| key.value()),
+                location,
+            )
         })?;
     serde_json::to_value(value).map_err(|error| error.to_string())
 }

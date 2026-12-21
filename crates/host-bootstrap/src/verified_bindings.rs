@@ -134,9 +134,9 @@ pub enum CompilerError<E> { Status, Diagnostic(Vec<u8>), Write(E) }
 pub fn compiler_output<E>(success: bool, stdout: Vec<u8>, stderr: Vec<u8>, written: Result<(), E>)
     -> (result: Result<Vec<u8>, CompilerError<E>>)
     ensures match result {
-        Ok(bytes) => success && written is Ok && bytes@ == stdout@,
+        Ok(bytes) => success && written is Ok && bytes == stdout,
         Err(CompilerError::Status) => !success && stderr@.len() == 0,
-        Err(CompilerError::Diagnostic(bytes)) => !success && stderr@.len() > 0 && bytes@ == stderr@,
+        Err(CompilerError::Diagnostic(bytes)) => !success && stderr@.len() > 0 && bytes == stderr,
         Err(CompilerError::Write(error)) => success && written == Err::<(),E>(error),
     },
 {
@@ -148,6 +148,30 @@ pub fn compiler_output<E>(success: bool, stdout: Vec<u8>, stderr: Vec<u8>, writt
             Err(error) => Err(CompilerError::Write(error)),
             Ok(()) => Ok(stdout),
         }
+    }
+}
+
+/// A failed process reports its status or original diagnostic even if stdin also failed.
+pub fn query_bytes<E,S,D,W>(success:bool, stdout:Vec<u8>, stderr:Vec<u8>, written:Result<(),E>,
+    status:S, diagnostic:D, write_error:W) -> (out:Result<Vec<u8>,String>)
+    where S:FnOnce()->String, D:FnOnce(Vec<u8>)->String, W:FnOnce(E)->String,
+    requires status.requires(()), diagnostic.requires((stderr,)),
+        forall|e:E| write_error.requires((e,)),
+    ensures if !success {
+        out.is_err() && if stderr.len() == 0 { status.ensures((),out->Err_0) }
+            else { diagnostic.ensures((stderr,),out->Err_0) }
+    } else {
+        match written {
+            Ok(()) => out == Ok(stdout),
+            Err(e) => out.is_err() && write_error.ensures((e,),out->Err_0),
+        }
+    },
+{
+    match compiler_output(success,stdout,stderr,written) {
+        Ok(bytes) => Ok(bytes),
+        Err(CompilerError::Status) => Err(status()),
+        Err(CompilerError::Diagnostic(bytes)) => Err(diagnostic(bytes)),
+        Err(CompilerError::Write(error)) => Err(write_error(error)),
     }
 }
 
