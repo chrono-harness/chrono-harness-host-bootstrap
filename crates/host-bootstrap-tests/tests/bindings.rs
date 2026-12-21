@@ -2463,6 +2463,171 @@ fn upgrade_completion_retains_the_primary_exit_and_diagnostic() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn signal_observations_preserve_termination_and_release_parent_interrupt() {
+    use policy::component_check::*;
+    remember_signal(
+        2,
+        2,
+        |old, new| assert_eq!((old, new), (0, 2)),
+        |_| panic!(),
+    );
+    remember_signal(15, 2, |_, _| panic!(), |n| assert_eq!(n, 15));
+    assert_eq!(
+        observe_signal(2, None, |p, s| assert_eq!((p, s), (2, 0))),
+        0
+    );
+    assert_eq!(observe_signal(15, Some(2), |_, _| panic!()), 15);
+    assert_eq!(observe_signal(2, Some(2), |_, _| panic!()), 2);
+    assert_eq!(finish_signal(8, 0, |_| panic!()), 8);
+    let raised = std::cell::Cell::new(0);
+    assert_eq!(finish_signal(0, 15, |n| raised.set(n)), 143);
+    assert_eq!(raised.get(), 15);
+    assert_eq!(signal_result(-1, || 13), Err(13));
+    let mut saved = vec![];
+    save_handler(&mut saved, 2, Ok::<_, u8>(None)).unwrap();
+    save_handler(&mut saved, 1, Ok::<_, u8>(Some(8))).unwrap();
+    assert_eq!(save_handler(&mut saved, 15, Err(9)), Err(9));
+    assert_eq!(saved, [(1, 8)]);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn foreground_signal_report_keeps_status_and_skips_cleanup_observation() {
+    use policy::component_check::*;
+    let events = std::cell::RefCell::new(Vec::new());
+    let result = foreground(Ok(8u8), Some(true), false, false);
+    assert_eq!(
+        report_foreground(
+            result,
+            |_| events.borrow_mut().push(1),
+            |_| Some("term"),
+            |_| panic!(),
+            |_| events.borrow_mut().push(2),
+            |c| c
+        ),
+        8
+    );
+    assert_eq!(*events.borrow(), [1, 2]);
+    let result = foreground(Ok(3u8), Some(false), false, true);
+    assert_eq!(
+        report_foreground(
+            result,
+            |_| panic!(),
+            |_| Some("term"),
+            |label| assert_eq!(label, "term"),
+            |_| panic!(),
+            |c| c
+        ),
+        3
+    );
+    assert_eq!(
+        report_foreground::<u8, u8, _, _, _, _, _>(
+            Err(127),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!(),
+            |_| panic!()
+        ),
+        127
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn directory_creation_stops_before_claim_and_retention_keeps_status() {
+    use policy::component_check::*;
+    assert_eq!(
+        with_location(Err::<u8, _>(4), |_| panic!(), |_, _: u8| panic!(), |e| e),
+        4
+    );
+    assert_eq!(
+        with_location(Ok(3), |_| Err(8), |_, _: u8| panic!(), |e| e),
+        8
+    );
+    assert_eq!(
+        allocate_directory(7, || panic!(), || panic!(), |_: u8, _: u8| panic!()),
+        7
+    );
+    assert_eq!(
+        allocate_directory(0, || Err(9), || panic!(), |_: u8, _: u8| panic!()),
+        9
+    );
+    let failed = temporary_output(Ok((false, 11, 4)), |_: u8| panic!());
+    assert_eq!(
+        allocate_directory(0, || Ok(2), || failed, |_, _| panic!()),
+        11
+    );
+    let ready = temporary_output(Ok((true, 0, 4)), |_: u8| panic!());
+    assert_eq!(
+        allocate_directory(0, || Ok(2), || ready, |gate, path| gate + path),
+        6
+    );
+    assert_eq!(
+        directory_action(
+            DirectoryStep::Retain(23),
+            (),
+            |_| panic!(),
+            |_| panic!(),
+            |_, code| code,
+            |_| panic!()
+        ),
+        23
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn component_output_failures_and_dependency_sources_stay_distinct() {
+    use policy::component_check::*;
+    assert_eq!(redirected(Err::<u8, _>(13), |_| panic!(), |e| e), 13);
+    assert_eq!(redirected(Ok::<_, u8>(7), |n| n + 1, |_| panic!()), 8);
+    assert_eq!(manifest_for(true, "app", "suite"), "suite");
+    assert_eq!(manifest_for(false, "app", "suite"), "app");
+    assert!(package_allowed(
+        PackageSource::Local(Some("app")),
+        |p| p == "app",
+        |_| panic!()
+    ));
+    assert!(!package_allowed(
+        PackageSource::Local(None),
+        |_| panic!(),
+        |_| panic!()
+    ));
+    assert!(!package_allowed(
+        PackageSource::Invalid,
+        |_| panic!(),
+        |_| panic!()
+    ));
+    assert!(package_allowed(
+        PackageSource::Remote("registry"),
+        |_| panic!(),
+        |p| p == "registry"
+    ));
+    assert_eq!(metadata_exit(Err(27), false, || panic!(), || panic!()), 27);
+    assert_eq!(metadata_exit(Ok(false), true, || {}, || panic!()), 1);
+    assert_eq!(metadata_exit(Ok(false), false, || panic!(), || {}), 1);
+    assert_eq!(metadata_exit(Ok(true), true, || panic!(), || panic!()), 0);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn child_bindings_respect_target_isolation_offline_and_export_activation() {
+    use policy::component_check::*;
+    assert_eq!(
+        command_bindings(true, true, "shared", Some("cli"), false),
+        (None, Some("true"), None)
+    );
+    assert_eq!(
+        command_bindings(false, false, "shared", Some("cli"), true),
+        (Some("shared"), None, Some("cli"))
+    );
+    assert_eq!(command_setting(7, None::<u8>, |_, _| panic!()), 7);
+    assert_eq!(command_setting(7, Some(8), |s, t| s + t), 15);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();

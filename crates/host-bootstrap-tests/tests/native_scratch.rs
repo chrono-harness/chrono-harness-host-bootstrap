@@ -810,6 +810,143 @@ fn legacy_overflow_and_missing_directory_keep_maintenance_order() {
 }
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn lease_handoff_and_removal_require_the_original_identity() {
+    use chrono_host_bootstrap::native_scratch::*;
+    assert_eq!(duplicate_result(-1, || 13), Err(13));
+    assert_eq!(duplicate_result(4, || panic!()), Ok::<_, u8>(4));
+    assert_eq!(
+        publish_claim(Ok(9), |_| Err(2), || panic!(), |_| panic!()),
+        Err(2)
+    );
+    assert_eq!(
+        publish_claim(Ok(9), |_| Ok(()), || Err(3), |_| panic!()),
+        Err(3)
+    );
+    let step = std::cell::Cell::new(0);
+    assert_eq!(
+        publish_claim(
+            Ok(9),
+            |l| {
+                assert_eq!(*l, 9);
+                step.set(1);
+                Ok(())
+            },
+            || {
+                assert_eq!(step.get(), 1);
+                step.set(2);
+                Ok(())
+            },
+            |l| {
+                assert_eq!((step.get(), *l), (2, 9));
+                Ok(())
+            }
+        ),
+        Ok::<_, u8>(9)
+    );
+    assert_eq!(try_exclusive(3, Err(None)), Ok::<_, u8>(None));
+    assert_eq!(try_exclusive(3, Err(Some(5))), Err(5));
+    assert_eq!(
+        remove_current(Ok(None::<u8>), |_| panic!(), 7, || panic!()),
+        Ok(0)
+    );
+    assert_eq!(
+        remove_current(Ok(Some(9)), |_| Ok(false), 7, || panic!()),
+        Err(7)
+    );
+    assert_eq!(
+        remove_current(Ok(Some(9)), |l| Ok(*l == 9), 7, || 18),
+        Ok(18)
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn interrupted_walk_cannot_authorize_an_old_directory() {
+    use chrono_host_bootstrap::native_scratch::*;
+    assert_eq!(
+        directory_age::<u8, u8, _, _, _>(false, || panic!(), |_| panic!(), |_| panic!()),
+        Ok(None)
+    );
+    assert_eq!(
+        directory_age(true, || Ok(4), |_| Err(8), |_| panic!()),
+        Err(8)
+    );
+    assert_eq!(
+        directory_age(true, || Ok::<_, u8>(4), |_| Ok(None), |_| panic!()),
+        Ok(None)
+    );
+    let mut stack = vec![1, 2];
+    assert_eq!(next_member::<_, u8, _>(&mut stack, Some(Err(4))), Err(4));
+    assert_eq!(stack, [1, 2]);
+    assert_eq!(next_member::<_, u8, u8>(&mut stack, None), Ok(None));
+    assert_eq!(stack, [1]);
+    assert_eq!(
+        check_prefixes(3, |i| match i {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => panic!(),
+        })
+        .0,
+        Ok::<_, u8>(())
+    );
+    assert_eq!(
+        check_prefixes(2, |i| if i == 0 { Ok(true) } else { Err(13) }).0,
+        Err(13)
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn maintenance_result_tracks_overflow_and_emits_only_completed_deletions() {
+    use chrono_host_bootstrap::native_scratch::*;
+    assert!(help_requested("--he", None));
+    assert!(help_requested("-hh", Some(b"hh")));
+    assert!(!help_requested("-hx", Some(b"hx")));
+    assert!(negative_shape(true, false, Some((true, true, true))));
+    assert!(!negative_shape(true, false, Some((true, false, true))));
+    assert_eq!(decimal_value(55, || panic!()), Some(7));
+    assert_eq!(decimal_value(65, || None), None);
+    assert_eq!(digit_bound(None, true), 4300);
+    assert_eq!(digit_bound(Some(0), true), 0);
+    assert_eq!(
+        sweep_window(None::<u8>, None, |_, _| panic!()),
+        Ok::<_, u8>(true)
+    );
+    let overflow = sweep_window(Some(4), None, |_, _| panic!());
+    assert_eq!(legacy_exit(overflow, || {}), Ok::<_, u8>(1));
+    assert_eq!(legacy_exit(Err(9), || panic!()), Err(9));
+    let mut failures = Vec::new();
+    legacy_removal(
+        Ok(false),
+        &mut failures,
+        || panic!(),
+        |_: u8| panic!(),
+        || panic!(),
+    )
+    .unwrap();
+    legacy_removal(
+        Ok(true),
+        &mut failures,
+        || Err(8),
+        |e| format!("first {e}"),
+        || panic!(),
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_removal(
+            Ok(true),
+            &mut failures,
+            || Ok(true),
+            |_| panic!(),
+            || Err(12)
+        ),
+        Err(12)
+    );
+    assert_eq!(failures, ["first 8"]);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn maintenance_options_preserve_help_errors_and_negative_numbers() {
     use chrono_host_bootstrap::native_scratch::{Argument::*, maintenance_argument as argument};
     assert_eq!(

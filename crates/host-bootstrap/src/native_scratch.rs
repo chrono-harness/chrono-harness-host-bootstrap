@@ -7,6 +7,208 @@ use crate::verified_bindings::native_policy;
 use vstd::prelude::*;
 
 verus! {
+pub fn decimal_value<F:FnOnce()->Option<u8>>(code:u32,unicode:F) -> (out:Option<u8>)
+    requires unicode.requires(()),
+    ensures if 48<=code<=57 {out==Some((code-48) as u8)} else {unicode.ensures((),out)},
+{
+    if 48<=code && code<=57 {Some((code-48) as u8)} else {unicode()}
+}
+
+pub fn help_requested(option:&str,tail:Option<&[u8]>) -> (help:bool)
+    ensures help==(option@=="-h"@ || option@=="--h"@ || option@=="--he"@ ||
+        option@=="--hel"@ || option@=="--help"@ || match tail {
+            None=>false,
+            Some(s)=>s.len()>0 && forall|j:int| 0<=j<s.len() ==> s@[j]==104,
+        }),
+{
+    if option=="-h" || option=="--h" || option=="--he" || option=="--hel" || option=="--help" {
+        return true;
+    }
+    let Some(bytes)=tail else {return false;};
+    let mut i=0;
+    while i<bytes.len()
+        invariant i<=bytes.len(),forall|j:int| 0<=j<i ==> bytes@[j]==104,
+            tail==Some(bytes),option@!="-h"@,option@!="--h"@,option@!="--he"@,
+            option@!="--hel"@,option@!="--help"@,
+        decreases bytes.len()-i,
+    {
+        if bytes[i]!=104 {return false;}
+        i+=1;
+    }
+    bytes.len()>0
+}
+
+pub fn negative_shape(nonempty:bool,integer:bool,fraction:Option<(bool,bool,bool)>) -> (number:bool)
+    ensures number==(nonempty && (integer || fraction==Some((true,true,true)))),
+{
+    if !nonempty {return false;}
+    if integer {return true;}
+    match fraction {Some((whole,present,digits))=>whole && present && digits,None=>false}
+}
+
+pub fn digit_bound(configured:Option<usize>,linux:bool) -> (bound:usize)
+    ensures bound==match configured {Some(v)=>v,None=>if linux {4300usize} else {0usize}},
+{
+    match configured {Some(n)=>n,None=>if linux {4300} else {0}}
+}
+
+pub fn legacy_exit<E,F:FnOnce()>(completed:Result<bool,E>,overflow:F) -> (out:Result<u8,E>)
+    requires overflow.requires(()),
+    ensures match completed {
+        Err(e)=>out==Err(e),Ok(true)=>out==Ok(0u8),Ok(false)=>out==Ok(1u8) && overflow.ensures((),()),
+    },
+{
+    if completed? {return Ok(0);}
+    overflow();
+    Ok(1)
+}
+
+pub fn sweep_window<H,E,S:FnOnce(H,u64)->Result<bool,E>>(held:Option<H>,seconds:Option<u64>,sweep:S)
+    -> (out:Result<bool,E>)
+    requires forall|h:H,n:u64| sweep.requires((h,n)),
+    ensures match held {
+        None=>out==Ok(true),
+        Some(h)=>match seconds {None=>out==Ok(false),Some(n)=>sweep.ensures((h,n),out)},
+    },
+{
+    let Some(h)=held else {return Ok(true);};
+    let Some(n)=seconds else {return Ok(false);};
+    sweep(h,n)
+}
+
+pub fn legacy_removal<E,D,F,W>(eligible:Result<bool,E>,failures:&mut Vec<String>,dispose:D,describe:F,emit:W)
+    -> (out:Result<(),E>)
+    where D:FnOnce()->Result<bool,E>,F:FnOnce(E)->String,W:FnOnce()->Result<(),E>,
+    requires dispose.requires(()),forall|e:E| describe.requires((e,)),emit.requires(()),
+    ensures match eligible {
+        Err(e)=>out==Err(e) && final(failures)@==old(failures)@,
+        Ok(false)=>out==Ok(()) && final(failures)@==old(failures)@,
+        Ok(true)=>(final(failures)@==old(failures)@ && (
+            (dispose.ensures((),Ok::<bool,E>(false)) && out==Ok(())) ||
+            (dispose.ensures((),Ok::<bool,E>(true)) && emit.ensures((),out)))) ||
+            (exists|e:E| #[trigger] dispose.ensures((),Err::<bool,E>(e)) &&
+                out==Ok(()) && final(failures)@==old(failures)@.push(final(failures)@.last())
+                && describe.ensures((e,),final(failures)@.last())),
+    },
+{
+    if !eligible? {return Ok(());}
+    match dispose() {
+        Err(e)=>{failures.push(describe(e));Ok(())},
+        Ok(false)=>Ok(()),
+        Ok(true)=>emit(),
+    }
+}
+pub fn duplicate_result<E,F:FnOnce()->E>(fd:i32,error:F) -> (out:Result<i32,E>)
+    requires error.requires(()),
+    ensures if fd<0 {out.is_err() && error.ensures((),out->Err_0)} else {out==Ok(fd)},
+{
+    if fd<0 {Err(error())} else {Ok(fd)}
+}
+
+pub fn directory_age<T,E,I,S,A>(directory:bool,initial:I,scan:S,elapsed:A) -> (out:Result<Option<u64>,E>)
+    where I:FnOnce()->Result<T,E>,S:FnOnce(T)->Result<Option<T>,E>,A:FnOnce(T)->Option<u64>,
+    requires initial.requires(()),forall|t:T| scan.requires((t,)),forall|t:T| elapsed.requires((t,)),
+    ensures if !directory {out==Ok(None)} else {
+        (out.is_err() && initial.ensures((),Err::<T,E>(out->Err_0))) ||
+        exists|start:T| #[trigger] initial.ensures((),Ok::<T,E>(start)) && (
+            (out.is_err() && scan.ensures((start,),Err::<Option<T>,E>(out->Err_0))) ||
+            (out==Ok(None) && scan.ensures((start,),Ok::<Option<T>,E>(None))) ||
+            (exists|latest:T| #[trigger] scan.ensures((start,),Ok::<Option<T>,E>(Some(latest))) &&
+                out.is_ok() && elapsed.ensures((latest,),out->Ok_0)))
+    },
+{
+    if !directory {return Ok(None);}
+    let start=initial()?;
+    match scan(start)? {
+        None=>Ok(None),
+        Some(latest)=>Ok(elapsed(latest)),
+    }
+}
+
+pub fn next_member<D,T,E>(stack:&mut Vec<D>,entry:Option<Result<T,E>>) -> (out:Result<Option<T>,E>)
+    requires old(stack).len()>0,
+    ensures match entry {
+        None=>out==Ok(None) && final(stack)@==old(stack)@.drop_last(),
+        Some(Err(e))=>out==Err(e) && final(stack)@==old(stack)@,
+        Some(Ok(member))=>out==Ok(Some(member)) && final(stack)@==old(stack)@,
+    },
+{
+    match entry {
+        None=>{stack.pop();Ok(None)}
+        Some(r)=>Ok(Some(r?)),
+    }
+}
+
+pub fn check_prefixes<E,F:Fn(usize)->Result<bool,E>>(count:usize,open:F)
+    -> (out:(Result<(),E>,Ghost<usize>))
+    requires forall|i:usize| i<count ==> open.requires((i,)),
+    ensures out.1@<=count,
+        forall|j:usize| j<out.1@ ==> open.ensures((j,),Ok::<bool,E>(true)),
+        if out.1@==count {out.0==Ok(())} else {match out.0 {
+            Ok(())=>open.ensures((out.1@,),Ok::<bool,E>(false)),
+            Err(e)=>open.ensures((out.1@,),Err::<bool,E>(e)),
+        }},
+{
+    let mut i=0;
+    while i<count
+        invariant i<=count,forall|j:usize| j<count ==> open.requires((j,)),
+            forall|j:usize| j<i ==> open.ensures((j,),Ok::<bool,E>(true)),
+        decreases count-i,
+    {
+        match open(i) {
+            Ok(true)=>i+=1,
+            Ok(false)=>return (Ok(()),Ghost(i)),
+            Err(e)=>return (Err(e),Ghost(i)),
+        }
+    }
+    (Ok(()),Ghost(i))
+}
+
+pub fn try_exclusive<L,E>(lease:L,status:Result<(),Option<E>>) -> (out:Result<Option<L>,E>)
+    ensures out==match status {Ok(())=>Ok(Some(lease)),Err(None)=>Ok(None),Err(Some(e))=>Err(e)},
+{
+    match status {Ok(())=>Ok(Some(lease)),Err(None)=>Ok(None),Err(Some(e))=>Err(e)}
+}
+
+pub fn publish_claim<L,E,M,U,I>(claimed:Result<L,E>,marker:M,unlock:U,inherit:I) -> (out:Result<L,E>)
+    where M:FnOnce(&L)->Result<(),E>,U:FnOnce()->Result<(),E>,I:FnOnce(&L)->Result<(),E>,
+    requires forall|l:&L| marker.requires((l,)),unlock.requires(()),forall|l:&L| inherit.requires((l,)),
+    ensures match claimed {
+        Err(e)=>out==Err(e),
+        Ok(l)=>(out.is_err() && marker.ensures((&l,),Err::<(),E>(out->Err_0))) ||
+            (marker.ensures((&l,),Ok::<(),E>(())) && (
+                (out.is_err() && unlock.ensures((),Err::<(),E>(out->Err_0))) ||
+                (unlock.ensures((),Ok::<(),E>(())) && match out {
+                    Ok(lease)=>lease==l && inherit.ensures((&l,),Ok::<(),E>(())),
+                    Err(e)=>inherit.ensures((&l,),Err::<(),E>(e)),
+                }))),
+    },
+{
+    let lease=claimed?;
+    marker(&lease)?;
+    unlock()?;
+    inherit(&lease)?;
+    Ok(lease)
+}
+
+/// The matching exclusive handle remains live across the removal callback.
+pub fn remove_current<L,E,C,R>(exclusive:Result<Option<L>,E>,compare:C,changed:E,remove:R)
+    -> (out:Result<u8,E>)
+    where C:FnOnce(&L)->Result<bool,E>,R:FnOnce()->u8,
+    requires forall|l:&L| compare.requires((l,)),remove.requires(()),
+    ensures match exclusive {
+        Err(e)=>out==Err(e),
+        Ok(None)=>out==Ok(0u8),
+        Ok(Some(lease))=>(out.is_err() && compare.ensures((&lease,),Err::<bool,E>(out->Err_0)))
+            || (out==Err(changed) && compare.ensures((&lease,),Ok::<bool,E>(false)))
+            || (compare.ensures((&lease,),Ok::<bool,E>(true)) && out.is_ok() && remove.ensures((),out->Ok_0)),
+    },
+{
+    let lease=match exclusive? {None=>return Ok(0),Some(l)=>l};
+    let same=compare(&lease)?;
+    release_checked(Ok(Some(same)),changed,remove)
+}
+
 #[derive(Debug,PartialEq,Eq)]
 pub enum Argument<T>{Help,Unexpected(T),Missing,Seconds}
 
@@ -735,7 +937,7 @@ const OWNER: &str = ".chrono-native-owner";
 /// Use the caller's open file description for a serialized nested maintenance step.
 /// The carrier contains raw descriptor numbers, never a trusted "locked" flag.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 43cc1fddf7118573623b6e1cbaa570f11c93d43755a66acc8bdd09bd33bc439d Decode OS descriptor strings, duplicate validated handles and supply inode and try_lock observations to choose_lock and inherited_lock.
+// verus-boundary b7267d3e080a581141754e82920be65250fac74141c4545eb0b47336f1e2f5c0 Read OS descriptors, duplicate them with fcntl and supply handles, metadata and lock effects to duplicate_result, choose_lock and inherited_lock.
 fn maintenance_lock() -> io::Result<File> {
     use std::os::fd::FromRawFd;
     let root = File::open("/")?;
@@ -758,9 +960,7 @@ fn maintenance_lock() -> io::Result<File> {
                 .ok_or_else(|| io::Error::other("invalid process descriptor"))?;
             // SAFETY: fcntl validates the raw descriptor and returns a new owned descriptor.
             let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-            if duplicate < 0 {
-                return Err(io::Error::last_os_error());
-            }
+            let duplicate = duplicate_result(duplicate, io::Error::last_os_error)?;
             // SAFETY: only this File owns the successful duplicate.
             let inherited = unsafe { File::from_raw_fd(duplicate) };
             let same = identity(&inherited.metadata()?) == expected;
@@ -779,45 +979,47 @@ fn maintenance_lock() -> io::Result<File> {
 /// Caller holds the producer's exclusive lease. Keep one iterator per level,
 /// never follow links or take custody of a nested checkout or another volume.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ae84fbe5ad06e427c6bb43ff347bd0a14a819110102fafc0bcb18e13327b3b6e Enumerate native directory entries and pass device, Git, type, time and child handle observations to inspect_member.
+// verus-boundary 3058339e813786b1a3c4e6eb505c17bd960c5407fc1fc09ac400a3eb28332ed0 Enumerate OS directory entries and supply timestamps, devices, file kinds and iterator observations to directory_age, next_member and inspect_member.
 fn idle_seconds(path: &Path) -> std::io::Result<Option<u64>> {
     use std::os::unix::fs::MetadataExt;
     let root = fs::symlink_metadata(path)?;
-    if !root.is_dir() {
-        return Ok(None);
-    }
-    let mut latest = root.modified()?;
-    let mut pending = vec![fs::read_dir(path)?];
-    while let Some(entries) = pending.last_mut() {
-        let Some(entry) = entries.next() else {
-            pending.pop();
-            continue;
-        };
-        let entry = entry?;
-        let meta = entry.metadata()?;
-        let same = meta.dev() == root.dev();
-        let git = same
-            && entry
-                .file_name()
-                .eq_ignore_ascii_case(std::ffi::OsStr::new(".git"));
-        let Some(newest) = inspect_member(
-            &mut pending,
-            latest,
-            same,
-            git,
-            meta.is_dir(),
-            meta.is_file(),
-            meta.is_symlink(),
-            || meta.modified(),
-            |old, next| next > old,
-            || fs::read_dir(entry.path()),
-        )?
-        else {
-            return Ok(None);
-        };
-        latest = newest;
-    }
-    Ok(latest.elapsed().ok().map(|age| age.as_secs()))
+    directory_age(
+        root.is_dir(),
+        || root.modified(),
+        |mut latest| {
+            let mut pending = vec![fs::read_dir(path)?];
+            while let Some(entries) = pending.last_mut() {
+                let observed = entries.next();
+                let Some(entry) = next_member(&mut pending, observed)? else {
+                    continue;
+                };
+                let meta = entry.metadata()?;
+                let same = meta.dev() == root.dev();
+                let git = same
+                    && entry
+                        .file_name()
+                        .eq_ignore_ascii_case(std::ffi::OsStr::new(".git"));
+                let Some(newest) = inspect_member(
+                    &mut pending,
+                    latest,
+                    same,
+                    git,
+                    meta.is_dir(),
+                    meta.is_file(),
+                    meta.is_symlink(),
+                    || meta.modified(),
+                    |old, next| next > old,
+                    || fs::read_dir(entry.path()),
+                )?
+                else {
+                    return Ok(None);
+                };
+                latest = newest;
+            }
+            Ok(Some(latest))
+        },
+        |latest| latest.elapsed().ok().map(|age| age.as_secs()),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -890,15 +1092,12 @@ fn tracked(root: &Path, git: &OsStr, business: &str) -> io::Result<HashSet<OsStr
 
 /// Parse the former runner's positional integer and its argparse diagnostics.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 54929ef1d3beb3ada774a7f6611fd8f8dfb10a625435a41429d8d3b51dde6dbe Decode OS arguments, Unicode decimal groups and the platform digit limit for maintenance_argument, limited_magnitude and retention; render the legacy diagnostics.
+// verus-boundary 96ff75d8c1632bf5399839f53a56cc6afa421ba6579791c8a7ee6fc6848efef7 Decode OS arguments and Unicode, observe the platform limit and floating point parse and render diagnostics under verified help, argument, retention and exit decisions.
 pub fn legacy_cli(root: &Path, argument: &OsStr, git: &OsStr) -> io::Result<u8> {
     use crate::verified_bindings::development::quoted_arg;
     const USAGE: &str = "usage: native-check.py [-h] seconds";
     let text = argument.to_str().unwrap_or("");
-    let help = |option: &str| {
-        option == "-h"
-            || (option.starts_with("--") && option.len() > 2 && "--help".starts_with(option))
-    };
+
     let error = |message: &str| {
         eprintln!("{USAGE}\nnative-check.py: error: {message}");
         Ok(2)
@@ -906,18 +1105,17 @@ pub fn legacy_cli(root: &Path, argument: &OsStr, git: &OsStr) -> io::Result<u8> 
     let (option, inline) = text
         .split_once('=')
         .map_or((text, None), |(key, value)| (key, Some(value)));
-    let wants_help = help(option)
-        || text
-            .strip_prefix('-')
-            .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c == 'h'));
+    let wants_help = help_requested(option, text.strip_prefix('-').map(str::as_bytes));
     let negative_number = || {
         text.strip_prefix('-').is_some_and(|tail| {
             let decimal = |part: &str| part.chars().all(|c| legacy_decimal(c).is_some());
-            !tail.is_empty()
-                && (decimal(tail)
-                    || tail.split_once('.').is_some_and(|(whole, fraction)| {
-                        !fraction.is_empty() && decimal(whole) && decimal(fraction)
-                    }))
+            negative_shape(
+                !tail.is_empty(),
+                decimal(tail),
+                tail.split_once('.').map(|(whole, fraction)| {
+                    (decimal(whole), !fraction.is_empty(), decimal(fraction))
+                }),
+            )
         })
     };
     match maintenance_argument(
@@ -962,10 +1160,12 @@ pub fn legacy_cli(root: &Path, argument: &OsStr, git: &OsStr) -> io::Result<u8> 
         .collect();
     // Ubuntu's deployed Python limits decimal conversions, while the system
     // interpreter on the configured macOS runner has no default digit limit.
-    let digit_limit = std::env::var("PYTHONINTMAXSTRDIGITS")
-        .ok()
-        .and_then(|limit| limit.parse::<usize>().ok())
-        .unwrap_or(if cfg!(target_os = "linux") { 4300 } else { 0 });
+    let digit_limit = digit_bound(
+        std::env::var("PYTHONINTMAXSTRDIGITS")
+            .ok()
+            .and_then(|limit| limit.parse::<usize>().ok()),
+        cfg!(target_os = "linux"),
+    );
     let digits_in_input = normalized.iter().filter(|ch| ch.is_ascii_digit()).count();
     let seconds = match retention(
         limited_magnitude(digits_in_input, digit_limit, || {
@@ -991,34 +1191,33 @@ pub fn legacy_cli(root: &Path, argument: &OsStr, git: &OsStr) -> io::Result<u8> 
         Retention::NonPositive => return error("retention must be positive"),
         Retention::Sweep(seconds) => seconds,
     };
-    let completed = sweep_legacy(root, seconds, git, &mut io::stdout().lock())?;
-    if !completed {
-        let file = root.join(".chrono-harness/native-check.py");
-        let file = file.display();
-        eprintln!(
-            "Traceback (most recent call last):\n  File \"{file}\", line 82, in <module>\n    maintain(args.seconds)\n  File \"{file}\", line 69, in maintain\n    cutoff = time.time() - seconds"
-        );
-        if cfg!(target_os = "linux") {
-            eprintln!("             ~~~~~~~~~~~~^~~~~~~~~");
-        }
-        eprintln!("OverflowError: int too large to convert to float");
-        return Ok(1);
-    }
-    Ok(0)
+    legacy_exit(
+        sweep_legacy(root, seconds, git, &mut io::stdout().lock()),
+        || {
+            let file = root.join(".chrono-harness/native-check.py");
+            let file = file.display();
+            eprintln!(
+                "Traceback (most recent call last):\n  File \"{file}\", line 82, in <module>\n    maintain(args.seconds)\n  File \"{file}\", line 69, in maintain\n    cutoff = time.time() - seconds"
+            );
+            if cfg!(target_os = "linux") {
+                eprintln!("             ~~~~~~~~~~~~^~~~~~~~~");
+            }
+            eprintln!("OverflowError: int too large to convert to float");
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a0005168282861bf8eb81a1c07521efa3c1e852af6e6823e0c1549bea9387f30 Supply Unicode general category observations to decimal_digit with the ASCII digit fast path.
+// verus-boundary fa5fd5f610a850c5b8cb4a4210034784cba5aadb001d0f496ab4c97f88272e26 Supply the Unicode category callback for non-ASCII code points to decimal_value and decimal_digit.
 fn legacy_decimal(c: char) -> Option<u8> {
     use unicode_general_category::{GeneralCategory::DecimalNumber, get_general_category};
-    if c.is_ascii_digit() {
-        return Some(c as u8 - b'0');
-    }
     // Adjacent Unicode Nd styles occupy groups of ten.
-    decimal_digit(c as u32, |code| {
-        char::from_u32(code).is_some_and(|c| get_general_category(c) == DecimalNumber)
+    decimal_value(c as u32, || {
+        decimal_digit(c as u32, |code| {
+            char::from_u32(code).is_some_and(|c| get_general_category(c) == DecimalNumber)
+        })
+        .0
     })
-    .0
 }
 
 /// Sweep only the layout used by runner's former allocator, under its directory locks.
@@ -1036,7 +1235,7 @@ pub fn maintain_legacy(
 /// None denotes a positive Python integer too large to compute a float cutoff.
 /// The legacy entry reaches that conversion only after acquiring the gate and Git inputs.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b18f2542eac6fe8c36c7ea6c4acc111ba4928fb83840b5b32ec30fc2697afbcc Bind filesystem, lock and Git observations to optional_path and allow_maintenance, then report legacy sweep results.
+// verus-boundary 8eb0da55d8bf607695854b127077f33cd0305be582b3187b2e77fbfa52e53686 Provide OS locks, Git names, directory iteration, disposal and output effects to allow_maintenance, sweep_window and legacy_removal.
 fn sweep_legacy(
     root: &Path,
     seconds: Option<u64>,
@@ -1054,38 +1253,44 @@ fn sweep_legacy(
         },
         || tracked(root, git, BUSINESS),
     )?;
-    let Some((_machine, (business, _gate), protected)) = held else {
-        return Ok(true);
-    };
-    let Some(seconds) = seconds else {
-        return Ok(false);
-    };
-    let mut failures = Vec::new();
-    for entry in fs::read_dir(business)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let generated =
-            crate::verified_bindings::artifact_identity::legacy_run_name(name.as_bytes());
-        if !sweep_result(generated, protected.contains(&name), || {
-            entry.file_type().map(|file| file.is_dir())
-        })? {
-            continue;
-        }
-        let path = entry.path();
-        match dispose(&path, &protected, Some(Duration::from_secs(seconds))) {
-            Err(e) => failures.push(format!("{}: {e}", path.display())),
-            Ok(false) => (),
-            Ok(true) => {
-                output.write_all(b"removed ")?;
-                output.write_all(path.as_os_str().as_bytes())?;
-                output.write_all(b"\n")?;
-                output.flush()?;
+    sweep_window(
+        held,
+        seconds,
+        |(_machine, (business, _gate), protected), seconds| {
+            let mut failures = Vec::new();
+            for entry in fs::read_dir(business)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let generated =
+                    crate::verified_bindings::artifact_identity::legacy_run_name(name.as_bytes());
+                let eligible = sweep_result(generated, protected.contains(&name), || {
+                    entry.file_type().map(|file| file.is_dir())
+                });
+                legacy_removal(
+                    eligible,
+                    &mut failures,
+                    || {
+                        dispose(
+                            &entry.path(),
+                            &protected,
+                            Some(Duration::from_secs(seconds)),
+                        )
+                    },
+                    |e| format!("{}: {e}", entry.path().display()),
+                    || {
+                        let path = entry.path();
+                        output.write_all(b"removed ")?;
+                        output.write_all(path.as_os_str().as_bytes())?;
+                        output.write_all(b"\n")?;
+                        output.flush()
+                    },
+                )?;
             }
-        }
-    }
-    sweep_count(true, failures.len(), || {
-        io::Error::other(failures.join("; "))
-    })
+            sweep_count(true, failures.len(), || {
+                io::Error::other(failures.join("; "))
+            })
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1095,7 +1300,7 @@ fn generated_name(path: &Path) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 81f9c0bcdf8617174f5af5f985bffea8c9ca734baa29813a9d2cd34224194c1b Bind Git membership, exclusive locks, marker bytes, elapsed time and final inode observations to exclusive, admitted_lease, marker_check and signature.
+// verus-boundary ebc40599aad1979ac80ad9f6f4c1e24a697b1ba5497d049ed0c241b78dd1b9f5 Provide OS lock outcomes and marker, time and inode observations to try_exclusive, optional_path and admitted_lease.
 fn disposable(
     path: &Path,
     protected: &HashSet<OsString>,
@@ -1110,11 +1315,11 @@ fn disposable(
         || path.symlink_metadata().map(|meta| meta.is_dir()),
         || {
             let lease = physical_directory(path)?;
-            match lease.try_lock() {
-                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-                Err(std::fs::TryLockError::Error(error)) => Err(error),
-                Ok(()) => Ok(Some(lease)),
-            }
+            let status = lease.try_lock().map_err(|e| match e {
+                std::fs::TryLockError::WouldBlock => None,
+                std::fs::TryLockError::Error(error) => Some(error),
+            });
+            try_exclusive(lease, status)
         },
     )?
     else {
@@ -1132,11 +1337,12 @@ fn disposable(
         elapsed,
         || {
             let marker = path.join(OWNER);
-            let observed = match marker.symlink_metadata() {
-                Ok(meta) => Ok(Some((meta.is_file(), meta.len()))),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e),
-            };
+            let observed = optional_path(
+                marker
+                    .symlink_metadata()
+                    .map(|meta| (meta.is_file(), meta.len()))
+                    .map_err(|e| (e.kind() == ErrorKind::NotFound, e)),
+            );
             marker_check(
                 observed,
                 || {
@@ -1204,21 +1410,22 @@ pub(crate) struct ComponentScratch {
 
 #[cfg(not(verus_keep_ghost))]
 impl ComponentScratch {
-    // verus-boundary 3ed939783cf0a94f3ccbb56f9131803a3e8b3b97ca3809808e2dc54f8d08188f Pass native path components and NotFound observations to component_root and optional_path.
+    // verus-boundary 732a7c219c5b42d87d5e9e2c84d974c83f6b28a22e795883c586180f33d1a366 Supply root-relative OS ancestors and physical opens to component_root, check_prefixes and optional_path.
     pub(crate) fn location(root: &Path, relative: &Path) -> io::Result<&'static str> {
         let business = component_root(|name| relative.as_os_str() == OsStr::new(name))
             .ok_or_else(|| io::Error::other("unexpected native directory root"))?;
-        let mut path = root.to_owned();
-        for part in relative {
-            path.push(part);
-            if optional_path(
+        let prefixes: Vec<_> = relative
+            .ancestors()
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        check_prefixes(prefixes.len(), |i| {
+            let path = root.join(prefixes[prefixes.len() - 1 - i]);
+            optional_path(
                 physical_directory(&path).map_err(|e| (e.kind() == ErrorKind::NotFound, e)),
-            )?
-            .is_none()
-            {
-                break;
-            }
-        }
+            )
+            .map(|p| p.is_some())
+        })
+        .0?;
         Ok(business)
     }
 
@@ -1233,7 +1440,7 @@ impl ComponentScratch {
         Ok(gate)
     }
 
-    // verus-boundary 99dd5f5d771c630a722d30fa8d1ba939f5c473862716c5f25e34ad6d2ea44ff0 Supply the shared lock and emptiness observation to allow_claim before writing the marker and inheritable descriptor.
+    // verus-boundary 0f17c9f4bc35b9ac6ae2c8f1c76b9da1aea299c26a24cbad54d64cce091517ad Open and share-lock the directory, then supply marker creation, gate unlock and descriptor inheritance to allow_claim and publish_claim.
     pub(crate) fn claim(
         root: PathBuf,
         business: &'static str,
@@ -1250,12 +1457,22 @@ impl ComponentScratch {
             },
             io::Error::other("unexpected native scratch path"),
             io::Error::other("native scratch directory is not empty"),
-        )?;
+        );
         use std::io::Write;
-        File::create_new(path.join(OWNER))?.write_all(identity(&lease.metadata()?).as_bytes())?;
-        gate.unlock()?;
-        // The single-threaded CLI only runs the native command tree until finish.
-        rustix::io::fcntl_setfd(&lease, rustix::io::FdFlags::empty())?;
+        let lease = publish_claim(
+            lease,
+            |lease| {
+                File::create_new(path.join(OWNER))?
+                    .write_all(identity(&lease.metadata()?).as_bytes())
+            },
+            || gate.unlock(),
+            |lease| {
+                Ok(rustix::io::fcntl_setfd(
+                    lease,
+                    rustix::io::FdFlags::empty(),
+                )?)
+            },
+        )?;
         Ok(Self {
             root,
             business,
@@ -1274,19 +1491,15 @@ impl ComponentScratch {
         )
     }
 
-    // verus-boundary 3dd21e4041a808742368b657256bd2bf3e22108fbaec590b6adbd1d16ba5719c Hold the gate and exclusive descriptor while release_checked checks the observed identity and invokes removal.
+    // verus-boundary 04a7b0593c05055aa35687f07911b20bfec3ea20dd78051fe7cf1ce46a4b9547 Bind gate, Git, lease metadata and removal to remove_current and release_checked.
     pub(crate) fn release(self, path: &Path, remove: impl FnOnce() -> u8) -> io::Result<u8> {
         self.gate.lock()?;
         let held = identity(&self.lease.metadata()?);
         drop(self.lease);
         let protected = tracked(&self.root, OsStr::new("git"), self.business)?;
-        let exclusive = disposable(path, &protected, None)?;
-        let same = exclusive
-            .as_ref()
-            .map(|file| file.metadata().map(|m| identity(&m) == held))
-            .transpose();
-        release_checked(
-            same,
+        remove_current(
+            disposable(path, &protected, None),
+            |file| file.metadata().map(|m| identity(&m) == held),
             io::Error::other("native scratch was replaced"),
             remove,
         )
