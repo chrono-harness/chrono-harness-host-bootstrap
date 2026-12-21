@@ -71,18 +71,19 @@ pub struct Declarations {
 #[cfg(not(verus_keep_ghost))]
 impl Declarations {
     /// 注册表字节由当前源码读取方提供，历史端点仍只读取固定数据。
-    // verus-boundary 6086370be17258e48651535257f0c2514e74a8ca52b5dacb8ebdd6b6aa30f5c2 Decode JSON platform and source fields and supply typed direct and registry decoders to declarations and registry_tools.
+    // verus-boundary 0a99d5fb123910e65feafee5ab2e2e27e55d2fd4f442d0adaf6f6b36f670f76c Pass typed JSON fields and platform map entries to bindings_required, declarations, registry_input, registry_tools and platform_tools.
     pub fn parse(
         config_bytes: &[u8],
         native: &NativePlatform,
         registry_bytes: Option<&[u8]>,
     ) -> Result<Option<Self>, String> {
         let config = json(config_bytes)?;
-        let required = config
-            .get("require_tool_bindings")
-            .map(typed::<bool>)
-            .transpose()?
-            .unwrap_or(false);
+        let required = bindings_required(
+            config
+                .get("require_tool_bindings")
+                .map(typed::<bool>)
+                .transpose()?,
+        );
         let platform = config
             .get("native_platform")
             .map(typed::<NativePlatform>)
@@ -104,8 +105,7 @@ impl Declarations {
             },
             || {
                 let path: String = typed(&config["tool_bindings_registry"])?;
-                let bytes =
-                    registry_bytes.ok_or("bootstrap toolchain registry bytes are missing")?;
+                let bytes = registry_input(registry_bytes)?;
                 let registered = json(bytes).map_err(|e| format!("{path}: {e}"))?;
                 registry_tools(
                     registered["schema"].as_str().unwrap_or(""),
@@ -113,11 +113,10 @@ impl Declarations {
                         let mut registry: Registry =
                             typed(&registered).map_err(|e| format!("{path}: {e}"))?;
                         let key = format!("{}/{}", native.system, native.machine);
-                        Ok(registry
-                            .platforms
-                            .remove(&key)
-                            .ok_or_else(|| format!("{path}: missing platforms.{key}"))?
-                            .tools)
+                        Ok(platform_tools(registry.platforms.remove(&key), || {
+                            format!("{path}: missing platforms.{key}")
+                        })?
+                        .tools)
                     },
                     || format!("{path}: use chrono-bootstrap-toolchains/v2 with platform tools"),
                 )
@@ -127,7 +126,7 @@ impl Declarations {
     }
 
     /// Rustup selects both tools. Bind only the observations of this invocation.
-    // verus-boundary cd18d2e6aa57d3c264eece6d96658a15e7541123a30f2a0189ba82e42c0952a1 Supply Rustup path observations and canonicalized compiler and wrapper environment values to absolute_tool and admit_compiler.
+    // verus-boundary a4db87318b9640cc9c56200705450d40be4a39b7df79dbb7702cea84ea29f4bb Supply Rustup path observations and canonical compiler and wrapper values to absolute_tool, inherited_compiler and admit_compiler.
     pub fn select(
         &self,
         root: &Path,
@@ -150,11 +149,12 @@ impl Declarations {
         };
         let cargo = observe("cargo", &self.tools.cargo)?;
         let rustc = observe("rustc", &self.tools.rustc)?;
-        let compiler = environment
-            .get(OsStr::new("RUSTC"))
-            .filter(|value| !value.is_empty())
-            .map(|value| fs::canonicalize(root.join(value)).map_err(|error| error.to_string()))
-            .transpose()?;
+        let compiler = inherited_compiler(
+            environment
+                .get(OsStr::new("RUSTC"))
+                .map(|value| (value, value.is_empty())),
+            |value| fs::canonicalize(root.join(value)).map_err(|error| error.to_string()),
+        )?;
         let inherited = compiler
             .as_ref()
             .map(|value| value.to_str().ok_or("non UTF-8 inherited compiler"))
@@ -181,15 +181,19 @@ impl Declarations {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 51978b01a372302566f49542a8159319de519d0c8b313635a80f574891a9d572 Read symlink_metadata and format the diagnostic for physical.
+// verus-boundary 3acb1835ae120842b7d6c32570cfcabed434ab1e39e5a959d3c417bfd95a1bcf Read symlink_metadata and render the physical file rejection for regular_executable.
 fn physical_file(path: &Path) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    crate::files::physical((), metadata.file_type().is_file()).ok_or_else(|| {
-        format!(
-            "bound executable is not a physical regular file: {}",
-            path.display()
-        )
-    })
+    regular_executable(
+        fs::symlink_metadata(path)
+            .map(|metadata| metadata.file_type().is_file())
+            .map_err(|error| error.to_string()),
+        || {
+            format!(
+                "bound executable is not a physical regular file: {}",
+                path.display()
+            )
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -257,6 +261,58 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+
+pub fn bindings_required(value:Option<bool>) -> (out:bool)
+    ensures out == (value == Some(true)),
+{ match value { Some(v) => v, None => false } }
+
+pub fn registry_input<T>(bytes:Option<T>) -> (out:Result<T,&'static str>)
+    ensures out == match bytes {
+        Some(data) => Ok(data), None => Err("bootstrap toolchain registry bytes are missing"),
+    },
+{
+    match bytes {
+        Some(data) => Ok(data), None => Err("bootstrap toolchain registry bytes are missing"),
+    }
+}
+
+pub fn platform_tools<T,F:FnOnce()->String>(row:Option<T>, missing:F) -> (out:Result<T,String>)
+    requires missing.requires(()),
+    ensures match row {
+        Some(t) => out == Ok(t), None => out.is_err() && missing.ensures((),out->Err_0),
+    },
+{
+    match row { Some(t) => Ok(t), None => Err(missing()) }
+}
+
+pub fn inherited_compiler<T,P,E,F:FnOnce(T)->Result<P,E>>(setting:Option<(T,bool)>, resolve:F)
+    -> (out:Result<Option<P>,E>)
+    requires forall|t:T| resolve.requires((t,)),
+    ensures match setting {
+        None => out == Ok(None),
+        Some((value,empty)) => if empty { out == Ok(None) } else { match out {
+            Ok(Some(p)) => resolve.ensures((value,),Ok::<P,E>(p)),
+            Err(e) => resolve.ensures((value,),Err::<P,E>(e)),
+            _ => false,
+        }},
+    },
+{
+    match setting {
+        Some((value,false)) => Ok(Some(resolve(value)?)),
+        _ => Ok(None),
+    }
+}
+
+pub fn regular_executable<F:FnOnce()->String>(status:Result<bool,String>, invalid:F)
+    -> (out:Result<(),String>)
+    requires invalid.requires(()),
+    ensures match status {
+        Err(e) => out == Err(e), Ok(true) => out == Ok(()),
+        Ok(false) => out.is_err() && invalid.ensures((),out->Err_0),
+    },
+{
+    if status? { Ok(()) } else { Err(invalid()) }
+}
 
 pub fn declarations<T,D,R>(source:DeclarationSource, direct:D,registry:R)
     -> (out:Result<Option<T>,String>)

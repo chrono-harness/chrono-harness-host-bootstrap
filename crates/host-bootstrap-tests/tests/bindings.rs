@@ -856,6 +856,143 @@ fn storage_rejection_precedes_flags_and_stops_at_the_first_conflict() {
 }
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn profile_preserves_registration_sources_and_operation_roles() {
+    use chrono_host_bootstrap::profile::*;
+    let first = vec!["prepare".into()];
+    let rest = vec!["build".into(), "install".into()];
+    for (index, name, prerequisite) in [
+        (0, "prepare", true),
+        (1, "build", false),
+        (2, "install", false),
+    ] {
+        let (actual, early) = registration_step(&first, &rest, index);
+        assert_eq!((actual.as_str(), early), (name, prerequisite));
+    }
+    let (config, projects, registry) = (vec![1], vec![2], vec![3]);
+    for (name, value) in [
+        ("cfg", "1"),
+        ("projects", "2"),
+        ("registry", "3"),
+        ("script", "4"),
+    ] {
+        assert_eq!(
+            registration_digest(
+                name,
+                ("cfg", &config),
+                ("projects", &projects),
+                ("registry", &registry),
+                || {
+                    assert_eq!(name, "script");
+                    Ok(vec![4])
+                },
+                |data| data[0].to_string()
+            ),
+            Ok(value.into())
+        );
+    }
+    assert_eq!(
+        registration_digest(
+            "other",
+            ("cfg", &config),
+            ("projects", &projects),
+            ("registry", &registry),
+            || Err("read".into()),
+            |_| panic!()
+        ),
+        Err("read".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn profile_checks_sources_before_installation_destinations() {
+    use chrono_host_bootstrap::profile::*;
+    assert_eq!(owner_paths(Some(1), Some(2), Err, |_| panic!()), Err(1));
+    assert_eq!(owner_paths(None::<u8>, Some(2), |_| panic!(), Err), Err(2));
+    assert_eq!(
+        installation_paths("bad", "bin", |name, prefix| {
+            assert_eq!((name, prefix), ("bad", ""));
+            Err("source")
+        }),
+        Err("source")
+    );
+    assert_eq!(
+        installation_paths("src", "bin", |name, prefix| {
+            match (name, prefix) {
+                ("src", "") => Ok(()),
+                ("bin", ".chrono-harness/bin/") => Err("target"),
+                _ => panic!(),
+            }
+        }),
+        Err("target")
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn declared_compiler_and_platform_must_match_real_observations() {
+    use chrono_host_bootstrap::bindings::*;
+    assert!(!bindings_required(None));
+    assert!(bindings_required(Some(true)));
+    assert!(registry_input::<u8>(None).is_err());
+    assert_eq!(
+        platform_tools(None::<u8>, || "missing".into()),
+        Err("missing".into())
+    );
+    assert_eq!(platform_tools(Some(7), || panic!()), Ok(7));
+    assert_eq!(
+        inherited_compiler::<_, u8, (), _>(Some(("empty", true)), |_| panic!()),
+        Ok(None)
+    );
+    assert_eq!(
+        inherited_compiler::<_, u8, _, _>(Some(("bad", false)), Err),
+        Err("bad")
+    );
+    assert_eq!(
+        regular_executable(Err("stat".into()), || panic!()),
+        Err("stat".into())
+    );
+    assert_eq!(
+        regular_executable(Ok(false), || "link".into()),
+        Err("link".into())
+    );
+    assert_eq!(regular_executable(Ok(true), || panic!()), Ok(()));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn sdk_assignments_keep_order_and_probe_errors() {
+    use chrono_host_bootstrap::environment::*;
+    assert!(assign_explicit(b"BAD=KEY", b"value", || panic!()).is_err());
+    let values = sdk_environment(Vec::new(), "stable", Some(false), |mut log, key, value| {
+        log.push((key, value));
+        log
+    });
+    assert_eq!(
+        values,
+        [
+            ("RUSTUP_TOOLCHAIN", "stable"),
+            ("CARGO_TERM_COLOR", "never"),
+            ("CARGO_INCREMENTAL", "0")
+        ]
+    );
+    assert_eq!(sdk_environment(0, "stable", None, |n, _, _| n + 1), 2);
+    assert_eq!(
+        sdk_versions::<u8, u8, _, _, _>(|| Err("cargo"), || panic!()),
+        Err("cargo")
+    );
+    assert_eq!(
+        sdk_versions::<_, u8, _, _, _>(|| Ok(1), || Err("rustc")),
+        Err("rustc")
+    );
+    assert_eq!(
+        sdk_versions::<_, _, (), _, _>(|| Ok(1), || Ok(2)),
+        Ok((1, 2))
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();

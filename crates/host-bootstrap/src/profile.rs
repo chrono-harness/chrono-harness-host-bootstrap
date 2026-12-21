@@ -164,6 +164,62 @@ pub fn inputs<'a>(config: &'a str, projects: &'a str, script: &'a str, registry:
 
 pub enum RegisteredBytes { Config, Projects, Registry, Read }
 
+pub fn owner_paths<U,S,E,A:FnOnce(U)->Result<(),E>,B:FnOnce(S)->Result<(),E>>(
+    upgrade:Option<U>, stage:Option<S>, check_upgrade:A, check_stage:B,
+) -> (out:Result<(),E>)
+    requires forall|u:U| check_upgrade.requires((u,)), forall|s:S| check_stage.requires((s,)),
+    ensures (upgrade.is_some() && out.is_err() && check_upgrade.ensures((upgrade.unwrap(),),out))
+        || ((upgrade.is_none() || check_upgrade.ensures((upgrade.unwrap(),),Ok::<(),E>(())))
+            && match stage { Some(s) => check_stage.ensures((s,),out), None => out == Ok(()) }),
+{
+    if let Some(u) = upgrade { check_upgrade(u)?; }
+    if let Some(s) = stage { return check_stage(s); }
+    Ok(())
+}
+
+pub fn installation_paths<'a,E,F:Fn(&'a str,&'static str)->Result<(),E>>(
+    source:&'a str, target:&'a str, check:F,
+) -> (out:Result<(),E>)
+    requires check.requires((source,"")), check.requires((target,".chrono-harness/bin/")),
+    ensures (out.is_err() && check.ensures((source,""),out)) ||
+        (check.ensures((source,""),Ok::<(),E>(())) && check.ensures((target,".chrono-harness/bin/"),out)),
+{
+    check(source,"")?;
+    check(target,".chrono-harness/bin/")
+}
+
+pub fn registration_digest<F:FnOnce()->Result<Vec<u8>,String>,H:Fn(&Vec<u8>)->String>(
+    declared:&str, config:(&str,&Vec<u8>), projects:(&str,&Vec<u8>), registry:(&str,&Vec<u8>),
+    read:F, hash:H,
+) -> (out:Result<String,String>)
+    requires read.requires(()), forall|input:&Vec<u8>| hash.requires((input,)),
+    ensures if declared@ == config.0@ { out.is_ok() && hash.ensures((config.1,),out->Ok_0) }
+        else if declared@ == projects.0@ { out.is_ok() && hash.ensures((projects.1,),out->Ok_0) }
+        else if declared@ == registry.0@ { out.is_ok() && hash.ensures((registry.1,),out->Ok_0) }
+        else { match out {
+            Err(e) => read.ensures((),Err::<Vec<u8>,String>(e)),
+            Ok(digest) => exists|bytes:Vec<u8>| #[trigger] read.ensures((),Ok::<Vec<u8>,String>(bytes))
+                && hash.ensures((&bytes,),digest),
+        }},
+{
+    match registered_bytes(declared,config.0,projects.0,registry.0) {
+        RegisteredBytes::Config => Ok(hash(config.1)),
+        RegisteredBytes::Projects => Ok(hash(projects.1)),
+        RegisteredBytes::Registry => Ok(hash(registry.1)),
+        RegisteredBytes::Read => { let bytes = read()?; Ok(hash(&bytes)) }
+    }
+}
+
+pub fn registration_step<'a>(prerequisites:&'a [String], operations:&'a [String], i:usize)
+    -> (out:(&'a String,bool))
+    requires i < prerequisites.len() + operations.len(),
+    ensures out == if i < prerequisites.len() { (&prerequisites@[i as int],true) }
+        else { (&operations@[i-prerequisites.len()],false) },
+{
+    if i < prerequisites.len() { (&prerequisites[i],true) }
+    else { (&operations[i-prerequisites.len()],false) }
+}
+
 pub fn registered_bytes(path: &str, config: &str, projects: &str, registry: &str)
     -> (source: RegisteredBytes)
     ensures (source is Config) == (path@ == config@),
@@ -191,8 +247,6 @@ pub fn ordinary_state_input(named_owner: bool, state_input: bool) -> (required: 
 }
 
 #[cfg(not(verus_keep_ghost))]
-use crate::files::sha256;
-#[cfg(not(verus_keep_ghost))]
 use crate::{
     bindings::{Declarations, Environment, NativePlatform},
     environment::Prepared,
@@ -201,6 +255,11 @@ use crate::{
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::{codec::json, retention};
+#[cfg(not(verus_keep_ghost))]
+use crate::{
+    construction::{NativeSteps, execute_ordered},
+    files::sha256,
+};
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
@@ -331,7 +390,7 @@ impl Profile {
         Ok(profile)
     }
 
-    // verus-boundary cda87dd52e9618010e0b30a1e90b973b19072c24550f4fe1978bbbd9d193298d Supply native profile path checks and destination lists to report_required, participation and unique_installations.
+    // verus-boundary 0da807bb964f90fbf3959e06857e330a479aac3bdc76c31f918e9c8b404ee869 Supply native path checks, owner mode and install rows to report_required, participation, owner_paths, installation_paths and execute_ordered.
     pub fn decode(root: &Path, bytes: &[u8]) -> Result<Self, String> {
         let profile = Self::parse(bytes)?;
         path(root, &profile.projects, b".chrono-harness/")?;
@@ -354,23 +413,26 @@ impl Profile {
         )?;
         path(root, &participant.program, b".chrono-harness/bin/")?;
         path(root, &participant.config, b".chrono-harness/")?;
-        if let Some(upgrade) = &profile.owner_upgrade {
-            path(root, upgrade, b".chrono-harness/ci/")?;
-        }
-        if let Some(stage) = &profile.owner_stage {
-            path(root, &stage.source, b"")?;
-            path(root, &stage.selected, b".chrono-harness/bin/")?;
-        }
+        let check = |name: &str, prefix: &str| path(root, name, prefix.as_bytes()).map(|_| ());
+        owner_paths(
+            profile.owner_upgrade.as_deref(),
+            profile.owner_stage.as_ref(),
+            |upgrade| check(upgrade, ".chrono-harness/ci/"),
+            |stage| installation_paths(&stage.source, &stage.selected, check),
+        )?;
         let destinations: Vec<_> = profile
             .install
             .iter()
             .map(|item| item.destination.clone())
             .collect();
         unique_installations(&destinations)?;
-        for item in &profile.install {
-            path(root, &item.source, b"")?;
-            path(root, &item.destination, b".chrono-harness/bin/")?;
-        }
+        execute_ordered(
+            profile.install.len(),
+            &mut NativeSteps(|index: usize| {
+                let item = &profile.install[index];
+                installation_paths(&item.source, &item.destination, check)
+            }),
+        )?;
         Ok(profile)
     }
 
@@ -406,7 +468,7 @@ pub struct Loaded {
 
 #[cfg(not(verus_keep_ghost))]
 impl Loaded {
-    // verus-boundary e8eb067356595e21c57239dd8e78e6f5fe34f8c221ec7ec8fc21ed3c15268008 Load the declared files, resolve registered rows through method_for and tool_available and hash registered_bytes.
+    // verus-boundary 9221f5725d0ad68dfc89fe62ed58558de16e2f47db395a5b2b5811ffd8022355 Load declarations and supply the registered method table and file digests to registration_step, method_for, tool_available and registration_digest.
     pub fn read(
         root: &Path,
         config: &str,
@@ -426,31 +488,37 @@ impl Loaded {
         let projects = read(root, &profile.projects, b".chrono-harness/")?;
         let mut registered = methods(&projects)?;
         let mut operations = BTreeMap::new();
-        for (names, prerequisite) in [(&profile.prerequisites, true), (&profile.operations, false)]
-        {
-            for name in names {
+        execute_ordered(
+            profile.prerequisites.len() + profile.operations.len(),
+            &mut NativeSteps(|index: usize| {
+                let (name, prerequisite) =
+                    registration_step(&profile.prerequisites, &profile.operations, index);
                 let method = method_for(name, registered.remove(name))?;
                 tool_available(name, prerequisite, &method.tool, || {
                     profile.tools.contains_key(&method.tool)
                 })?;
                 operations.insert(name.clone(), method);
-            }
-        }
+                Ok::<_, String>(())
+            }),
+        )?;
         let mut registrations = BTreeMap::new();
-        for declared in profile.registration_paths(config) {
-            let raw = match registered_bytes(
-                declared,
-                config,
-                &profile.projects,
-                &profile.tool_bindings_registry,
-            ) {
-                RegisteredBytes::Config => &bytes,
-                RegisteredBytes::Projects => &projects,
-                RegisteredBytes::Registry => &registry,
-                RegisteredBytes::Read => &read(root, declared, b".chrono-harness/ci/")?,
-            };
-            registrations.insert(declared.into(), sha256(raw));
-        }
+        let inputs = profile.registration_paths(config);
+        execute_ordered(
+            inputs.len(),
+            &mut NativeSteps(|index: usize| {
+                let declared = inputs[index];
+                let digest = registration_digest(
+                    declared,
+                    (config, &bytes),
+                    (&profile.projects, &projects),
+                    (&profile.tool_bindings_registry, &registry),
+                    || read(root, declared, b".chrono-harness/ci/"),
+                    |raw| sha256(raw),
+                )?;
+                registrations.insert(declared.into(), digest);
+                Ok::<_, String>(())
+            }),
+        )?;
         Ok(Self {
             profile,
             config: config.into(),

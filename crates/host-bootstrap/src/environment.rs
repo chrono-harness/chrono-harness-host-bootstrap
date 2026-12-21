@@ -22,6 +22,51 @@ pub fn assignment(key:&[u8],value:&[u8]) -> (out:Result<(),&'static str>)
     if explicit_binding(key,value) { Ok(()) } else { Err("invalid bootstrap environment selection") }
 }
 
+pub fn assign_explicit<F:FnOnce()>(key:&[u8],value:&[u8],insert:F) -> (out:Result<(),&'static str>)
+    requires insert.requires(()),
+    ensures out.is_ok() == (valid_environment_key(key@) &&
+            forall|i:int| 0<=i<value.len() ==> value[i]!=0),
+        out.is_ok() ==> insert.ensures((),()),
+        out.is_err() ==> out->Err_0@ == "invalid bootstrap environment selection"@,
+{
+    assignment(key,value)?;
+    insert();
+    Ok(())
+}
+
+pub fn sdk_environment<'a,S,F:Fn(S,&'static str,&'a str)->S>(
+    state:S, toolchain:&'a str, incremental:Option<bool>, set:F,
+) -> (out:S)
+    requires forall|s:S,k:&'static str,v:&'a str| set.requires((s,k,v)),
+    ensures exists|first:S,second:S| #[trigger] set.ensures((state,"RUSTUP_TOOLCHAIN",toolchain),first)
+        && #[trigger] set.ensures((first,"CARGO_TERM_COLOR","never"),second)
+        && match incremental {
+            None => out == second,
+            Some(value) => set.ensures((second,"CARGO_INCREMENTAL",if value {"1"} else {"0"}),out),
+        },
+{
+    let first = set(state,"RUSTUP_TOOLCHAIN",toolchain);
+    let second = set(first,"CARGO_TERM_COLOR","never");
+    match incremental_value(incremental) {
+        Some(v) => set(second,"CARGO_INCREMENTAL",v),
+        None => second,
+    }
+}
+
+pub fn sdk_versions<B,T,E,C:FnOnce()->Result<B,E>,R:FnOnce()->Result<T,E>>(
+    cargo:C, rustc:R,
+) -> (out:Result<(B,T),E>)
+    requires cargo.requires(()), rustc.requires(()),
+    ensures match out {
+        Ok((c,r)) => cargo.ensures((),Ok::<B,E>(c)) && rustc.ensures((),Ok::<T,E>(r)),
+        Err(e) => cargo.ensures((),Err::<B,E>(e)) ||
+            ((exists|c:B| #[trigger] cargo.ensures((),Ok::<B,E>(c))) && rustc.ensures((),Err::<T,E>(e))),
+    },
+{
+    let c = cargo()?;
+    Ok((c,rustc()?))
+}
+
 pub fn incremental_value(enable:Option<bool>) -> (out:Option<&'static str>)
     ensures out == match enable { None=>None,Some(true)=>Some("1"),Some(false)=>Some("0") },
 {
@@ -294,7 +339,7 @@ pub struct Selected {
 #[cfg(not(verus_keep_ghost))]
 impl Prepared {
     /// 只解析与观察声明的构建环境；不创建目录或启动进程。
-    // verus-boundary 59ec05490e105511e3541faa4a302d833bb384f3153485c05aefe7e3a8873e2e Decode JSON and translate assignment and host_paths results to the native OS environment map.
+    // verus-boundary 0e59cba2efb7d8c8cbbd1f1d7485d9cf9f236a08d3dea74a42cdc25891173405 Decode JSON and supply native environment insertions to assign_explicit and the ordered host_paths results.
     pub fn parse(root: &Path, bytes: &[u8], inherited: &Environment) -> Result<Self, String> {
         let config = json(bytes)?;
         let toolchain: String = typed(&config["rust_toolchain"])?;
@@ -309,8 +354,9 @@ impl Prepared {
             .transpose()?
             .unwrap_or_default();
         for (key, value) in &explicit {
-            assignment(key.as_bytes(), value.as_bytes())?;
-            environment.insert(key.into(), value.into());
+            assign_explicit(key.as_bytes(), value.as_bytes(), || {
+                environment.insert(key.into(), value.into());
+            })?;
         }
         let host = config
             .get("host_environment")
@@ -335,11 +381,17 @@ impl Prepared {
             }
             HostSelectionError::Path(_, error) => error,
         })?;
-        if let Some(entries) = entries {
-            for ((key, _, _), path) in entries.into_iter().zip(&host_directories) {
-                environment.insert(key.into(), path.as_os_str().to_owned());
-            }
-        }
+        let entries = entries.as_deref().unwrap_or_default();
+        crate::construction::execute_ordered(
+            host_directories.len(),
+            &mut crate::construction::NativeSteps(|index: usize| {
+                environment.insert(
+                    entries[index].0.as_str().into(),
+                    host_directories[index].as_os_str().to_owned(),
+                );
+                Ok::<_, String>(())
+            }),
+        )?;
         Ok(Self {
             environment,
             host_directories,
@@ -350,7 +402,7 @@ impl Prepared {
 
     /// 调用方先完成显式 prerequisites，再选择工具链及补齐缺少的组件。
     /// 不创建 host_directories；目录建立仍由源码构建调用方负责。
-    // verus-boundary 8bbf4fbb457ce4e3983f0ea497e60092c71de5090f12493e1915dd36854581a1 Adapt Rustup commands and OS environment entries to prepare_sdk, incremental_value, version_text and compiler_environment.
+    // verus-boundary ec60956f815d2e401b00eef105f9a3a8af06656f453841c03896ec216bc7ae6e Supply native environment bindings, Rustup and version probes to prepare_sdk, sdk_environment, sdk_versions and compiler_environment.
     pub fn activate(
         self,
         root: &Path,
@@ -405,11 +457,15 @@ impl Prepared {
                 ])
             },
         )?;
-        environment.insert("RUSTUP_TOOLCHAIN".into(), self.toolchain.clone().into());
-        environment.insert("CARGO_TERM_COLOR".into(), "never".into());
-        if let Some(value) = incremental_value(self.incremental) {
-            environment.insert("CARGO_INCREMENTAL".into(), value.into());
-        }
+        sdk_environment(
+            &mut environment,
+            &self.toolchain,
+            self.incremental,
+            |env, key, value| {
+                env.insert(key.into(), value.into());
+                env
+            },
+        );
         let bindings = declarations
             .map(|declared| declared.select(root, &rustup, &self.toolchain, &environment))
             .transpose()?;
@@ -426,10 +482,11 @@ impl Prepared {
                 )
             })
         };
-        let versions = Tools {
-            cargo: version("cargo", bindings.as_ref().map(|value| &value.cargo))?,
-            rustc: version("rustc", bindings.as_ref().map(|value| &value.rustc))?,
-        };
+        let (cargo, rustc) = sdk_versions(
+            || version("cargo", bindings.as_ref().map(|value| &value.cargo)),
+            || version("rustc", bindings.as_ref().map(|value| &value.rustc)),
+        )?;
+        let versions = Tools { cargo, rustc };
         if let Some(settings) =
             compiler_environment(bindings.as_ref().map(|b| b.rustc.path.as_str()))
         {
