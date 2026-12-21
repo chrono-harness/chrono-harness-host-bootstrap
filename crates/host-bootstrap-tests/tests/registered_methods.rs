@@ -316,6 +316,116 @@ fn compiler_sources_require_a_mode_and_a_matching_native_original() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn cargo_replay_binds_serial_diagnostics_sources_and_complete_reports() {
+    use chrono_host_bootstrap::{cargo_proofs::Replay, files::sha256};
+    use serde_json::json;
+    let report = r#"{"verification-results":{"verified":1,"errors":0}}"#;
+    let source = format!("# checksum:sha256={} file_len:1 src.rs\n", sha256(b"s"));
+    let replay = |level: &str, dependency: &str, finished: bool| {
+        let target = json!({"package":"p","package_id":"p","kind":"lib","target":"p","manifest":"/h/Cargo.toml","source":"/h/src.rs"});
+        let tool = "/tools/cargo-verus";
+        let dir = "/h/operation/target/debug/deps";
+        let lib = format!("{dir}/libp-ab.rlib");
+        let dep = format!("{dir}/p-ab.d");
+        let diagnostic = json!({"reason":"compiler-message","message":{"level":level}});
+        let artifact = json!({"reason":"compiler-artifact","package_id":"p","manifest_path":"/h/Cargo.toml","fresh":false,
+            "target":{"name":"p","src_path":"/h/src.rs","kind":["lib"],"crate_types":["lib"]},
+            "filenames":[lib,format!("{dir}/libp-ab.rmeta")],"executable":null});
+        let end = json!({"reason":"build-finished","success":finished});
+        let stdout = format!("{diagnostic}\n{report}\n{artifact}\n{end}\n");
+        let argv = [
+            tool,
+            "build",
+            "--locked",
+            "--fwd-verus-args-to",
+            "roots",
+            "--manifest-path",
+            "Cargo.toml",
+            "--package",
+            "p",
+            "--target-dir",
+            "/h/operation/target",
+            "--config",
+            r#"build.rustflags=["-Zbinary-dep-depinfo","-Zchecksum-hash-algorithm=sha256"]"#,
+            "--lib",
+            "--examples",
+            "--message-format=json",
+            "--jobs",
+            "1",
+            "--",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "-Zchecksum-hash-algorithm=sha256",
+        ];
+        let receipt = json!({"packages":["p"],"process":{"operation":"proofs","tool":"cargo-verus","argv":argv,"cwd":"/h",
+            "executable_sha256":sha256(b"t"),"pid":1,"exit_code":0,"duration_seconds":0.1,
+            "stdout":{"path":"operation/0.stdout","sha256":sha256(stdout.as_bytes()),"size":stdout.len()},
+            "stderr":{"path":"operation/0.stderr","sha256":sha256(b""),"size":0}},
+            "inventory":{"p/p":target},"files":{(tool):[sha256(b"t"),1],(lib.clone()):[sha256(b"l"),1],
+                (dep.clone()):[sha256(dependency.as_bytes()),dependency.len()]}});
+        let original = json!({"schema":"chrono-cargo-verus-root/v1","workspace":"Cargo.toml","target":target,
+            "artifact":{"path":lib,"sha256":sha256(b"l"),"length":1},"dep_info":{"path":dep,"original":dependency},
+            "report_sha256":sha256(report.as_bytes())});
+        serde_json::from_value::<Replay>(
+            json!({"receipt":receipt,"stdout":stdout,"contract":{"version":"v","commit":"c"},
+            "roots":[{"path":"src.rs","original":original,"sources":{"src.rs":[sha256(b"s"),1]}}]}),
+        )
+        .unwrap()
+    };
+    let accepted = replay(
+        "warning",
+        &format!(
+            "# checksum:sha256=x file_len:9 /outside.rs\n# checksum:sha256=x file_len:7 other.rs\n{source}"
+        ),
+        true,
+    );
+    let result = accepted
+        .validate(|_, reports| {
+            assert_eq!(reports, [report]);
+            Ok(vec![Some(true)])
+        })
+        .unwrap();
+    assert_eq!(result["src.rs"], sha256(report.as_bytes()));
+    for (archive, message) in [
+        (
+            replay("error", &source, true),
+            "invalid Cargo evidence sequence",
+        ),
+        (
+            replay("help", &source, false),
+            "invalid Cargo evidence sequence",
+        ),
+        (
+            replay("note", &source.repeat(2), true),
+            "Cargo candidate source differs: src.rs",
+        ),
+        (
+            replay("warning", &source.replace("file_len:1", "file_len:2"), true),
+            "Cargo candidate source differs: src.rs",
+        ),
+        (
+            replay("note", "", true),
+            "Cargo candidate source missing from compiled target",
+        ),
+    ] {
+        assert_eq!(
+            archive
+                .validate(|_, _| panic!("unexpected verification"))
+                .unwrap_err(),
+            message
+        );
+    }
+    assert_eq!(
+        accepted.validate(|_, _| Ok(vec![None])).unwrap_err(),
+        "Cargo archive lacks an entire-root proof"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn an_unbound_cargo_stream_never_reaches_the_verifier() {
     use chrono_host_bootstrap::{cargo_proofs::Replay, files::sha256};
     use serde_json::json;
