@@ -2717,6 +2717,128 @@ fn shared_transfer_stops_before_reobservation_and_rejects_collisions() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn cargo_receipt_rejects_unbound_reports_and_changed_inputs_before_writes() {
+    use chrono_host_bootstrap::cargo_proofs::*;
+    let mut pending = Some("first");
+    assert_eq!(
+        record_proof(&mut pending, "second", false, true, || false),
+        Err("unbound verifier reports")
+    );
+    assert_eq!(pending, Some("first"));
+    assert_eq!(
+        record_proof(&mut pending, "artifact", true, true, || panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        unique_entry(Some("a"), true, || panic!(), || "duplicate"),
+        Err("duplicate")
+    );
+    assert_eq!(
+        unique_entry(None::<u8>, false, || "absent", || panic!()),
+        Err("absent")
+    );
+    assert_eq!(
+        remember_target(Some(1), 2, true, || "duplicate"),
+        Err("duplicate")
+    );
+    assert_eq!(
+        identity_row("p", |_| Ok(("digest".into(), 0)), |p| format!("empty {p}")),
+        Err("empty p".into())
+    );
+    let mut files = vec![1];
+    assert_eq!(append_outputs(&mut files, Err("missing")), Err("missing"));
+    append_outputs(&mut files, Ok::<_, &str>((2, vec![3, 4]))).unwrap();
+    assert_eq!(files, [1, 2, 3, 4]);
+    assert_eq!(
+        receipt_files(false, files, |_| panic!(), || "changed"),
+        Err("changed")
+    );
+    let schema = "chrono-cargo-verus-root/v1";
+    assert_eq!(
+        archive_root(
+            true,
+            schema,
+            true,
+            1,
+            true,
+            false,
+            || Err("path".into()),
+            || panic!()
+        ),
+        Err("path".into())
+    );
+    assert_eq!(
+        archive_root(
+            false,
+            schema,
+            true,
+            1,
+            true,
+            false,
+            || panic!(),
+            || panic!()
+        ),
+        Err("Cargo archive root declaration differs".into())
+    );
+    assert_eq!(
+        archive_root(true, schema, true, 1, true, false, || Ok(true), || Ok(true)),
+        Ok(())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn build_reuse_requires_validation_and_preserves_failure_status() {
+    use chrono_host_bootstrap::proved_build::*;
+    assert_eq!(compiler_status(47, |code| code), Err(47));
+    assert_eq!(
+        prior_for_reuse(true, None::<u8>, |_| panic!()),
+        Err("E_VERUS_BUILD: fresh library has no retained original proof".into())
+    );
+    assert_eq!(
+        prior_for_reuse(true, Some("prior"), |id| Err(id.into())),
+        Err("prior".into())
+    );
+    assert_eq!(prior_for_reuse(false, None::<u8>, |_| panic!()), Ok(()));
+    assert_eq!(cache_write::<u8, _>(true, || panic!()), Ok(()));
+    assert_eq!(cache_write(false, || Err(9)), Err(9));
+    assert_eq!(
+        finish_directory(
+            3,
+            Err(7),
+            false,
+            |dir, result, status| {
+                assert_eq!((dir, status), (3, "failed"));
+                result
+            },
+            |_| panic!()
+        ),
+        Err(7)
+    );
+    assert_eq!(
+        finish_directory(3, Ok(()), true, |_, _, status| Err(status), |_| panic!()),
+        Err("recovered")
+    );
+    assert_eq!(
+        finish_directory(3, Ok(()), false, |_, _, _| panic!(), |_| Err("close")),
+        Err("close")
+    );
+    assert_eq!(
+        next_dependency(4096, None, b"bin-", || panic!()),
+        Ok((4096, false))
+    );
+    assert_eq!(
+        next_dependency(4095, Some(b"bin-af.d"), b"bin-", || false),
+        Ok((4096, false))
+    );
+    assert_eq!(
+        next_dependency(4096, Some(b"bin-af.d"), b"bin-", || panic!()),
+        Err("E_VERUS_BUILD: compiler output inventory exceeds its registered bound")
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();

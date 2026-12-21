@@ -8,6 +8,104 @@ use crate::verified_bindings::{artifact_identity::equal_text, valid_ascii_compon
 use vstd::prelude::*;
 
 verus! {
+pub fn compiler_inputs() -> (names:[&'static str;5])
+    ensures names@==seq!["verus","rust_verify","z3","vstd.vir","libvstd.rlib"],
+{ ["verus","rust_verify","z3","vstd.vir","libvstd.rlib"] }
+
+pub fn append_outputs<T,E>(paths:&mut Vec<T>,observed:Result<(T,Vec<T>),E>) -> (out:Result<(),E>)
+    ensures match observed {
+        Err(e)=>out==Err(e) && final(paths)@==old(paths)@,
+        Ok((dep,files))=>out==Ok(()) && final(paths)@==old(paths)@.push(dep)+files@,
+    },
+{
+    let (dep,mut files)=observed?;
+    paths.push(dep);
+    paths.append(&mut files);
+    Ok(())
+}
+
+pub fn unique_entry<T,E,M:FnOnce()->E,A:FnOnce()->E>(first:Option<T>,another:bool,missing:M,ambiguous:A)
+    -> (out:Result<T,E>)
+    requires missing.requires(()),ambiguous.requires(()),
+    ensures match first {
+        None=>out.is_err() && missing.ensures((),out->Err_0),
+        Some(t)=>if another {out.is_err() && ambiguous.ensures((),out->Err_0)} else {out==Ok(t)},
+    },
+{
+    let Some(t)=first else {return Err(missing());};
+    if another {return Err(ambiguous());}
+    Ok(t)
+}
+
+pub fn identity_row<T,R,D>(path:T,read:R,empty:D) -> (out:Result<(T,(String,u64)),String>)
+    where R:FnOnce(&T)->Result<(String,u64),String>,D:FnOnce(&T)->String,
+    requires read.requires((&path,)),empty.requires((&path,)),
+    ensures (out.is_err() && read.ensures((&path,),Err::<(String,u64),String>(out->Err_0))) ||
+        exists|id:(String,u64)| #[trigger] read.ensures((&path,),Ok::<(String,u64),String>(id)) &&
+            if id.1==0 {out.is_err() && empty.ensures((&path,),out->Err_0)}
+            else {out==Ok((path,id))},
+{
+    let pair=read(&path)?;
+    let id=nonempty(pair,|| -> (e:String) ensures empty.ensures((&path,),e) {empty(&path)})?;
+    Ok((path,id))
+}
+
+pub fn remember_target<T,E,F:FnOnce()->E>(previous:Option<T>,candidate:T,matches:bool,error:F)
+    -> (out:Result<Option<T>,E>)
+    requires error.requires(()),
+    ensures if !matches {out==Ok(previous)} else if previous.is_some() {
+        out.is_err() && error.ensures((),out->Err_0)
+    } else {out==Ok(Some(candidate))},
+{
+    if !matches {return Ok(previous);}
+    if previous.is_some() {return Err(error());}
+    Ok(Some(candidate))
+}
+
+pub fn receipt_files<T,E,A:FnOnce(T)->Result<(),E>,D:FnOnce()->E>(
+    unchanged:bool,files:T,record:A,changed:D) -> (out:Result<(),E>)
+    requires record.requires((files,)),changed.requires(()),
+    ensures if unchanged {record.ensures((files,),out)} else {out.is_err() && changed.ensures((),out->Err_0)},
+{
+    if !unchanged {return Err(changed());}
+    record(files)
+}
+
+pub fn archive_root<L:FnOnce()->Result<bool,String>,T:FnOnce()->Result<bool,String>>(
+    unique:bool,schema:&str,same_workspace:bool,count:usize,contains:bool,absolute:bool,lexical:L,target:T)
+    -> (out:Result<(),String>)
+    requires lexical.requires(()),target.requires(()),
+    ensures ({
+        let invalid=out.is_err() && out->Err_0@=="Cargo archive root declaration differs"@;
+        if !unique || schema@!="chrono-cargo-verus-root/v1"@ || !same_workspace || count==0 || !contains || absolute {invalid}
+        else {(out.is_err() && lexical.ensures((),Err::<bool,String>(out->Err_0))) ||
+            (invalid && lexical.ensures((),Ok::<bool,String>(false))) ||
+            (lexical.ensures((),Ok::<bool,String>(true)) && (
+                (out.is_err() && target.ensures((),Err::<bool,String>(out->Err_0))) ||
+                (invalid && target.ensures((),Ok::<bool,String>(false))) ||
+                (out.is_ok() && target.ensures((),Ok::<bool,String>(true)))))}
+    }),
+{
+    if !unique || !equal_text(schema,"chrono-cargo-verus-root/v1") || !same_workspace || count==0 ||
+        !contains || absolute || !lexical()? || !target()? {
+        return Err("Cargo archive root declaration differs".to_string());
+    }
+    Ok(())
+}
+
+pub fn record_proof<T,F:FnOnce()->bool>(pending:&mut Option<T>,raw:T,reason:bool,verification:bool,accept:F)
+    -> (out:Result<bool,&'static str>)
+    requires accept.requires(()),
+    ensures if reason || !verification {out==Ok(false) && *final(pending)==*old(pending)}
+        else {(out==Ok(true) && *final(pending)==Some(raw) && accept.ensures((),true)) ||
+            (out==Err("unbound verifier reports") && *final(pending)==*old(pending) && accept.ensures((),false))},
+{
+    if reason || !verification {return Ok(false);}
+    if !accept() {return Err("unbound verifier reports");}
+    *pending=Some(raw);
+    Ok(true)
+}
+
 pub fn proof_process<S:FnOnce()->Result<bool,String>,T:FnOnce()->Result<bool,String>>(
     record:bool,original:bool,stdout:bool,stderr:bool,stream:S,tool:T)->(out:Result<(),String>)
     requires stream.requires(()),tool.requires(()),
@@ -382,7 +480,7 @@ fn io_error(error: io::Error) -> String {
 /// Cargo supplies the package ID and target. With --jobs 1 the verifier's raw
 /// object precedes its own library artifact. No work is launched by the reader.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f0a88dec375bfed18f1ee28fcc5bfebfa74d138ab3eebbd3274f2db0caf85cd1 Decode raw Cargo and verifier JSON and bind exact slices with SerialProofs, dependency_summary and bind_pending.
+// verus-boundary 2ff06692d8cd7f7f500051d57345808e1e6ce90af0aa79803c97b526d4edebe3 Decode the Cargo JSON stream and index native target records around verified serial transitions and pending proof selection.
 fn collect_records<'a>(
     mut bytes: &'a [u8],
     libraries: &'a BTreeMap<String, Library>,
@@ -424,11 +522,13 @@ fn collect_records<'a>(
             verification: Option<serde::de::IgnoredAny>,
         }
         let header: Header = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-        if header.reason.is_none() && header.verification.is_some() {
-            if !state.accept(SerialEvent::Proof) {
-                return Err("unbound verifier reports".into());
-            }
-            pending = Some(raw);
+        if record_proof(
+            &mut pending,
+            raw,
+            header.reason.is_some(),
+            header.verification.is_some(),
+            || state.accept(SerialEvent::Proof),
+        )? {
             continue;
         }
         let record: Cargo = serde_json::from_str(raw).map_err(|e| e.to_string())?;
@@ -632,7 +732,7 @@ impl Build {
         Ok((dependency, files))
     }
 
-    // verus-boundary efbb4b800e637e08efef9a362fe05b597701f9d9d4afb60477c90b88972aac84 Construct native paths for the manifest, lock, compiler distribution and selected library inputs for hashing.
+    // verus-boundary 6c3182c1ef3d5e09b392ac00a2890564636e3c4d6aef8d2395aac8002e9cf4d9 Enumerate workspace paths and join the verified compiler inventory before reading native file identities.
     fn inputs(
         &self,
         libraries: &BTreeMap<String, Library>,
@@ -643,7 +743,7 @@ impl Build {
             self.tool.clone(),
         ];
         let dist = self.tool.parent().ok_or("invalid cargo-verus path")?;
-        for name in ["verus", "rust_verify", "z3", "vstd.vir", "libvstd.rlib"] {
+        for name in compiler_inputs() {
             paths.push(dist.join(name));
         }
         for lib in libraries.values() {
@@ -653,35 +753,33 @@ impl Build {
         Self::identities(paths)
     }
 
-    // verus-boundary 681bb6b3e3ab289fb849f768043bab115a2efd5eeb97d468ab9872aec0c55add Collect native dep-info and output paths for each original and pass them to identities.
+    // verus-boundary 4f7af47ab3bf6d18554892d18e8882d75f1a521e0b48062b06d020aa45578b7f Resolve Cargo output paths and enumerate originals for verified dependency and file accumulation.
     fn files(
         &self,
         originals: &BTreeMap<String, Original<'_>>,
     ) -> Result<BTreeMap<PathBuf, Identity>, String> {
         let mut paths = Vec::new();
         for original in originals.values() {
-            let (dep, files) = self.outputs(original)?;
-            paths.push(dep);
-            paths.extend(files);
+            append_outputs(&mut paths, self.outputs(original))?;
         }
         Self::identities(paths)
     }
 
-    // verus-boundary 78593b086d28d9661b5f99ca36eecac098c8a25d4fe34e7f431818e8fe6d229b Hash native paths and populate the ordered path map with nonempty identities.
+    // verus-boundary ab89bb781c129d28b513bc96b0d283d8e96661cbaa9158035bc6cb8512c27a1a Map paths through native digest IO and diagnostic formatting with verified identity and empty-file handling.
     fn identities(paths: Vec<PathBuf>) -> Result<BTreeMap<PathBuf, Identity>, String> {
         paths
             .into_iter()
             .map(|p| {
-                let identity = file_identity(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-                let identity = nonempty(identity, || {
-                    format!("empty compiler artifact {}", p.display())
-                })?;
-                Ok((p, identity))
+                identity_row(
+                    p,
+                    |p| file_identity(p).map_err(|e| format!("{}: {e}", p.display())),
+                    |p| format!("empty compiler artifact {}", p.display()),
+                )
             })
             .collect()
     }
 
-    // verus-boundary 32559b56640a63de274857b6f93f44023a725e1e9d50036c22e05bb70eba2053 Read Cargo metadata and execute cargo-verus for proof_target selections, collecting serial records and writing the native receipt.
+    // verus-boundary c1f35b982cc36586428124404c765c438f991dd7d5867e0a5f7e6864c6a04362 Load Cargo metadata, enumerate library targets, run commands and persist native records after verified package selection and input stability checks.
     pub fn run(&self, packages: &[String], environment: &Environment) -> Result<(), String> {
         let method = self.method(packages)?;
         fs::create_dir(&self.directory).map_err(io_error)?;
@@ -706,12 +804,12 @@ impl Build {
         let mut inventory = BTreeMap::new();
         for name in packages {
             let mut candidates = metadata.packages.iter().filter(|p| &p.name == name);
-            let package = candidates
-                .next()
-                .ok_or_else(|| format!("unknown workspace package {name}"))?;
-            if candidates.next().is_some() {
-                return Err(format!("ambiguous Cargo package {name}"));
-            }
+            let package = unique_entry(
+                candidates.next(),
+                candidates.next().is_some(),
+                || format!("unknown workspace package {name}"),
+                || format!("ambiguous Cargo package {name}"),
+            )?;
             let count = inventory.len();
             for target in &package.targets {
                 if !proof_target(&target.kind, &target.crate_types).map_err(|()| {
@@ -758,19 +856,23 @@ impl Build {
         }
         let raw = bounded(&self.root.join(&process.stdout.path))?;
         let originals = collect_records(&raw, &inventory)?;
-        let mut files = self.inputs(&inventory)?;
-        if files != before {
-            return Err("Cargo proof inputs changed during compilation".into());
-        }
-        files.extend(self.files(&originals)?);
-        persist(
-            &self.directory.join("receipt.json"),
-            &Receipt {
-                packages: packages.to_vec(),
-                process,
-                inventory,
-                files,
+        let files = self.inputs(&inventory)?;
+        receipt_files(
+            files == before,
+            files,
+            |mut files| {
+                files.extend(self.files(&originals)?);
+                persist(
+                    &self.directory.join("receipt.json"),
+                    &Receipt {
+                        packages: packages.to_vec(),
+                        process,
+                        inventory,
+                        files,
+                    },
+                )
             },
+            || "Cargo proof inputs changed during compilation".to_string(),
         )
     }
 
@@ -796,7 +898,7 @@ impl Build {
         self.collect_output(package, contract, manifest, sources, true)
     }
 
-    // verus-boundary f600c9f05380d1e6a3bbb90c3647c1a0a07b2863fbda38915c7d0a3a054f6e09 Read native receipt, files and paths, passing invocation and stream evidence to proof_process, proof_rows and collected_output.
+    // verus-boundary 19aeb0acba6efd4c183d8d5caf265f71c5a5f2169efb74d4d27ea8f17a0e2a3d Resolve canonical paths and bind native output and source files with verified target ambiguity rejection.
     fn collect_output(
         &self,
         package: &str,
@@ -857,11 +959,12 @@ impl Build {
             .filter(|(_, lib)| lib.package == package && lib.manifest == manifest);
         let mut found = None;
         for (name, lib) in &mut matches {
-            if lib.source.canonicalize().map_err(io_error)? == root_source {
-                if found.replace(name).is_some() {
-                    return Err(format!("ambiguous Cargo proof for {package}"));
-                }
-            }
+            found = remember_target(
+                found,
+                name,
+                lib.source.canonicalize().map_err(io_error)? == root_source,
+                || format!("ambiguous Cargo proof for {package}"),
+            )?;
         }
         let name = found.ok_or_else(|| format!("missing Cargo proof target for {package}"))?;
         let original = &originals[name];
@@ -986,7 +1089,7 @@ fn lexical(path: &Path) -> Result<PathBuf, String> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Replay {
-    // verus-boundary c278a768b469962d2b616ce30bae9313a531086955aa7fc143f26eb8efcba94c Read archived path and checksum fields and apply archive_invocation, archive_artifact, archive_source_matches and successful_proofs.
+    // verus-boundary 665cecc9a32527f3f5b959785575bb26035801d3efc0625f72868ea62845ae9a Load native archive files, compare maps and construct paths for verified root declaration and unique target checks.
     pub fn validate(
         &self,
         check: impl FnOnce(&OutputContract, &[&str]) -> Result<Vec<Option<bool>>, String>,
@@ -1038,26 +1141,27 @@ impl Replay {
         let mut reports = Vec::new();
         for selected in &self.roots {
             let row = &selected.original;
-            if !seen.insert(&selected.path)
-                || row.schema != "chrono-cargo-verus-root/v1"
-                || &row.workspace != workspace
-                || selected.sources.is_empty()
-                || !selected.sources.contains_key(Path::new(&selected.path))
-                || Path::new(&selected.path).is_absolute()
-                || lexical(Path::new(&selected.path))? != Path::new(&selected.path)
-                || lexical(&row.target.source)? != cwd.join(&selected.path)
-            {
-                return Err("Cargo archive root declaration differs".into());
-            }
+            archive_root(
+                seen.insert(&selected.path),
+                &row.schema,
+                &row.workspace == workspace,
+                selected.sources.len(),
+                selected.sources.contains_key(Path::new(&selected.path)),
+                Path::new(&selected.path).is_absolute(),
+                || Ok(lexical(Path::new(&selected.path))? == Path::new(&selected.path)),
+                || Ok(lexical(&row.target.source)? == cwd.join(&selected.path)),
+            )?;
             let mut matches = self
                 .receipt
                 .inventory
                 .iter()
                 .filter(|(_, target)| *target == &row.target);
-            let (name, _) = matches.next().ok_or("Cargo archive target absent")?;
-            if matches.next().is_some() {
-                return Err("Cargo archive target is ambiguous".into());
-            }
+            let (name, _) = unique_entry(
+                matches.next(),
+                matches.next().is_some(),
+                || "Cargo archive target absent",
+                || "Cargo archive target is ambiguous",
+            )?;
             let original = &originals[name];
             if crate::files::sha256(original.proof.as_bytes()) != row.report_sha256 {
                 return Err("Cargo report differs from its serial target".into());

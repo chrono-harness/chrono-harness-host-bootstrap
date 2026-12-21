@@ -375,7 +375,7 @@ pub fn build(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a79ade0a16590f1706700a3f8fdc01ca4f3a3fbd1fc2417238506bacbc70dc42 Manage the temporary directory and native retention publication, combining its result with the compiler error through retain_attempt and retained_result.
+// verus-boundary 955081be3afb4dac8f83c9c828051c5b17348cd6d90160985d0846e39f34906a Own the temporary directory and perform retention publication and cleanup IO under verified keep, status and close selection.
 fn build_attempt(
     root: &Path,
     declaration: &str,
@@ -408,46 +408,53 @@ fn build_attempt(
         .join("cache-rejected.json")
         .try_exists()
         .unwrap_or(true);
-    if cargo::retain_attempt(result.is_ok(), rejected) {
-        let directory = temporary.keep();
-        let retained = (|| -> Result<(), String> {
-            let relative = directory
-                .strip_prefix(root)
-                .map_err(|e| e.to_string())?
-                .to_str()
-                .ok_or("non UTF-8 original directory")?;
-            let consumer = format!("proved-build-repair:{relative}");
-            let outcome = serde_json::json!({"owner":"registered build caller", "consumer":consumer,
-                "status":if result.is_ok() {"recovered"} else {"failed"},
+    finish_directory(
+        temporary,
+        result,
+        rejected,
+        |temporary, result, status| {
+            let directory = temporary.keep();
+            let retained = (|| -> Result<(), String> {
+                let relative = directory
+                    .strip_prefix(root)
+                    .map_err(|e| e.to_string())?
+                    .to_str()
+                    .ok_or("non UTF-8 original directory")?;
+                let consumer = format!("proved-build-repair:{relative}");
+                let outcome = serde_json::json!({"owner":"registered build caller", "consumer":consumer,
+                "status":status,
                 "retention":"release after diagnosis/acceptance; rebuildable originals reclaimed within seven days after consumers end"});
-            let declaration = if let Some(publication) =
-                retention::enroll(root, "check-original", &directory, outcome.clone())?
-            {
-                let original = publication.protect_consumer(&consumer)?;
-                let declaration = serde_json::json!({"schema":"chrono-retention-consumer/v1","consumer":consumer,
+                let declaration = if let Some(publication) =
+                    retention::enroll(root, "check-original", &directory, outcome.clone())?
+                {
+                    let original = publication.protect_consumer(&consumer)?;
+                    let declaration = serde_json::json!({"schema":"chrono-retention-consumer/v1","consumer":consumer,
                     "purpose":"registered build caller diagnosis and acceptance; release when consumed","originals":[original]});
-                publication.complete(outcome)?;
-                Some(declaration)
-            } else {
-                None
-            };
-            writeln!(stderr, "{}", serde_json::json!({"reason":"chrono-proved-build-original", "path":relative,"consumer":consumer,"report_consumer":declaration})).map_err(|e| e.to_string())?;
-            Ok(())
-        })();
-        retained_result(
-            result.map_err(|failure| (failure.message, failure.exit_code)),
-            retained,
-            &directory.display().to_string(),
-        )
-        .map_err(|(message, exit_code)| BuildFailure { message, exit_code })
-    } else {
-        temporary.close().map_err(|e| e.to_string())?;
-        result
-    }
+                    publication.complete(outcome)?;
+                    Some(declaration)
+                } else {
+                    None
+                };
+                writeln!(stderr, "{}", serde_json::json!({"reason":"chrono-proved-build-original", "path":relative,"consumer":consumer,"report_consumer":declaration})).map_err(|e| e.to_string())?;
+                Ok(())
+            })();
+            retained_result(
+                result.map_err(|failure| (failure.message, failure.exit_code)),
+                retained,
+                &directory.display().to_string(),
+            )
+            .map_err(|(message, exit_code)| BuildFailure { message, exit_code })
+        },
+        |temporary| {
+            temporary
+                .close()
+                .map_err(|e| BuildFailure::from(e.to_string()))
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1c68d9dd70292a07b4186e90e82d6d447c7f585ccaabe499e0d0f54de51005c1 Run Cargo-Verus and cache repair, passing decoded records and file observations to complete_records, validate_prior, retry_allowed, retry_once and bind_final_binary.
+// verus-boundary 1ee7986730bad83558bbd296fb9b68e5501217250e27232ec25d4668d810c13f Run the native compiler and bind files, artifacts and receipts around verified exit, reuse validation and cache write policy.
 fn run_attempt(
     root: &Path,
     declaration: &str,
@@ -581,12 +588,10 @@ fn run_attempt(
         &mut *stderr,
     )?;
     persist(&directory.join("operation.json"), &operation)?;
-    if operation.exit_code != 0 {
-        return Err(BuildFailure {
-            message: "E_VERUS_BUILD: official compiler process failed".into(),
-            exit_code: Some(operation.exit_code),
-        });
-    }
+    compiler_status(operation.exit_code, |code| BuildFailure {
+        message: "E_VERUS_BUILD: official compiler process failed".into(),
+        exit_code: Some(code),
+    })?;
     let output = bounded(&root.join(&operation.stdout.path))?;
     let errors = bounded(&root.join(&operation.stderr.path))?;
     stream_matches(root, &operation.stdout, &output)?;
@@ -656,10 +661,7 @@ fn run_attempt(
                         if !cargo::same_identities(&identities, &identities) {
                             return Err("E_VERUS_BUILD: invalid library identities".into());
                         }
-                        if artifact.fresh {
-                            let proof = prior.as_ref().ok_or(
-                                "E_VERUS_BUILD: fresh library has no retained original proof",
-                            )?;
+                        prior_for_reuse(artifact.fresh, prior.as_ref(), |proof| {
                             validate_prior(
                                 root,
                                 &config,
@@ -670,8 +672,8 @@ fn run_attempt(
                                 &method,
                                 &executable,
                                 &targets,
-                            )?;
-                        }
+                            )
+                        })?;
                         Ok((identities, metadata))
                     })(
                     );
@@ -776,7 +778,7 @@ fn run_attempt(
             return Err("E_VERUS_BUILD: compiler tool changed during compilation".into());
         }
     }
-    if !reused {
+    cache_write(reused, || {
         let proof = Proof {
             schema: "chrono-library-proof/v1".into(),
             inputs: key,
@@ -787,8 +789,8 @@ fn run_attempt(
             libraries: libraries.clone(),
             dependency: String::from_utf8(dependency).map_err(|e| e.to_string())?,
         };
-        persist(&cache, &proof)?;
-    }
+        persist(&cache, &proof)
+    })?;
     let admission = Admission {
         schema: "chrono-proved-build-admission/v1",
         proof_cache: identity(&cache)?,
@@ -862,7 +864,7 @@ fn validate_prior(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary bcb2ac41d1dd601800a75e3bf20a6cdef8075ad69c16f602c46574beb97f20af Enumerate native dependency files and pass matching output identities and compiler checksums to count_output, bind_output and final_original.
+// verus-boundary 342c2a154b615206cf9bf64e61cf4229b6727158f7fef91aaf1a6a36fa12173d Scan native dependency files and compare artifacts using verified filename, count and presence decisions.
 fn bind_final_binary(
     root: &Path,
     config: &Config,
@@ -877,16 +879,15 @@ fn bind_final_binary(
     let mut count = 0;
     for entry in fs::read_dir(&directory).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !cargo::selected_dependency(name.as_bytes(), config.binary.dependency_prefix.as_bytes())
-        {
-            continue;
-        }
-        count = count_output(count)?;
         let output = path.with_extension("");
-        if !output.is_file() {
+        let (next, present) = next_dependency(
+            count,
+            path.file_name().and_then(|s| s.to_str()).map(str::as_bytes),
+            config.binary.dependency_prefix.as_bytes(),
+            || output.is_file(),
+        )?;
+        count = next;
+        if !present {
             continue;
         }
         let observed = identity(&output)?;
@@ -910,6 +911,63 @@ use vstd::prelude::*;
 use super::{self as cargo};
 
 verus! {
+pub fn finish_directory<T,E,K,C>(temp:T,result:Result<(),E>,rejected:bool,keep:K,close:C)
+    -> (out:Result<(),E>)
+    where K:FnOnce(T,Result<(),E>,&'static str)->Result<(),E>,C:FnOnce(T)->Result<(),E>,
+    requires forall|s:&'static str| keep.requires((temp,result,s)),close.requires((temp,)),
+    ensures if result.is_err() {keep.ensures((temp,result,"failed"),out)}
+        else if rejected {keep.ensures((temp,result,"recovered"),out)} else {close.ensures((temp,),out)},
+{
+    if cargo::retain_attempt(result.is_ok(),rejected) {
+        let status=if result.is_ok() {"recovered"} else {"failed"};
+        keep(temp,result,status)
+    } else {close(temp)}
+}
+
+pub fn prior_for_reuse<P,V:FnOnce(P)->Result<(),String>>(fresh:bool,prior:Option<P>,validate:V)
+    -> (out:Result<(),String>)
+    requires forall|p:P| validate.requires((p,)),
+    ensures if !fresh {out==Ok(())} else {match prior {
+        None=>out.is_err() && out->Err_0@=="E_VERUS_BUILD: fresh library has no retained original proof"@,
+        Some(p)=>validate.ensures((p,),out),
+    }},
+{
+    if !fresh {return Ok(());}
+    match prior {
+        None=>Err("E_VERUS_BUILD: fresh library has no retained original proof".to_string()),
+        Some(p)=>validate(p),
+    }
+}
+
+pub fn cache_write<E,F:FnOnce()->Result<(),E>>(reused:bool,write:F) -> (out:Result<(),E>)
+    requires write.requires(()),
+    ensures if reused {out==Ok(())} else {write.ensures((),out)},
+{
+    if reused {return Ok(());}
+    write()
+}
+
+pub fn compiler_status<E,F:FnOnce(i32)->E>(exit:i32,error:F) -> (out:Result<(),E>)
+    requires error.requires((exit,)),
+    ensures if exit==0 {out==Ok(())} else {out.is_err() && error.ensures((exit,),out->Err_0)},
+{
+    if exit!=0 {return Err(error(exit));}
+    Ok(())
+}
+
+pub fn next_dependency<F:FnOnce()->bool>(count:usize,name:Option<&[u8]>,prefix:&[u8],present:F)
+    -> (out:Result<(usize,bool),&'static str>)
+    requires present.requires(()),
+    ensures if name.is_none() || !cargo::dependency_name(name.unwrap()@,prefix@) {out==Ok((count,false))}
+        else if count>=4096 {out==Err("E_VERUS_BUILD: compiler output inventory exceeds its registered bound")}
+        else {out.is_ok() && out->Ok_0.0==count+1 && present.ensures((),out->Ok_0.1)},
+{
+    let Some(bytes)=name else {return Ok((count,false));};
+    if !cargo::selected_dependency(bytes,prefix) {return Ok((count,false));}
+    let next=count_output(count)?;
+    Ok((next,present()))
+}
+
 pub fn retained_result(result:Result<(),(String,Option<i32>)>,retained:Result<(),String>,path:&str)
     -> (out:Result<(),(String,Option<i32>)>)
     ensures match result {
