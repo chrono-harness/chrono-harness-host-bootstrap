@@ -8,6 +8,47 @@ pub fn expand_link<T>(first:bool,target:T,suffix:T) -> (out:Option<(T,T)>)
     if first {Some((target,suffix))} else {None}
 }
 
+/// A stack keeps a link active while its target is being expanded. Its suffix
+/// retires the marker before the next component is read.
+pub fn schedule_link<T,I:FnOnce(&T)->bool,S:FnOnce()->T>(
+    stack:&mut Vec<(T,Option<T>)>, next:T, target:Option<T>, insert:I, suffix:S,
+) -> (out:Result<Option<T>,T>)
+    requires insert.requires((&next,)), suffix.requires(()),
+    ensures match target {
+        None => out == Ok(Some(next)) && final(stack)@ == old(stack)@,
+        Some(path) => match out {
+            Ok(None) => insert.ensures((&next,),true) && exists|tail:T| #[trigger] suffix.ensures((),tail)
+                && final(stack)@ == old(stack)@.push((tail,Some(next))).push((path,None)),
+            Err(p) => p == next && insert.ensures((&next,),false) && final(stack)@ == old(stack)@,
+            _ => false,
+        },
+    },
+{
+    let Some(path) = target else { return Ok(Some(next)); };
+    let first = insert(&next);
+    let tail = suffix();
+    assert(suffix.ensures((),tail));
+    let Some((target,rest)) = expand_link(first,path,tail) else { return Err(next); };
+    stack.push((rest,Some(next)));
+    stack.push((target,None));
+    Ok(None)
+}
+
+pub fn resume_path<T,R:FnOnce(T)>(stack:&mut Vec<(T,Option<T>)>, remove:R) -> (out:Option<T>)
+    requires forall|t:T| remove.requires((t,)),
+    ensures if old(stack)@.len() == 0 { out == None && final(stack)@ == old(stack)@ }
+        else {
+            let last = old(stack)@.last();
+            &&& final(stack)@ == old(stack)@.drop_last()
+            &&& out == Some(last.0)
+            &&& last.1.is_some() ==> remove.ensures((last.1.unwrap(),),())
+        },
+{
+    let (path,finished) = stack.pop()?;
+    if let Some(link) = finished { remove(link); }
+    Some(path)
+}
+
 pub fn refresh_asset(output:&mut Vec<u8>,through_url:&[u8],prefix:&[u8],asset:Option<&[u8]>,id:&[u8]) -> (done:bool)
     ensures done==(asset.is_some() && forall|i:int| 0<=i<asset.unwrap().len() ==>
         asset.unwrap()@[i]!=63 && asset.unwrap()@[i]!=35),
@@ -24,6 +65,40 @@ pub fn refresh_asset(output:&mut Vec<u8>,through_url:&[u8],prefix:&[u8],asset:Op
     }
     output.extend_from_slice(prefix);
     false
+}
+
+/// Native byte searches delimit one candidate. A line can receive at most
+/// one refresh. On a mismatch resume immediately after the organization prefix.
+pub struct RecipeMatch<'a> {
+    pub prefix:&'a [u8],
+    pub after_prefix:&'a [u8],
+    pub through_url:&'a [u8],
+    pub after_url:&'a [u8],
+    pub asset:Option<&'a [u8]>,
+}
+
+pub fn refresh_segment<'a>(output:&mut Vec<u8>,line:&'a [u8],found:Option<RecipeMatch<'a>>,id:&[u8])
+    -> (next:Option<&'a [u8]>)
+    ensures match found {
+        None => next == None && final(output)@ == old(output)@ + line@,
+        Some(m) => if m.asset.is_some() && (forall|i:int| 0 <= i < m.asset.unwrap().len() ==>
+            m.asset.unwrap()@[i] != 63 && m.asset.unwrap()@[i] != 35) {
+            next == None && final(output)@ == old(output)@ + m.through_url@ + b"?request="@ + id@ + m.after_url@
+        } else {
+            next == Some(m.after_prefix) && final(output)@ == old(output)@ + m.prefix@
+        },
+    },
+{
+    let Some(m) = found else {
+        output.extend_from_slice(line);
+        return None;
+    };
+    if refresh_asset(output,m.through_url,m.prefix,m.asset,id) {
+        output.extend_from_slice(m.after_url);
+        None
+    } else {
+        Some(m.after_prefix)
+    }
 }
 
 pub fn tool_target<T,E,F:FnOnce()->Result<T,E>>(fixed:Option<T>,lookup:F) -> (out:Result<T,E>)
@@ -495,7 +570,7 @@ mod native {
     };
     use serde::Deserialize;
     use std::{
-        collections::{HashSet, VecDeque},
+        collections::HashSet,
         env,
         ffi::{OsStr, OsString},
         fs, io,
@@ -541,15 +616,14 @@ mod native {
 
     // Expand each existing symbolic link before traversing subsequent components,
     // including .. following a link. Absent suffixes still select a storage path.
-    // verus-boundary 677f88f6fb87dc5fd855015796d4b1cbd85d06ab54c03d4431c4cec13387f5b8 Read native path components and symlink targets, passing the active expansion set and deferred suffix to expand_link.
+    // verus-boundary 5d8039472b921a8c662e4fbfaca60a52c1cf23bae8f4bf970599cd778d24d17a Read path components, symlink targets and active set membership for resume_path and schedule_link.
     fn resolved(path: &Path, checkout: &Path) -> io::Result<PathBuf> {
         let mut current = checkout.to_owned();
-        let mut remaining = VecDeque::from([(path.to_owned(), None)]);
+        let mut remaining = vec![(path.to_owned(), None)];
         let mut expanding = HashSet::new();
-        while let Some((path, finished_link)) = remaining.pop_front() {
-            if let Some(link) = finished_link {
-                expanding.remove(&link);
-            }
+        while let Some(path) = super::resume_path(&mut remaining, |link| {
+            expanding.remove(&link);
+        }) {
             let mut parts = path.components();
             while let Some(part) = parts.next() {
                 match part {
@@ -560,22 +634,21 @@ mod native {
                     }
                     Component::Normal(name) => {
                         let next = current.join(name);
-                        if let Ok(target) = fs::read_link(&next) {
-                            let Some((target, suffix)) = super::expand_link(
-                                expanding.insert(next.clone()),
-                                target,
-                                parts.as_path().to_owned(),
-                            ) else {
-                                return Err(io::Error::other(format!(
-                                    "too many symbolic links: {}",
-                                    next.display()
-                                )));
-                            };
-                            remaining.push_front((suffix, Some(next)));
-                            remaining.push_front((target, None));
+                        let target = fs::read_link(&next).ok();
+                        let Some(ordinary) = super::schedule_link(
+                            &mut remaining,
+                            next,
+                            target,
+                            |link| expanding.insert(link.clone()),
+                            || parts.as_path().to_owned(),
+                        )
+                        .map_err(|link| {
+                            io::Error::other(format!("too many symbolic links: {}", link.display()))
+                        })?
+                        else {
                             break;
-                        }
-                        current = next;
+                        };
+                        current = ordinary;
                     }
                     Component::Prefix(_) => unreachable!(),
                 }
@@ -607,31 +680,35 @@ mod native {
     }
 
     // The caller's public hosted recipe refreshes organization release redirects only.
-    // verus-boundary aa81f54e77823b5a50324666e151117bb4ae3b274ad4d2fddde54606d14212b2 Find native line, URL, quote and release path slices and supply each matched candidate to refresh_asset.
+    // verus-boundary 6be2f7646316ead52f477d31116c65ecb8e9d45ccdde2f5e991c73e564bd901d Locate line, URL, quote and release path slices for refresh_segment.
     fn fresh_recipe(source: &[u8], id: &[u8]) -> Vec<u8> {
         const PREFIX: &[u8] = b"url = \"https://github.com/chrono-harness/";
         const DOWNLOAD: &[u8] = b"/releases/download/";
         let mut out = Vec::with_capacity(source.len());
         for original in source.split_inclusive(|b| *b == b'\n') {
-            let mut line = original;
-            while let Some(start) = line.windows(PREFIX.len()).position(|bytes| bytes == PREFIX) {
-                let after = start + PREFIX.len();
-                let Some(length) = line[after..].iter().position(|b| *b == b'"') else {
-                    break;
-                };
-                let end = after + length;
-                let url = &line[after..end];
-                let matched = url
-                    .windows(DOWNLOAD.len())
-                    .rposition(|bytes| bytes == DOWNLOAD)
-                    .map(|offset| &url[offset + DOWNLOAD.len()..]);
-                if super::refresh_asset(&mut out, &line[..end], &line[..after], matched, id) {
-                    line = &line[end..];
-                    break;
-                }
-                line = &line[after..];
+            let mut remaining = Some(original);
+            while let Some(line) = remaining {
+                let found = line
+                    .windows(PREFIX.len())
+                    .position(|bytes| bytes == PREFIX)
+                    .and_then(|start| {
+                        let after = start + PREFIX.len();
+                        let end = after + line[after..].iter().position(|b| *b == b'"')?;
+                        let url = &line[after..end];
+                        let asset = url
+                            .windows(DOWNLOAD.len())
+                            .rposition(|bytes| bytes == DOWNLOAD)
+                            .map(|offset| &url[offset + DOWNLOAD.len()..]);
+                        Some(super::RecipeMatch {
+                            prefix: &line[..after],
+                            after_prefix: &line[after..],
+                            through_url: &line[..end],
+                            after_url: &line[end..],
+                            asset,
+                        })
+                    });
+                remaining = super::refresh_segment(&mut out, line, found, id);
             }
-            out.extend_from_slice(line);
         }
         out
     }

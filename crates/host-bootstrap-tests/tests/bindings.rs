@@ -1362,6 +1362,70 @@ fn batch_stage_write_and_link_failures_keep_the_original_result() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn batch_resolution_keeps_the_suffix_pending_and_rejects_active_links() {
+    use policy::ci_batch::*;
+    let mut stack = vec![(1, None)];
+    assert_eq!(
+        schedule_link(&mut stack, 2, None, |_| panic!(), || panic!()),
+        Ok(Some(2))
+    );
+    assert_eq!(
+        schedule_link(&mut stack, 3, Some(4), |link| *link == 3, || 5),
+        Ok(None)
+    );
+    assert_eq!(stack, [(1, None), (5, Some(3)), (4, None)]);
+    assert_eq!(resume_path(&mut stack, |_| panic!()), Some(4));
+    assert_eq!(
+        schedule_link(&mut stack, 3, Some(4), |_| false, || 6),
+        Err(3)
+    );
+    assert_eq!(stack, [(1, None), (5, Some(3))]);
+    let mut retired = None;
+    assert_eq!(resume_path(&mut stack, |p| retired = Some(p)), Some(5));
+    assert_eq!(retired, Some(3));
+    assert_eq!(resume_path(&mut stack, |_| panic!()), Some(1));
+    assert_eq!(resume_path(&mut stack, |_| panic!()), None);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn batch_recipe_keeps_unclosed_queries_and_fragments_and_stops_at_one_refresh() {
+    use policy::ci_batch::*;
+    let mut out = Vec::new();
+    assert_eq!(refresh_segment(&mut out, b"unclosed", None, b"id"), None);
+    assert_eq!(out, b"unclosed");
+    for (line, asset, refresh) in [
+        (&b"url=none rest"[..], None, false),
+        (&b"url=file?x rest"[..], Some(&b"file?x"[..]), false),
+        (&b"url=file#x rest"[..], Some(&b"file#x"[..]), false),
+        (&b"url=file rest"[..], Some(&b"file"[..]), true),
+    ] {
+        out.clear();
+        let end = line.len() - 5;
+        let next = refresh_segment(
+            &mut out,
+            line,
+            Some(RecipeMatch {
+                prefix: &line[..4],
+                after_prefix: &line[4..],
+                through_url: &line[..end],
+                after_url: &line[end..],
+                asset,
+            }),
+            b"id",
+        );
+        if refresh {
+            assert_eq!(next, None);
+            assert_eq!(out, b"url=file?request=id rest");
+        } else {
+            assert_eq!(next, Some(&line[4..]));
+            assert_eq!(out, b"url=");
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
