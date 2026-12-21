@@ -3,14 +3,15 @@
 use super::{
     Executable, SourceIdentity,
     artifact_identity::{digest_format, equal_text},
-    bad_path_byte, host_path, same_name_list, stream_matches, text_list_equal, unique_method,
-    valid_sha256,
+    bad_path_byte, host_path, host_variable, same_name_list, stream_matches, text_list_equal,
+    unique_method, valid_sha256,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::artifact_identity::equal_text;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::{
-    SourceIdentity, host_path, stream_matches, text_list_equal, unique_method, valid_sha256,
+    SourceIdentity, host_path, host_variable, stream_matches, text_list_equal, unique_method,
+    valid_sha256,
 };
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
@@ -18,6 +19,24 @@ use vstd::prelude::verus;
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 verus! {
+pub fn host_declaration(matches:bool) -> (out:Result<(),&'static str>)
+    ensures out==if matches {Ok(())} else {Err("original producer host environment declaration differs")},
+{
+    if !matches {return Err("original producer host environment declaration differs");}
+    Ok(())
+}
+
+pub fn host_entry<F:FnOnce()->Result<(),String>>(key:&str,check:F) -> (out:Result<(),String>)
+    requires check.requires(()),
+    ensures if key@=="HOME"@ || key@=="CARGO_HOME"@ || key@=="TMPDIR"@ {check.ensures((),out)}
+        else {out.is_err() && out->Err_0@=="invalid original producer host variable: "@+key@},
+{
+    if host_variable(key) {return check();}
+    let mut message="invalid original producer host variable: ".to_string();
+    message.push_str(key);
+    Err(message)
+}
+
 pub fn register_input<F:FnOnce()->bool>(path:&str,insert:F) -> (out:Result<(),String>)
     requires insert.requires(()),
     ensures match out {
@@ -332,7 +351,7 @@ impl Producer {
     }
 
     /// 核原始源码、执行、SDK 选择与两流。安装集、owner stage 和发布事务由各自调用方另核。
-    // verus-boundary 390a20715c30df4706d5f2d119b1bed53dfca10b2d76e8f89d6eff7aa88a0f57 Supply decoded SDK, environment and operation fields and native path and stream effects to admission, tool_path, environment_entry and execution_streams.
+    // verus-boundary c881a54e2f1f673bbbc526c67c96c2994346314aaa1925cf8ca04ce439b89c0a Decode SDK and operation records and observe native paths for verified registration, host environment, executable and ordered stream checks.
     pub fn validate(
         &self,
         raw: &[u8],
@@ -422,19 +441,16 @@ impl Producer {
         if let Some(value) = crate::environment::incremental_value(self.profile.rust_incremental) {
             environment("CARGO_INCREMENTAL", value)?;
         }
-        if report.host_environment != self.profile.host_environment {
-            return Err("original producer host environment declaration differs".into());
-        }
+        host_declaration(report.host_environment == self.profile.host_environment)?;
         if let Some(values) = &self.profile.host_environment {
             for (key, value) in values {
-                if !policy::host_variable(key) {
-                    return Err(format!("invalid original producer host variable: {key}"));
-                }
-                declared(value, b".chrono-harness/cache/")?;
-                environment(
-                    key,
-                    root.join(value).to_str().ok_or("non UTF-8 producer home")?,
-                )?;
+                host_entry(key, || {
+                    declared(value, b".chrono-harness/cache/")?;
+                    environment(
+                        key,
+                        root.join(value).to_str().ok_or("non UTF-8 producer home")?,
+                    )
+                })?;
             }
         }
         let expected = self

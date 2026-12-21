@@ -8,6 +8,53 @@ use crate::verified_bindings::{artifact_identity::equal_text, valid_ascii_compon
 use vstd::prelude::*;
 
 verus! {
+pub fn archive_stream<L:FnOnce()->Result<bool,String>,D:FnOnce()->String>(
+    absolute:bool,roots:usize,lexical:L,length:u64,expected:u64,digest:D,wanted:&str)
+    -> (out:Result<(),String>)
+    requires lexical.requires(()),digest.requires(()),
+    ensures ({
+        let invalid=out.is_err() && out->Err_0@=="Cargo archive original stream differs"@;
+        if !absolute || roots==0 {invalid}
+        else {(out.is_err() && lexical.ensures((),Err::<bool,String>(out->Err_0))) ||
+            (invalid && lexical.ensures((),Ok::<bool,String>(false))) ||
+            (lexical.ensures((),Ok::<bool,String>(true)) && if length!=expected {invalid}
+            else {exists|s:String| #[trigger] digest.ensures((),s) &&
+                if s@==wanted@ {out==Ok(())} else {invalid}})}
+    }),
+{
+    if !absolute || roots==0 || !lexical()? || length!=expected {
+        return Err("Cargo archive original stream differs".to_string());
+    }
+    let hash=digest();
+    assert(digest.ensures((),hash));
+    if !equal_text(&hash,wanted) {return Err("Cargo archive original stream differs".to_string());}
+    Ok(())
+}
+
+pub fn complete_reports<E,F:FnOnce()->E>(rows:&[Option<bool>],count:usize,error:F) -> (out:Result<(),E>)
+    requires error.requires(()),
+    ensures if rows.len()==count && (forall|i:int| 0<=i<rows.len() ==> rows@[i]==Some(true)) {
+        out==Ok(())
+    } else {out.is_err() && error.ensures((),out->Err_0)},
+{
+    if !cargo::successful_proofs(rows,count) {return Err(error());}
+    Ok(())
+}
+
+pub fn source_coverage(used:usize,declared:usize) -> (out:Result<(),&'static str>)
+    ensures out==if used==declared {Ok(())} else {Err("Cargo candidate source missing from compiled target")},
+{
+    if used!=declared {return Err("Cargo candidate source missing from compiled target");}
+    Ok(())
+}
+
+pub fn original_stdout(digest:&str,size:u64,expected:&str,length:u64) -> (out:Result<(),&'static str>)
+    ensures out==if digest@==expected@ && size==length {Ok(())} else {Err("original Cargo stdout differs")},
+{
+    if !cargo::content_matches(digest,size,expected,length) {return Err("original Cargo stdout differs");}
+    Ok(())
+}
+
 pub fn compiler_inputs() -> (names:[&'static str;5])
     ensures names@==seq!["verus","rust_verify","z3","vstd.vir","libvstd.rlib"],
 { ["verus","rust_verify","z3","vstd.vir","libvstd.rlib"] }
@@ -899,7 +946,7 @@ impl Build {
         self.collect_output(package, contract, manifest, sources, true)
     }
 
-    // verus-boundary 19aeb0acba6efd4c183d8d5caf265f71c5a5f2169efb74d4d27ea8f17a0e2a3d Resolve canonical paths and bind native output and source files with verified target ambiguity rejection.
+    // verus-boundary cec9e250ae15eb1e65cbe28adbcf27cd5d8328ffef9ed60629798f64b57d278b Resolve canonical targets, compare file maps and bind native outputs with verified stdout identity and target uniqueness.
     fn collect_output(
         &self,
         package: &str,
@@ -944,11 +991,12 @@ impl Build {
             || Ok(file_identity(&self.tool)?.0 == process.executable_sha256),
         )?;
         let raw = bounded(&stdout)?;
-        if (crate::files::sha256(&raw), raw.len() as u64)
-            != (process.stdout.sha256.clone(), process.stdout.size)
-        {
-            return Err("original Cargo stdout differs".into());
-        }
+        original_stdout(
+            &crate::files::sha256(&raw),
+            raw.len() as u64,
+            &process.stdout.sha256,
+            process.stdout.size,
+        )?;
         let originals = collect_records(&raw, &receipt.inventory)?;
         let root_source = checked_path(&self.root, sources.first().ok_or("missing proof root")?)?
             .canonicalize()
@@ -1090,21 +1138,22 @@ fn lexical(path: &Path) -> Result<PathBuf, String> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Replay {
-    // verus-boundary 665cecc9a32527f3f5b959785575bb26035801d3efc0625f72868ea62845ae9a Load native archive files, compare maps and construct paths for verified root declaration and unique target checks.
+    // verus-boundary 8aaf21d1824fbee498c96b0fc92e8762422e05a1c88c219a4e746c0b3582a6e8 Decode archive records, normalize paths and enumerate source checksums under verified stream, root, source count and whole-proof rejection.
     pub fn validate(
         &self,
         check: impl FnOnce(&OutputContract, &[&str]) -> Result<Vec<Option<bool>>, String>,
     ) -> Result<BTreeMap<String, String>, String> {
         let process = &self.receipt.process;
         let cwd = Path::new(&process.cwd);
-        if !cwd.is_absolute()
-            || self.roots.is_empty()
-            || lexical(cwd)? != cwd
-            || self.stdout.len() as u64 != process.stdout.size
-            || crate::files::sha256(self.stdout.as_bytes()) != process.stdout.sha256
-        {
-            return Err("Cargo archive original stream differs".into());
-        }
+        archive_stream(
+            cwd.is_absolute(),
+            self.roots.len(),
+            || Ok(lexical(cwd)? == cwd),
+            self.stdout.len() as u64,
+            process.stdout.size,
+            || crate::files::sha256(self.stdout.as_bytes()),
+            &process.stdout.sha256,
+        )?;
         let workspace = &self.roots[0].original.workspace;
         let stdout = cwd.join(&process.stdout.path);
         let directory = stdout.parent().ok_or("missing Cargo output parent")?;
@@ -1213,14 +1262,14 @@ impl Replay {
                     }
                 }
             }
-            if used.len() != selected.sources.len() {
-                return Err("Cargo candidate source missing from compiled target".into());
-            }
+            source_coverage(used.len(), selected.sources.len())?;
         }
         let verified = check(&self.contract, &reports)?;
-        if !cargo::successful_proofs(&verified, reports.len()) {
-            return Err("Cargo archive lacks an entire-root proof".into());
-        }
+        complete_reports(
+            &verified,
+            reports.len(),
+            || "Cargo archive lacks an entire-root proof",
+        )?;
         Ok(self
             .roots
             .iter()

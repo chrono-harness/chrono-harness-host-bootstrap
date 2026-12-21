@@ -18,6 +18,27 @@ use crate::verified_bindings::{
 use vstd::prelude::*;
 
 verus! {
+pub fn tool_slot(unique:bool) -> (out:Result<(),String>)
+    ensures if unique {out==Ok(())} else {out.is_err() && out->Err_0@=="startup profiles must have separate tools"@},
+{
+    if !unique {return Err("startup profiles must have separate tools".to_string());}
+    Ok(())
+}
+
+pub fn stream_slot(unique:bool) -> (out:Result<(),&'static str>)
+    ensures out==if unique {Ok(())} else {Err("duplicate startup original stream")},
+{
+    if !unique {return Err("duplicate startup original stream");}
+    Ok(())
+}
+
+pub fn export_mode(mode:u32) -> (out:Result<(),&'static str>)
+    ensures out==if 0<mode<=511 {Ok(())} else {Err("startup file mode is invalid")},
+{
+    if !startup_mode(mode) {return Err("startup file mode is invalid");}
+    Ok(())
+}
+
 pub fn retained_status(result:Result<bool,String>,stream:bool) -> (out:Result<(),String>)
     ensures match result {
         Err(e)=>out==Err(e),Ok(true)=>out==Ok(()),
@@ -729,7 +750,7 @@ fn imported(original: &[u8], binding: &str) -> Result<Vec<u8>, String> {
 #[cfg(not(verus_keep_ghost))]
 impl Shared {
     /// 全部配置和目的地先预检；不选择工具链或建立缓存目录。
-    // verus-boundary 966b582183d751becf51fedc53f4d03c25cd9c2db395ec865ee93ea1710183f8 Decode profiles, check native paths and supply report and destination set insertions to profile_slots and declared_profiles.
+    // verus-boundary bcf2d05a03fe47df9b31aadcd43643f6eb13069de6faef18e7b53124b270692b Decode startup profiles, enumerate registration maps and supply destination insertions to verified report and tool slot checks.
     pub fn read(root: &Path, config: &str, native: &NativePlatform) -> Result<Self, String> {
         let raw = profile::read(root, config, b".chrono-harness/ci/")?;
         let registration: Registration = decode(&raw)?;
@@ -759,11 +780,7 @@ impl Shared {
                 parsed.install.len(),
                 || Ok(reports.insert(parsed.report_destination(root)?)),
                 &mut NativeSteps(|i: usize| {
-                    if destinations.insert(parsed.install[i].destination.clone()) {
-                        Ok(())
-                    } else {
-                        Err("startup profiles must have separate tools".to_string())
-                    }
+                    tool_slot(destinations.insert(parsed.install[i].destination.clone()))
                 }),
                 "startup profile must install declared tools".to_string(),
                 "startup profiles must have separate reports".to_string(),
@@ -852,7 +869,7 @@ impl Shared {
         producer_outcome(exit, || format!("startup producer {name} failed: {status}"))
     }
 
-    // verus-boundary 2c2f2b5a516bc5f3a44bb43eb107f5763f3a5997da37c320f2d4db70e5fa7210 Bind registered rows, native build process, staging writes and manifest effects to produce_profiles, build_enabled and publish_export.
+    // verus-boundary c4559274f68985605ac0c297bb6e7d6c263c5eaeb3872ac86982e134433f519e Stage reports, streams and binaries and publish native files under verified ordered profile builds, mode checks and publication decisions.
     pub fn produce(
         &self,
         root: &Path,
@@ -909,9 +926,7 @@ impl Shared {
                     .permissions()
                     .mode()
                     & 0o777;
-                if !policy::startup_mode(mode) {
-                    return Err("startup file mode is invalid".into());
-                }
+                export_mode(mode)?;
                 let path = format!("tools/{index}");
                 index += 1;
                 write_new(&staging.join(&path), &bytes)?;
@@ -983,7 +998,7 @@ impl Shared {
         Ok(())
     }
 
-    // verus-boundary 5286f8f7d63f3e48f00e185d9d482dda8461221ffff39d5ef4a3ad138f25ac2a Decode manifests and read, hash and claim native files under checked_manifest, manifest_admission, profile_binding and startup_tool.
+    // verus-boundary 3728b794271ae5e4d36b25195704dda8e9edfbdd0b3923d6e2bee94e622e684e Decode the manifest and read native bytes for verified profile binding, original stream uniqueness and tool checks.
     fn validate(
         &self,
         root: &Path,
@@ -1031,9 +1046,7 @@ impl Shared {
             let report = self.original(name, &original, &observed, &self.transfer)?;
             self.installations(name, &report, &entry.files)?;
             for descriptor in streams(&report) {
-                if !seen.insert(descriptor.path.clone()) {
-                    return Err("duplicate startup original stream".into());
-                }
+                stream_slot(seen.insert(descriptor.path.clone()))?;
             }
             for item in &entry.files {
                 let data = profile::read(&self.transfer, &item.path, b"tools/")?;

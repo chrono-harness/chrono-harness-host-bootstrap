@@ -2935,6 +2935,62 @@ fn component_diagnostics_keep_truncated_tokens_and_closure_error_precedence() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn admission_preserves_path_errors_and_rejects_partial_archives() {
+    use chrono_host_bootstrap::{cargo_proofs::*, original::*, shared::*};
+    assert_eq!(
+        archive_stream(
+            true,
+            1,
+            || Err("lexical".into()),
+            9,
+            8,
+            || panic!(),
+            "wanted"
+        ),
+        Err("lexical".into())
+    );
+    assert_eq!(
+        archive_stream(true, 1, || Ok(true), 9, 8, || panic!(), "wanted"),
+        Err("Cargo archive original stream differs".into())
+    );
+    assert_eq!(
+        archive_stream(true, 1, || Ok(true), 8, 8, || "wanted".into(), "wanted"),
+        Ok(())
+    );
+    assert!(original_stdout("a", 8, "b", 8).is_err());
+    assert!(source_coverage(1, 2).is_err());
+    for rows in [
+        vec![Some(true)],
+        vec![Some(true), None],
+        vec![Some(true), Some(false)],
+    ] {
+        assert_eq!(
+            complete_reports(&rows, 2, || "incomplete"),
+            Err("incomplete")
+        );
+    }
+    assert_eq!(
+        complete_reports(&[Some(true); 2], 2, || "incomplete"),
+        Ok(())
+    );
+    assert!(host_declaration(false).is_err());
+    assert_eq!(
+        host_entry("PATH", || panic!()),
+        Err("invalid original producer host variable: PATH".into())
+    );
+    assert_eq!(
+        host_entry("HOME", || Err("path".into())),
+        Err("path".into())
+    );
+    assert!(stream_slot(false).is_err());
+    assert!(tool_slot(false).is_err());
+    assert_eq!(export_mode(0o777), Ok(()));
+    assert!(export_mode(0).is_err());
+    assert!(export_mode(0o1000).is_err());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
