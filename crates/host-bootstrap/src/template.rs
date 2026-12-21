@@ -94,6 +94,77 @@ pub fn event_path<T,F:FnOnce()->Option<T>>(ci:bool,read:F) -> (out:Option<T>)
     if ci { read() } else { None }
 }
 
+pub fn storage_link_rows(enabled:bool) -> (out:Option<([bool;2],[(bool,bool);4])>)
+    ensures out.is_some() == enabled,
+        enabled ==> out.unwrap().0@ == seq![false,true]
+            && out.unwrap().1@ == seq![(false,false),(false,true),(true,false),(true,true)],
+{
+    if enabled { Some(([false,true],[(false,false),(false,true),(true,false),(true,true)])) }
+    else { None }
+}
+
+pub fn configure_path<C,P,F:FnOnce(C,P)->C>(command:C,path:Option<P>,set:F) -> (out:C)
+    requires forall|p:P| set.requires((command,p)),
+    ensures match path { None => out == command, Some(p) => set.ensures((command,p),out) },
+{
+    match path { Some(p) => set(command,p), None => command }
+}
+
+pub fn entry_failure<P,T,E,S:FnOnce(&P)->Option<P>,F:FnOnce(P,&'static str,u8)->T,X:FnOnce()->E>(
+    program:P, failure:Option<(bool,&'static str,u8)>, search:S, render:F, error:X,
+) -> (out:Result<T,E>)
+    requires search.requires((&program,)), error.requires(()),
+        forall|p:P,r:&'static str,c:u8| render.requires((p,r,c)),
+    ensures match failure {
+        None => out.is_err() && error.ensures((),out->Err_0),
+        Some((lookup,reason,code)) => out.is_ok() && (
+            ((!lookup || search.ensures((&program,),None)) && render.ensures((program,reason,code),out->Ok_0))
+            || (lookup && exists|p:P| #[trigger] search.ensures((&program,),Some(p))
+                && render.ensures((p,reason,code),out->Ok_0))
+        ),
+    },
+{
+    let Some((lookup,reason,code)) = failure else { return Err(error()); };
+    if lookup {
+        if let Some(path) = search(&program) {
+            assert(search.ensures((&program,),Some(path)));
+            return Ok(render(path,reason,code));
+        }
+    }
+    Ok(render(program,reason,code))
+}
+
+pub fn refresh_command<C,T,O,F:FnOnce(C,T)->O,D:FnOnce(C)->O>(cmd:C, filter:Option<T>, pipe:F, direct:D)
+    -> (out:O)
+    requires forall|f:T| pipe.requires((cmd,f)), direct.requires((cmd,)),
+    ensures match filter {
+        Some(f) => pipe.ensures((cmd,f),out),
+        None => direct.ensures((cmd,),out),
+    },
+{
+    match filter { Some(f) => pipe(cmd,f), None => direct(cmd) }
+}
+
+pub fn filter_names<T,F:FnOnce()->T,G:FnOnce()->T>(common:bool, grouped:F, separate:G) -> (out:T)
+    requires grouped.requires(()), separate.requires(()),
+    ensures if common { grouped.ensures((),out) } else { separate.ensures((),out) },
+{
+    if common { grouped() } else { separate() }
+}
+
+pub fn component_directory<T>(recipe:bool,stage:Option<T>,cwd:T) -> (out:T)
+    ensures out == if recipe && stage.is_some() { stage.unwrap() } else { cwd },
+{
+    if recipe { stage.unwrap_or(cwd) } else { cwd }
+}
+
+pub fn optional_step<T,E,F:FnOnce(T)->Result<u8,E>>(step:Option<T>, run:F) -> (out:Result<u8,E>)
+    requires forall|v:T| run.requires((v,)),
+    ensures match step { None => out == Ok(0u8), Some(v) => run.ensures((v,),out) },
+{
+    match step { None => Ok(0), Some(v) => run(v) }
+}
+
 pub fn origin_parts<'a>(url:Option<Option<(&'a str,&'a str)>>, scp:Option<(&'a str,&'a str)>)
     -> (out:Option<(&'a str,&'a str)>)
     ensures out == match url { Some(pair) => pair, None => scp },
@@ -1433,7 +1504,7 @@ pub fn run(template_repository: Option<&str>) -> Result<String, String> {
 /// Produce the finite POSIX dispatch table for a fresh checkout. The selector only
 /// matches an observed key. Unknown keys fail before a download or link update.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3046b1ccbd86047cf682fc20c6ab0c207670f67d6c3c7ec88020d6fef1ab00c6 Format the POSIX dispatch table from ci_manager, ci_mise_asset, ci_mise_digest, ci_storage and ci_link choices.
+// verus-boundary fad477e70c930339b77891925bcf65ae8f56f581549255b20408a87ced1de042 Render POSIX manager, platform and optional storage_link_rows cases.
 pub fn ci_install_table(check_storage_and_links: bool) -> String {
     use crate::verified_bindings::{
         ci_link, ci_manager, ci_mise_asset, ci_mise_digest, ci_storage,
@@ -1459,17 +1530,15 @@ pub fn ci_install_table(check_storage_and_links: bool) -> String {
             &format!("{asset}; digest={digest}"),
         );
     }
-    if check_storage_and_links {
-        for inside in [false, true] {
+    for (storage, links) in storage_link_rows(check_storage_and_links).into_iter() {
+        for inside in storage {
             row(format!("storage-{}", u8::from(inside)), ci_storage(inside));
         }
-        for symlink in [false, true] {
-            for same_target in [false, true] {
-                row(
-                    format!("link-{}{}", u8::from(symlink), u8::from(same_target)),
-                    ci_link(symlink, same_target),
-                );
-            }
+        for (symlink, same_target) in links {
+            row(
+                format!("link-{}{}", u8::from(symlink), u8::from(same_target)),
+                ci_link(symlink, same_target),
+            );
         }
     }
     table.push_str("        *) choice=unsupported ;;\n    esac\n}\n");
@@ -1505,42 +1574,42 @@ fn entry_message(line: u32, message: &str) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary cfd79ec6fc293da9f2da9eb96dee9286dbede1854a0104c65c68f4c0440c0833 Pass native spawn errors to lookup_failure, resolve the requested PATH diagnostic and encode the Unix status.
+// verus-boundary 229512c7a64ab6a1aad13f0f0e5bee5fdaf09507f3cf18badfbbeb1f94a1a25f Launch Command and supply lookup_failure, PATH search and shell rendering to entry_failure.
 fn entry_output(command: &mut Command, line: u32) -> Result<std::process::Output, String> {
     use std::os::unix::process::ExitStatusExt;
-    match command.output() {
-        Ok(output) => Ok(output),
-        Err(e) => {
-            let mut program = PathBuf::from(command.get_program());
-            let Some((search, reason, code)) = lookup_failure(
-                std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some(),
-                e.kind() == io::ErrorKind::NotFound,
-                e.kind() == io::ErrorKind::PermissionDenied,
-                cfg!(target_os = "macos"),
-                program.components().count() == 1,
-            ) else {
-                return Err(e.to_string());
-            };
-            if search {
-                if let Some(path) = std::env::var_os("PATH").and_then(|p| {
+    command.output().or_else(|e| {
+        let program = PathBuf::from(command.get_program());
+        let failure = lookup_failure(
+            std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some(),
+            e.kind() == io::ErrorKind::NotFound,
+            e.kind() == io::ErrorKind::PermissionDenied,
+            cfg!(target_os = "macos"),
+            program.components().count() == 1,
+        );
+        entry_failure(
+            program,
+            failure,
+            |name| {
+                std::env::var_os("PATH").and_then(|p| {
                     std::env::split_paths(&p)
-                        .map(|dir| dir.join(&program))
+                        .map(|dir| dir.join(name))
                         .find(|candidate| candidate.exists())
-                }) {
-                    program = path;
+                })
+            },
+            |program, reason, code| {
+                eprintln!(
+                    "{}",
+                    entry_message(line, &format!("{}: {reason}", program.display()))
+                );
+                std::process::Output {
+                    status: std::process::ExitStatus::from_raw(i32::from(code) << 8),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
                 }
-            }
-            eprintln!(
-                "{}",
-                entry_message(line, &format!("{}: {reason}", program.display()))
-            );
-            Ok(std::process::Output {
-                status: std::process::ExitStatus::from_raw(i32::from(code) << 8),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            })
-        }
-    }
+            },
+            || e.to_string(),
+        )
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1639,17 +1708,16 @@ fn path_has_program(name: &str) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5b4517f9ac41296df40c1d8fc6a18ccae5fd9d7f137a6cb611e0dcc984c0a77d Construct a native Command with the optional mise trust directory.
+// verus-boundary e101c06b6555e2a65f815e99d1e43f2be618657ec4fe38ea6c5fb0853a631dc2 Set the native trusted directory through configure_path.
 fn staged_command(name: &str, directory: Option<&Path>) -> Command {
-    let mut command = Command::new(name);
-    if let Some(directory) = directory {
-        command.env("MISE_TRUSTED_CONFIG_PATHS", directory);
-    }
-    command
+    configure_path(Command::new(name), directory, |mut command, path| {
+        command.env("MISE_TRUSTED_CONFIG_PATHS", path);
+        command
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 522a2bf1c45fe6b92f0f8feea492ba5daf2bb3f44ea2a43c1f8b7dbb880f958f Create the stage file, pipe and command arguments and join the awk worker for pipeline.
+// verus-boundary defbfdef51f84b1c8dd6ed8e4b59f3a4c6f44ca2c023455f912c5a113d3cc2b6 Supply filter_names and refresh_command with native awk, sed, pipe and worker operations.
 fn refresh_component_recipe(
     plan: &ComponentInstall,
     recipe: &Path,
@@ -1668,50 +1736,55 @@ fn refresh_component_recipe(
     sed.arg(std::ffi::OsString::from_vec(expression))
         .stdout(file)
         .stderr(Stdio::inherit());
-    let out = if let Some(filter) = &plan.filter {
-        let names = if filter.common_http_prefix {
-            format!("http:({})", filter.tools.join("|"))
-        } else {
-            let ids: Vec<_> = filter
-                .tools
-                .iter()
-                .map(|tool| format!("http:{tool}"))
-                .collect();
-            format!("({})", ids.join("|"))
-        };
-        let program = format!(
-            "\n        /^\\[tools\\./ {{ selected = ($0 ~ /^\\[tools\\.\"{names}\"(\\]|\\.)/) }}\n        selected {{ print }}\n    "
-        );
-        let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
-        // Both stages run concurrently. The original pipeline reports the last
-        // stage's status, also when awk prints an error and closes its writer.
-        std::thread::scope(|scope| {
-            let awk = scope.spawn(move || {
-                entry_output(
-                    Command::new("awk")
-                        .arg(program)
-                        .arg(recipe)
-                        .stdin(Stdio::inherit())
-                        .stdout(writer)
-                        .stderr(Stdio::inherit()),
-                    filter_error_line(
-                        cfg!(target_os = "macos"),
-                        filter.awk_line,
-                        filter.awk_end_line,
-                    ),
-                )
-            });
-            let result = entry_output(sed.stdin(reader), plan.lines.refresh);
-            drop(sed);
-            let worker = awk
-                .join()
-                .map_err(|_| "awk worker did not finish".to_string())
-                .and_then(|r| r);
-            pipeline(result, worker)
-        })?
-    } else {
-        entry_output(sed.arg(recipe).stdin(Stdio::inherit()), plan.lines.refresh)?
-    };
+    let out = refresh_command(
+        sed,
+        plan.filter.as_ref(),
+        |mut sed, filter| {
+            let names = filter_names(
+                filter.common_http_prefix,
+                || format!("http:({})", filter.tools.join("|")),
+                || {
+                    let ids: Vec<_> = filter
+                        .tools
+                        .iter()
+                        .map(|tool| format!("http:{tool}"))
+                        .collect();
+                    format!("({})", ids.join("|"))
+                },
+            );
+            let program = format!(
+                "\n        /^\\[tools\\./ {{ selected = ($0 ~ /^\\[tools\\.\"{names}\"(\\]|\\.)/) }}\n        selected {{ print }}\n    "
+            );
+            let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
+            // Both stages run concurrently. The original pipeline reports the last
+            // stage's status, also when awk prints an error and closes its writer.
+            std::thread::scope(|scope| {
+                let awk = scope.spawn(move || {
+                    entry_output(
+                        Command::new("awk")
+                            .arg(program)
+                            .arg(recipe)
+                            .stdin(Stdio::inherit())
+                            .stdout(writer)
+                            .stderr(Stdio::inherit()),
+                        filter_error_line(
+                            cfg!(target_os = "macos"),
+                            filter.awk_line,
+                            filter.awk_end_line,
+                        ),
+                    )
+                });
+                let result = entry_output(sed.stdin(reader), plan.lines.refresh);
+                drop(sed);
+                let worker = awk
+                    .join()
+                    .map_err(|_| "awk worker did not finish".to_string())
+                    .and_then(|r| r);
+                pipeline(result, worker)
+            })
+        },
+        |mut sed| entry_output(sed.arg(recipe).stdin(Stdio::inherit()), plan.lines.refresh),
+    )?;
     Ok(crate::verified_bindings::native_policy::shell_exit(
         out.status.code(),
         out.status.signal(),
@@ -1806,7 +1879,7 @@ struct ComponentLines {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4c9fb478a3d1e67e4f13989ae6620c316d8700fc1f331dae8b1cb459751f5bbe Decode the recipe, map native path components and file identities to validate_plan and same_directory, and supply Homebrew and link actions to prepare_links and on_success.
+// verus-boundary 319b697aad2573d540e513adf28df9e27a720c34a3b3019663bbe6b18502cafd Decode the plan and read working directories for component_directory, optional_step and prepare_links.
 pub fn ci_install_component(request: &Path, args: &[std::ffi::OsString]) -> Result<u8, String> {
     let bytes = fs::read(request).map_err(|error| error.to_string())?;
     let plan: ComponentInstall =
@@ -1824,9 +1897,9 @@ pub fn ci_install_component(request: &Path, args: &[std::ffi::OsString]) -> Resu
     let tools: Vec<std::ffi::OsString> = plan.tools.iter().map(Into::into).collect();
     let requested = use_component_arguments(plan.accept_tool_arguments, args.len()).then_some(args);
     for declaration in &plan.tools {
-        if let Some((name, _)) = declaration.split_once('=') {
-            diagnostic_line(plan.fixed_lines.contains_key(name), name)?;
-        }
+        when_present(declaration.split_once('='), |(name, _)| {
+            diagnostic_line(plan.fixed_lines.contains_key(name), name)
+        })?;
     }
     let cwd = std::env::var_os("PWD")
         .filter(|p| {
@@ -1844,12 +1917,8 @@ pub fn ci_install_component(request: &Path, args: &[std::ffi::OsString]) -> Resu
         None,
         Some(&plan),
         |manager, stage, hosted, cleanup_line| {
-            let directory = if plan.recipe.is_some() {
-                stage.unwrap_or(&cwd)
-            } else {
-                &cwd
-            };
-            let prepared = if let Some(line) = plan.coreutils_line {
+            let directory = component_directory(plan.recipe.is_some(), stage, cwd.as_path());
+            let prepared = optional_step(plan.coreutils_line, |line| {
                 let mac =
                     std::env::var_os("RUNNER_OS").as_deref() == Some(std::ffi::OsStr::new("macOS"));
                 let unit = std::env::var_os("GITHUB_JOB").as_deref()
@@ -1868,9 +1937,7 @@ pub fn ci_install_component(request: &Path, args: &[std::ffi::OsString]) -> Resu
                         )
                     },
                 )
-            } else {
-                Ok(0)
-            };
+            });
             on_success(prepared, || {
                 link_tools_at(
                     manager,

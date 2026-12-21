@@ -1529,6 +1529,75 @@ fn template_direct_and_platform_workflows_do_not_fall_through() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn template_lookup_returns_native_errors_or_the_original_shell_status() {
+    use chrono_host_bootstrap::template::*;
+    assert_eq!(
+        entry_failure::<_, u8, _, _, _, _>("cmd", None, |_| panic!(), |_, _, _| panic!(), || "io"),
+        Err("io")
+    );
+    assert_eq!(
+        entry_failure(
+            "cmd",
+            lookup_failure(true, false, true, true, true),
+            |p| {
+                assert_eq!(*p, "cmd");
+                Some("/cmd")
+            },
+            |p, r, c| (p, r, c),
+            || "io"
+        ),
+        Ok(("/cmd", "Permission denied", 1))
+    );
+    assert_eq!(
+        entry_failure(
+            "cmd",
+            lookup_failure(true, false, true, true, true),
+            |_| None,
+            |p, r, c| (p, r, c),
+            || "io"
+        ),
+        Ok(("cmd", "Permission denied", 1))
+    );
+    assert_eq!(
+        entry_failure(
+            "cmd",
+            lookup_failure(true, true, false, false, true),
+            |_| panic!(),
+            |p, r, c| (p, r, c),
+            || "io"
+        ),
+        Ok(("cmd", "not found", 127))
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn template_optional_recipe_and_component_inputs_preserve_failure() {
+    use chrono_host_bootstrap::template::*;
+    assert!(storage_link_rows(false).is_none());
+    assert_eq!(storage_link_rows(true).unwrap().1[2], (true, false));
+    assert_eq!(configure_path(2, None::<u8>, |_, _| panic!()), 2);
+    assert_eq!(configure_path(2, Some(3), |a, b| a + b), 5);
+    assert_eq!(filter_names(false, || panic!(), || "each"), "each");
+    assert_eq!(refresh_command(1, None::<u8>, |_, _| panic!(), |c| c), 1);
+    assert_eq!(
+        refresh_command(
+            1,
+            Some(2),
+            |c, f| pipeline(Ok(c), Err::<u8, _>(f)),
+            |_| panic!()
+        ),
+        Err(2)
+    );
+    assert_eq!(component_directory(false, Some(7), 3), 3);
+    assert_eq!(component_directory(true, None, 3), 3);
+    assert_eq!(component_directory(true, Some(7), 3), 7);
+    assert_eq!(optional_step::<_, u8, _>(None::<u8>, |_| panic!()), Ok(0));
+    assert_eq!(optional_step(Some(31), |line| Err(line)), Err(31));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
