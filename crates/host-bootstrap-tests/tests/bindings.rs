@@ -1026,6 +1026,113 @@ fn sdk_assignments_keep_order_and_probe_errors() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn hosted_failures_retain_shell_context_and_status() {
+    use policy::hosted_setup::*;
+    assert_eq!(
+        diagnostic_site(Site::Check(3), true),
+        (".chrono-harness/check-installation.sh", "line ", 3)
+    );
+    assert_eq!(
+        diagnostic_site(Site::Bootstrap(6), false),
+        (".chrono-harness/ci/bootstrap.sh", "", 6)
+    );
+    assert_eq!(shell_reason(true), (1, "unbound variable", ""));
+    assert_eq!(
+        shell_reason(false),
+        (2, "parameter not set", "cannot create ")
+    );
+    assert_eq!(
+        launch_reason(true, false, true),
+        (127, Some("command not found"))
+    );
+    assert_eq!(
+        launch_reason(false, true, false),
+        (126, Some("Permission denied"))
+    );
+    assert_eq!(launch_reason(false, false, true), (1, None));
+    assert_eq!(
+        capture_result(Err::<(), _>(7), "", |_| panic!(), |e| e),
+        ("", 7)
+    );
+    assert_eq!(
+        capture_result(Ok::<_, ()>(("out", 8)), "", |v| v, |_| panic!()),
+        ("out", 8)
+    );
+    assert_eq!(required_path(Some(("", true)), true, || 2), Err(2));
+    assert_eq!(required_path(Some(("", true)), false, || panic!()), Ok(""));
+    assert_eq!(required_path::<u8, _>(None, false, || 1), Err(1));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn staged_manager_and_occupied_links_do_not_trigger_download_or_replacement() {
+    use policy::hosted_setup::*;
+    assert_eq!(
+        install_argument(7, "mise", &Install::Staged, |_, _| panic!()),
+        7
+    );
+    assert_eq!(install_argument(7, 2, &Install::Download, |n, m| n + m), 9);
+    assert_eq!(locate_tool(b"mise", || 1, || panic!()), Ok(1));
+    assert_eq!(
+        locate_tool(b"other", || panic!(), || Err::<u8, _>(21)),
+        Err(21)
+    );
+    assert_eq!(
+        link_result(bind_link(|| Ok(1), || false, |_| panic!()), || 1),
+        Err(1)
+    );
+    assert_eq!(
+        link_result(bind_link(|| Ok(1), || true, |_| Err(12)), || panic!()),
+        Err(12)
+    );
+    assert_eq!(selection_error(Some(71), || panic!()), 71);
+    assert_eq!(selection_error(None, || 1), 1);
+    assert_eq!(check_output(1, false, |_| panic!()), 1);
+    assert_eq!(check_output(1, true, |n| n + 1), 2);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn hosted_checksum_dispatch_retains_failure_and_delegation_skips_platform_lookup() {
+    use policy::hosted_setup::*;
+    assert_eq!(
+        platform_setting::<u8, _>("linux-x64", true, |_| panic!()),
+        Ok(None)
+    );
+    assert_eq!(
+        platform_setting("linux-x64", false, |key| Ok(key)),
+        Ok(Some("linux-x86_64"))
+    );
+    assert_eq!(
+        platform_setting::<u8, _>("macos-arm64", false, |_| Err(8)),
+        Err(8)
+    );
+    let unexpected = |_: u8| -> Result<(), u8> { panic!() };
+    assert_eq!(
+        perform_step(
+            19,
+            Setup::Checksum,
+            unexpected,
+            unexpected,
+            unexpected,
+            unexpected,
+            unexpected,
+            Err,
+            unexpected,
+            unexpected,
+            unexpected,
+            unexpected,
+            unexpected,
+            unexpected,
+            unexpected,
+            unexpected
+        ),
+        Err(19)
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
