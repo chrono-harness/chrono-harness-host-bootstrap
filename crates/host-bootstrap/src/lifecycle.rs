@@ -650,7 +650,7 @@ struct Upgrade {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4102f8508d3522f9495eb9deea9ad8d98cad26c495c24cd51094addf0790289d Read configuration and Git observations, supply owner and filesystem operations to verified reuse, transaction and completion decisions, and decode the selected stage payload.
+// verus-boundary a874e3c7facf34b70890a5e1eaafcb9bade4e803b28f5dd9b616214cd566b859 Read configuration and Git observations, supply owner and filesystem operations to verified reuse, transaction and completion decisions, and decode the selected stage payload.
 pub fn upgrade(
     root: &Path,
     config: &str,
@@ -724,7 +724,7 @@ pub fn upgrade(
             )
         },
     );
-    upgrade_unless_current(reuse, || {
+    upgrade_unless_current(reuse.map_err(BuildFailure::from), || {
         let qualification = owner::qualified_selected_original(
             root,
             environment,
