@@ -6,6 +6,62 @@ use crate::verified_bindings::artifact_identity;
 use vstd::prelude::*;
 
 verus! {
+#[cfg_attr(not(verus_keep_ghost),derive(Deserialize))]
+#[cfg_attr(not(verus_keep_ghost),serde(tag = "operation",rename_all = "kebab-case",deny_unknown_fields))]
+enum Query<P,R,S,D> {
+    Checkout {profile:String},
+    Retained {profile:String,platform:P,revision:Option<R>,source:S,report:String,directory:D},
+    Streams {report:String},
+    Source {},
+    Platform {},
+}
+
+fn dispatch<P,R,S,D,T,C,H,L,O,N>(q:Query<P,R,S,D>,checkout:C,retained:H,streams:L,source:O,platform:N)
+    -> (out:T)
+    where C:FnOnce(String)->T,H:FnOnce(String,P,Option<R>,S,String,D)->T,
+        L:FnOnce(String)->T,O:FnOnce()->T,N:FnOnce()->T,
+    requires forall|path:String| checkout.requires((path,)),
+        forall|p:String,n:P,r:Option<R>,s:S,t:String,d:D| retained.requires((p,n,r,s,t,d)),
+        forall|report:String| streams.requires((report,)),source.requires(()),platform.requires(()),
+    ensures match q {
+        Query::Checkout{profile}=>checkout.ensures((profile,),out),
+        Query::Retained{profile,platform:native,revision,source:observed,report,directory}=>
+            retained.ensures((profile,native,revision,observed,report,directory),out),
+        Query::Streams{report}=>streams.ensures((report,),out),
+        Query::Source{}=>source.ensures((),out),
+        Query::Platform{}=>platform.ensures((),out),
+    },
+{
+    match q {
+        Query::Checkout{profile}=>checkout(profile),
+        Query::Retained{profile,platform,revision,source,report,directory}=>
+            retained(profile,platform,revision,source,report,directory),
+        Query::Streams{report}=>streams(report),
+        Query::Source{}=>source(),
+        Query::Platform{}=>platform(),
+    }
+}
+
+pub fn checkout_report<'a,T,R,V>(path:Option<&'a str>,read:R,validate:V)
+    -> (out:Result<(Vec<u8>,T),String>)
+    where R:FnOnce(&'a str)->Result<Vec<u8>,String>,V:FnOnce(&[u8])->Result<T,String>,
+    requires forall|p:&'a str| read.requires((p,)),forall|b:&[u8]| validate.requires((b,)),
+    ensures match path {
+        None=>out.is_err() && out->Err_0@=="missing bootstrap report path"@,
+        Some(p)=> (out.is_err() && read.ensures((p,),Err::<Vec<u8>,String>(out->Err_0)))
+            || exists|raw:Vec<u8>,b:&[u8]| read.ensures((p,),Ok::<Vec<u8>,String>(raw)) && b@==raw@
+                && match out {
+                    Ok((bytes,value))=>bytes@==raw@ && validate.ensures((b,),Ok::<T,String>(value)),
+                    Err(e)=>validate.ensures((b,),Err::<T,String>(e)),
+                },
+    },
+{
+    let p=match path {Some(p)=>p,None=>return Err("missing bootstrap report path".to_string())};
+    let raw=read(p)?;
+    let report=validate(raw.as_slice())?;
+    Ok((raw,report))
+}
+
 /// An externally requested revision requires both observed Git identities.
 pub fn revision_matches(commit: Option<&str>, tree: Option<&str>, requested_commit: &str,
     requested_tree: &str) -> (matched: bool)
@@ -82,28 +138,6 @@ struct Revision {
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-#[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
-enum Query {
-    Checkout {
-        profile: String,
-    },
-    Retained {
-        profile: String,
-        platform: NativePlatform,
-        revision: Option<Revision>,
-        source: SourceObservation,
-        report: String,
-        directory: PathBuf,
-    },
-    Streams {
-        report: String,
-    },
-    Source {},
-    Platform {},
-}
-
-#[cfg(not(verus_keep_ghost))]
 // verus-boundary 3b59507c7bd47af4eef62361a393a31f853bdef8e5862839281356799ff8313a Serialize stdout and stderr descriptors in producer operation order.
 fn streams(report: &Report) -> Vec<Value> {
     report
@@ -124,39 +158,31 @@ fn summary(producer: &Producer, report: &Report) -> Value {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a5dab17b0ce225c729bf77f1e42dbc79b913f496f0b6401798f0f469ee565bd3 Decode the JSON query, provide Git, checkout and filesystem readers to retained_producer and retained_report and serialize the selected producer response.
+// verus-boundary 52076a4c0ed45995133db409578c73930a873f3e0179cc79b1bd7392e7fb44b3 Decode the JSON query and supply native Git and filesystem readers, validation and JSON serialization to dispatch, checkout_report and retained report policies.
 pub fn read(root: &Path, environment: &Environment, input: impl Read) -> Result<Value, String> {
-    let query: Query = serde_json::from_reader(input).map_err(|e| e.to_string())?;
-    match query {
-        Query::Checkout { profile: path } => {
+    let query: Query<NativePlatform, Revision, SourceObservation, PathBuf> =
+        serde_json::from_reader(input).map_err(|e| e.to_string())?;
+    dispatch(
+        query,
+        |path| {
             let native = native_platform()?;
             let source = source::observe(root, environment);
             let producer = Producer::read(&path, &native, &|path| profile::read(root, path, b""))?;
-            let raw = profile::read(
-                root,
-                producer
-                    .profile
-                    .report_path
-                    .as_deref()
-                    .ok_or("missing bootstrap report path")?,
-                b".chrono-harness/state/",
+            let (raw, report) = checkout_report(
+                producer.profile.report_path.as_deref(),
+                |path| profile::read(root, path, b".chrono-harness/state/"),
+                |raw| {
+                    producer.validate(raw, &source, &|path| {
+                        profile::read(root, path, b".chrono-harness/state/")
+                    })
+                },
             )?;
-            let report = producer.validate(&raw, &source, &|path| {
-                profile::read(root, path, b".chrono-harness/state/")
-            })?;
             Ok(
                 json!({"source":source,"platform":native,"report":std::str::from_utf8(&raw).map_err(|e|e.to_string())?,
                 "summary":summary(&producer,&report)}),
             )
-        }
-        Query::Retained {
-            profile: path,
-            platform,
-            revision,
-            source,
-            report,
-            directory,
-        } => {
+        },
+        |path, platform, revision, source, report, directory| {
             let producer = retained_producer(
                 source.commit.as_deref(),
                 source.tree.as_deref(),
@@ -176,9 +202,9 @@ pub fn read(root: &Path, environment: &Environment, input: impl Read) -> Result<
                 })
             })?;
             Ok(summary(&producer, &report))
-        }
-        Query::Streams { report } => Ok(json!(streams(&crate::codec::decode(report.as_bytes())?))),
-        Query::Source {} => Ok(json!(source::observe(root, environment))),
-        Query::Platform {} => Ok(json!(native_platform()?)),
-    }
+        },
+        |report| Ok(json!(streams(&crate::codec::decode(report.as_bytes())?))),
+        || Ok(json!(source::observe(root, environment))),
+        || Ok(json!(native_platform()?)),
+    )
 }

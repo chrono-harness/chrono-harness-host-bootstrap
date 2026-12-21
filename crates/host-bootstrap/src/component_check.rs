@@ -101,7 +101,7 @@ pub fn link_observation<E,F:FnOnce(E)>(read:Result<Vec<u8>,E>,report:F) -> (out:
     match read { Ok(bytes) => bytes, Err(e) => { report(e); Vec::new() } }
 }
 
-pub fn component_entry<F:FnOnce(bool)->u8>(command:&[u8],run:F) -> (out:Option<u8>)
+pub fn component_entry<T,F:FnOnce(bool)->T>(command:&[u8],run:F) -> (out:Option<T>)
     requires run.requires((true,)),run.requires((false,)),
     ensures if command@ == b"component-check-v1"@ {
         out.is_some() && run.ensures((false,),out.unwrap())

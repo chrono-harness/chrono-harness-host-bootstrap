@@ -7,6 +7,21 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn offline<T,E,L,U,R>(first:Option<T>,extra:bool,legacy:L,usage:U,report:R) -> (exit:u8)
+    where L:FnOnce(T)->Result<u8,E>,U:FnOnce(),R:FnOnce(E),
+    requires forall|t:T| legacy.requires((t,)),usage.requires(()),forall|e:E| report.requires((e,)),
+    ensures if extra || first.is_none() {exit==2 && usage.ensures((),())}
+        else {legacy.ensures((first.unwrap(),),Ok::<u8,E>(exit))
+            || (exit==1 && exists|e:E| #[trigger] legacy.ensures((first.unwrap(),),Err::<u8,E>(e))
+                && report.ensures((e,),()))},
+{
+    let seconds=match retention_argument(first,extra) {
+        Some(arg)=>arg,
+        None=>{usage();return 2;},
+    };
+    maintenance_exit(legacy(seconds),report)
+}
+
 pub fn maintenance_exit<E,F:FnOnce(E)>(result:Result<u8,E>,report:F) -> (exit:u8)
     requires forall|error:E| report.requires((error,)),
     ensures match result { Ok(code)=>exit==code, Err(e)=>exit==1 && report.ensures((e,),()) },
@@ -28,20 +43,27 @@ use std::ffi::OsStr;
 use std::process::ExitCode;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a7670d1f173b3c857ecbaf46218a0f068dde42334b155c8b34f47f628898bb13 Bind native argv, working directory and stderr to retention_argument, legacy_cli and maintenance_exit.
+// verus-boundary 3466c7c3e49e41f448e95b14e77cc0044f798046771b3b2ab0943b8389cca78e Read OS arguments, canonicalize the working directory, invoke legacy_cli and write diagnostics under offline.
 fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
-    let Some(seconds) = retention_argument(arguments.next(), arguments.next().is_some()) else {
-        eprintln!("usage: native-check.py [-h] seconds");
-        eprintln!("native-check.py: error: the following arguments are required: seconds");
-        return ExitCode::from(2);
-    };
-    let result = std::env::current_dir()
-        .and_then(|directory| directory.canonicalize())
-        .and_then(|root| {
-            chrono_host_bootstrap::native_scratch::legacy_cli(&root, &seconds, OsStr::new("git"))
-        });
-    ExitCode::from(maintenance_exit(result, |error| {
-        eprintln!("native scratch: {error}")
-    }))
+    ExitCode::from(offline(
+        arguments.next(),
+        arguments.next().is_some(),
+        |seconds| {
+            std::env::current_dir()
+                .and_then(|directory| directory.canonicalize())
+                .and_then(|root| {
+                    chrono_host_bootstrap::native_scratch::legacy_cli(
+                        &root,
+                        &seconds,
+                        OsStr::new("git"),
+                    )
+                })
+        },
+        || {
+            eprintln!("usage: native-check.py [-h] seconds");
+            eprintln!("native-check.py: error: the following arguments are required: seconds");
+        },
+        |error| eprintln!("native scratch: {error}"),
+    ))
 }

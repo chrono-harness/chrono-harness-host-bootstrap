@@ -18,6 +18,47 @@ use serde::Serialize;
 use std::{fs, io, os::unix::process::ExitStatusExt, path::Path};
 
 verus! {
+pub fn archive_record<'a>(record:Option<(&'a str,&'a str)>,url:&[u8])
+    -> (out:Result<(&'a str,&'a str),&'static str>)
+    ensures match record {
+        None=>out==Err("archive checksum requires one SHA256 and path record"),
+        Some((hash,path))=>if vstd::utf8::encode_utf8(hash@).len()==64
+            && (forall|i:int| 0<=i<64 ==> hash_byte(vstd::utf8::encode_utf8(hash@)[i]))
+            && b"https://"@.len()<=url.len()
+            && (forall|i:int| 0<=i<b"https://"@.len() ==> url@[i]==b"https://"@[i]) {
+                out==Ok((hash,path))
+            } else {out==Err("invalid archive checksum or HTTPS URL")},
+    },
+{
+    let pair=match record {
+        None=>return Err("archive checksum requires one SHA256 and path record"),
+        Some(pair)=>pair,
+    };
+    if !valid_declaration(pair.0.as_bytes(),url,b"https://") {
+        return Err("invalid archive checksum or HTTPS URL");
+    }
+    Ok(pair)
+}
+
+pub fn observe_archive<T,E,F:FnOnce()->Result<T,E>>(metadata:Result<(),(bool,E)>,read:F)
+    -> (out:Result<Option<T>,E>)
+    requires read.requires(()),
+    ensures match metadata {
+        Err((absent,e))=>if absent {out==Ok(None)} else {out==Err(e)},
+        Ok(())=>match out {
+            Ok(Some(value))=>read.ensures((),Ok::<T,E>(value)),
+            Ok(None)=>false,
+            Err(e)=>read.ensures((),Err::<T,E>(e)),
+        },
+    },
+{
+    match metadata {
+        Err((true,_))=>Ok(None),
+        Err((false,e))=>Err(e),
+        Ok(())=>Ok(Some(read()?)),
+    }
+}
+
 
 pub fn obtain<T,E,F:FnOnce()->Result<T,E>,G:FnOnce()->Result<T,E>>(cached:Result<bool,E>,reuse:F,fetch:G)
     -> (out:Result<T,E>)
@@ -102,7 +143,7 @@ pub struct Archive {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9c4d614e939fc45bb339b27ee6ec4536eba840ae04a0c42d86cd2c757876e543 Supply local cache metadata, the HTTPS command, Unix status, file digest and atomic persistence to obtain and publish_archive.
+// verus-boundary 01987c0517b64d562a480d165289e5961815486827dc78d57dc1d3bb52c83bd1 Decode the checksum line, observe filesystem and command results and supply digest and persistence operations to archive_record, observe_archive, obtain and publish_archive.
 pub fn prepare(
     root: &Path,
     checksum: &str,
@@ -113,21 +154,18 @@ pub fn prepare(
 ) -> Result<Archive, BuildFailure> {
     let declaration = profile::read(root, checksum, b".chrono-harness/ci/")?;
     let text = std::str::from_utf8(&declaration).map_err(|error| error.to_string())?;
-    let (expected, archive) = text
-        .strip_suffix('\n')
-        .unwrap_or(text)
-        .split_once("  ")
-        .ok_or("archive checksum requires one SHA256 and path record")?;
-    if !valid_declaration(expected.as_bytes(), url.as_bytes(), b"https://") {
-        return Err("invalid archive checksum or HTTPS URL".into());
-    }
+    let (expected, archive) = archive_record(
+        text.strip_suffix('\n').unwrap_or(text).split_once("  "),
+        url.as_bytes(),
+    )?;
     let destination = profile::path(root, archive, b".chrono-harness/cache/")?;
     let header_path = profile::path(root, headers, b".chrono-harness/state/")?;
-    let existing = match fs::symlink_metadata(&destination) {
-        Ok(_) => file_identity(&destination).map(|(digest, _)| Some(digest)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
-    };
+    let existing = observe_archive(
+        fs::symlink_metadata(&destination)
+            .map(|_| ())
+            .map_err(|e| (e.kind() == io::ErrorKind::NotFound, e.to_string())),
+        || file_identity(&destination).map(|(digest, _)| digest),
+    );
     let observed = existing
         .as_ref()
         .map(|digest| digest.as_deref().map(str::as_bytes));

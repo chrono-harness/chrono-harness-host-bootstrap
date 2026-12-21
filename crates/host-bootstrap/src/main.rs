@@ -5,7 +5,265 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::{component_check, verified_cargo};
+#[cfg(not(verus_keep_ghost))]
+use chrono_host_bootstrap::{verified_bindings::component_check, verified_cargo};
+use vstd::slice::slice_subrange;
+
 verus! {
+pub fn scratch<'a,T,E,R,L,M,U>(args:&'a [T],action:&str,run:R,legacy:L,maintain:M,usage:U)
+    -> (out:Result<u8,E>)
+    where R:FnOnce(&'a T,&'a [T])->Result<u8,E>,L:FnOnce(&'a T)->Result<u8,E>,
+        M:FnOnce(&'a T)->Result<u8,E>,U:FnOnce()->E,
+    requires forall|t:&'a T,s:&'a [T]| run.requires((t,s)),
+        forall|t:&'a T| legacy.requires((t,)),forall|t:&'a T| maintain.requires((t,)),usage.requires(()),
+    ensures if args.len()>=3 && action@=="run"@ {
+        exists|s:&[T]| #[trigger] run.ensures((&args@[2],s),out) && s@==args@.skip(3)
+    } else if args.len()==3 && action@=="maintain-legacy"@ {legacy.ensures((&args@[2],),out)}
+    else if args.len()==3 && action@=="maintain"@ {maintain.ensures((&args@[2],),out)}
+    else {out.is_err() && usage.ensures((),out->Err_0)},
+{
+    if args.len()>=3 && action=="run" {
+        return run(&args[2],slice_subrange(args,3,args.len()));
+    }
+    if args.len()==3 && action=="maintain-legacy" {return legacy(&args[2]);}
+    if args.len()==3 && action=="maintain" {return maintain(&args[2]);}
+    Err(usage())
+}
+
+pub fn cli_exit<E,R:FnOnce(E)>(result:Result<u8,E>,failure:u8,report:R) -> (status:u8)
+    requires forall|e:E| report.requires((e,)),
+    ensures match result {Ok(c)=>status==c,Err(e)=>status==failure && report.ensures((e,),())},
+{
+    match result {Ok(c)=>c,Err(e)=>{report(e);failure}}
+}
+
+/// A dangling flag has no value. The first complete pair wins.
+pub fn flag_root(args:&[&str]) -> (root:Option<usize>)
+    ensures match root {
+        Some(i)=>0<i<args.len() && args@[i-1]@=="--host-root"@
+            && forall|j:int| 0<=j<i-1 ==> args@[j]@!="--host-root"@,
+        None=> forall|j:int| 0<=j && j+1<args.len() ==> args@[j]@!="--host-root"@,
+    },
+{
+    let mut i=1usize;
+    while i<args.len()
+        invariant i>=1,forall|j:int| 0<=j<i-1 ==> args@[j]@!="--host-root"@,
+        decreases args.len()-i,
+    {
+        if args[i-1]=="--host-root" {return Some(i);}
+        i+=1;
+    }
+    None
+}
+
+pub fn logging_target<'a>(args:&[&'a str]) -> (out:(Option<usize>,&'a str))
+    ensures out.0.is_some() ==> out.0.unwrap()<args.len(),
+        ({
+            let n=args.len();
+            let first=if n>0 {args@[0]} else {""};
+            if n==3 && args@[2]@=="produce"@ {out==(Some(0usize),args@[2])}
+            else if n==4 && (args@[2]@=="install"@ || args@[2]@=="verify"@) {out==(Some(0usize),args@[2])}
+            else if n==3 && (first@=="construct-owner-stage"@ || first@=="compile"@) {out==(Some(1usize),first)}
+            else if n==2 {out==(Some(0usize),"bootstrap")}
+            else {out.1==first && match out.0 {
+                Some(i)=>0<i<n && args@[i-1]@=="--host-root"@
+                    && forall|j:int| 0<=j<i-1 ==> args@[j]@!="--host-root"@,
+                None=> forall|j:int| 0<=j && j+1<n ==> args@[j]@!="--host-root"@,
+            }}
+        }),
+{
+    let first=if args.len()>0 {args[0]} else {""};
+    let third=if args.len()>2 {args[2]} else {""};
+    match log_host(args.len(),first,third) {
+        Some((i,op))=>(Some(i),op),
+        None=>(flag_root(args),first),
+    }
+}
+
+/// Keep OS values opaque except where the protocol requires text.
+pub enum Entry<'a,T> {
+    Component(bool,&'a T,&'a T,&'a T,&'a [T]),
+    Development(&'a T,&'a T,&'a T,Option<&'a T>),
+    Scratch, Delegate(&'a T), Setup(&'a T), Installation(&'a T),
+    Batch(&'a T,&'a [T]), ComponentTools(&'a T,&'a [T]), Tools(&'a [T]), Link(&'a T,&'a [T]),
+    Table(bool), Template(Option<&'a str>), Original, Usage(&'static str), Logged,
+}
+
+pub const DEV_USAGE:&str="usage: development-check ENTRY TARGET_REF RUNNER [BASE]";
+pub const TABLE_USAGE:&str="expected manager or manager-storage-links";
+pub const TEMPLATE_USAGE:&str="usage: prepare-template [--template-repository OWNER/REPO]";
+pub const ORIGINAL_USAGE:&str="E_BOOTSTRAP_ORIGINAL: original-report-v1 reads its query from stdin";
+
+pub fn entry<'a,T>(a:&'a [T],name:&str,second:&str,third:Option<&'a str>) -> (r:Entry<'a,T>)
+    ensures ({
+        let n=a.len();
+        if n>=4 && (vstd::utf8::encode_utf8(name@)==b"component-check-v1"@ || vstd::utf8::encode_utf8(name@)==b"component-check-inner-v1"@) {
+            match r { Entry::Component(inner,e,b,p,s)=> inner==(vstd::utf8::encode_utf8(name@)!=b"component-check-v1"@)
+                && (*e,*b,*p)==(a@[1],a@[2],a@[3]) && s@==a@.skip(4), _=>false }
+        } else if n>=4 && name@=="development-check"@ {
+            if n>5 { r==Entry::<T>::Usage(DEV_USAGE) }
+            else {r==Entry::Development(&a@[1],&a@[2],&a@[3],if n==5 {Some(&a@[4])} else {None})}
+        } else if n>0 && name@=="native-scratch"@ { r is Scratch }
+        else if n==2 && name@=="ci-hosted-delegate-v1"@ {r==Entry::Delegate(&a@[1])}
+        else if n==2 && name@=="ci-hosted-setup-v1"@ {r==Entry::Setup(&a@[1])}
+        else if n==2 && name@=="check-installation-v1"@ {r==Entry::Installation(&a@[1])}
+        else if n>=2 && name@=="ci-install-batch-v1"@ {
+            match r {Entry::Batch(p,s)=> *p==a@[1] && s@==a@.skip(2), _=>false}
+        } else if n>=2 && name@=="ci-install-component-v1"@ {
+            match r {Entry::ComponentTools(p,s)=> *p==a@[1] && s@==a@.skip(2), _=>false}
+        } else if n>0 && name@=="ci-install-tools-v1"@ {
+            match r {Entry::Tools(s)=> s@==a@.skip(1), _=>false}
+        } else if n>=2 && name@=="ci-link-tools-v1"@ {
+            match r {Entry::Link(p,s)=> *p==a@[1] && s@==a@.skip(2), _=>false}
+        } else if n==2 && name@=="ci-install-table-v1"@ {
+            if second@=="manager"@ {r==Entry::<T>::Table(false)}
+            else if second@=="manager-storage-links"@ {r==Entry::<T>::Table(true)}
+            else {r==Entry::<T>::Usage(TABLE_USAGE)}
+        } else if n>0 && name@=="prepare-template"@ {
+            if n==1 {r==Entry::<T>::Template(None)}
+            else if n==3 && second@=="--template-repository"@ && third.is_some() {r==Entry::<T>::Template(third)}
+            else {r==Entry::<T>::Usage(TEMPLATE_USAGE)}
+        } else if n>0 && name@=="original-report-v1"@ {
+            if n==1 {r is Original} else {r==Entry::<T>::Usage(ORIGINAL_USAGE)}
+        } else {r is Logged}
+    }),
+{
+    let n=a.len();
+    if n==0 {return Entry::Logged;}
+    if n>=4 {
+        if let Some(inner)=component_check::component_entry(name.as_bytes(), |inner:bool| -> (b:bool) ensures b==inner {inner}) {
+            return Entry::Component(inner,&a[1],&a[2],&a[3],slice_subrange(a,4,n));
+        }
+        if name=="development-check" {
+            if n>5 {return Entry::Usage(DEV_USAGE);}
+            return Entry::Development(&a[1],&a[2],&a[3],if n==5 {Some(&a[4])} else {None});
+        }
+    }
+    if name=="native-scratch" {return Entry::Scratch;}
+    if n==2 && name=="ci-hosted-delegate-v1" {return Entry::Delegate(&a[1]);}
+    if n==2 && name=="ci-hosted-setup-v1" {return Entry::Setup(&a[1]);}
+    if n==2 && name=="check-installation-v1" {return Entry::Installation(&a[1]);}
+    if n>=2 && name=="ci-install-batch-v1" {return Entry::Batch(&a[1],slice_subrange(a,2,n));}
+    if n>=2 && name=="ci-install-component-v1" {return Entry::ComponentTools(&a[1],slice_subrange(a,2,n));}
+    if name=="ci-install-tools-v1" {return Entry::Tools(slice_subrange(a,1,n));}
+    if n>=2 && name=="ci-link-tools-v1" {return Entry::Link(&a[1],slice_subrange(a,2,n));}
+    if n==2 && name=="ci-install-table-v1" {
+        if second=="manager" {return Entry::Table(false);}
+        if second=="manager-storage-links" {return Entry::Table(true);}
+        return Entry::Usage(TABLE_USAGE);
+    }
+    if name=="prepare-template" {
+        if n==1 {return Entry::Template(None);}
+        if n==3 && second=="--template-repository" && third.is_some() {return Entry::Template(third);}
+        return Entry::Usage(TEMPLATE_USAGE);
+    }
+    if name=="original-report-v1" {
+        if n!=1 {return Entry::Usage(ORIGINAL_USAGE);}
+        return Entry::Original;
+    }
+    Entry::Logged
+}
+
+/// The two prefix selectors take precedence over positional host operations.
+pub enum Request<'a> {
+    Sources(&'a str,&'a str,&'a [String]),
+    Library(&'a str,&'a str),
+    Help(bool), Version,
+    Cargo(&'a String,&'a String,&'a String,&'a String,&'a [String]),
+    Collect(bool,&'a String,&'a String,&'a String,&'a String,&'a String,&'a String,&'a String,&'a String,&'a [String]),
+    Replay,
+    Prove(&'a String,&'a String,&'a String,&'a String),
+    Record(&'a String,&'a String,&'a String,&'a String,&'a String,&'a [String]),
+    Check(&'a String,&'a String,&'a String,&'a String,&'a [String]),
+    Compile(&'a String,&'a String),
+    Download(&'a String,&'a String,&'a String,&'a String,&'a String),
+    Produce(&'a String,&'a String),
+    Shared(&'a String,&'a String,&'a String,&'a String),
+    Bootstrap(&'a String,&'a String,bool),
+    Unknown,
+}
+
+pub fn request(a:&[String]) -> (r:Request<'_>)
+    ensures ({
+        let n=a.len();
+        let first=if n>0 {a@[0]@} else {""@};
+        if n>=3 && first=="check-compiler-sources"@ {
+            match r { Request::Sources(k,p,s)=>k@==a@[1]@ && p@==a@[2]@ && s@==a@.skip(3),_=>false }
+        } else if n==3 && first=="select-native-cargo-library"@ {
+            match r { Request::Library(m,o)=>m@==a@[1]@ && o@==a@[2]@,_=>false }
+        } else if n==1 && (first=="--help"@ || first=="--help=zh-CN"@) {
+            r==Request::Help(first=="--help=zh-CN"@)
+        } else if n==1 && first=="--version"@ { r is Version }
+        else if n>=5 && first=="run-cargo-proofs"@ {
+            match r { Request::Cargo(d,o,t,w,p)=> (*d,*o,*t,*w)==(a@[1],a@[2],a@[3],a@[4])
+                && p@==a@.skip(5), _=>false }
+        } else if n>=9 && (first=="collect-cargo-proof"@ || first=="collect-cargo-proof-original"@) {
+            match r { Request::Collect(raw,d,o,t,w,p,v,c,m,s)=>
+                raw==(first=="collect-cargo-proof-original"@) &&
+                (*d,*o,*t,*w)==(a@[1],a@[2],a@[3],a@[4]) &&
+                (*p,*v,*c,*m)==(a@[5],a@[6],a@[7],a@[8]) && s@==a@.skip(9), _=>false }
+        } else if n==1 && first=="validate-cargo-proof-originals"@ { r is Replay }
+        else if n==5 && first=="run-compiler-proof"@ { r==Request::Prove(&a@[1],&a@[2],&a@[3],&a@[4]) }
+        else if n>=6 && first=="collect-compiler-proof"@ {
+            match r { Request::Record(d,o,t,v,c,s)=> (*d,*o,*t,*v,*c)==(a@[1],a@[2],a@[3],a@[4],a@[5])
+                && s@==a@.skip(6), _=>false }
+        } else if n>=5 && first=="check-compiler-proof"@ {
+            match r { Request::Check(v,c,p,o,s)=> (*v,*c,*p,*o)==(a@[1],a@[2],a@[3],a@[4])
+                && s@==a@.skip(5), _=>false }
+        } else if n==3 && first=="compile"@ { r==Request::Compile(&a@[1],&a@[2]) }
+        else if n==6 && first=="download"@ { r==Request::Download(&a@[1],&a@[2],&a@[3],&a@[4],&a@[5]) }
+        else if n==3 && a@[2]@=="produce"@ { r==Request::Produce(&a@[0],&a@[1]) }
+        else if n==4 && (a@[2]@=="install"@ || a@[2]@=="verify"@) {
+            r==Request::Shared(&a@[0],&a@[1],&a@[2],&a@[3])
+        } else if n==3 && first=="construct-owner-stage"@ { r==Request::Bootstrap(&a@[1],&a@[2],true) }
+        else if n==2 { r==Request::Bootstrap(&a@[0],&a@[1],false) }
+        else { r is Unknown }
+    }),
+{
+    let n=a.len();
+    if n==0 {return Request::Unknown;}
+    if let Some((k,p,s))=verified_cargo::owner_source_arguments(a) {return Request::Sources(k,p,s);}
+    if let Some((m,o))=verified_cargo::native_library_arguments(a) {return Request::Library(m,o);}
+    let name=a[0].as_str();
+    if n==1 && (name=="--help" || name=="--help=zh-CN") {return Request::Help(name=="--help=zh-CN");}
+    if n==1 && name=="--version" {return Request::Version;}
+    if n>=5 && name=="run-cargo-proofs" {
+        return Request::Cargo(&a[1],&a[2],&a[3],&a[4],slice_subrange(a,5,n));
+    }
+    let cargo=cargo_command(name);
+    if n>=9 && matches!(cargo,CargoCommand::Report|CargoCommand::Original) {
+        return Request::Collect(matches!(cargo,CargoCommand::Original),&a[1],&a[2],&a[3],&a[4],
+            &a[5],&a[6],&a[7],&a[8],slice_subrange(a,9,n));
+    }
+    if n==1 && matches!(cargo,CargoCommand::Replay) {return Request::Replay;}
+    if n==5 && name=="run-compiler-proof" {return Request::Prove(&a[1],&a[2],&a[3],&a[4]);}
+    if n>=6 && name=="collect-compiler-proof" {
+        return Request::Record(&a[1],&a[2],&a[3],&a[4],&a[5],slice_subrange(a,6,n));
+    }
+    if n>=5 && name=="check-compiler-proof" {
+        return Request::Check(&a[1],&a[2],&a[3],&a[4],slice_subrange(a,5,n));
+    }
+    if n==3 && name=="compile" {return Request::Compile(&a[1],&a[2]);}
+    if n==6 && name=="download" {return Request::Download(&a[1],&a[2],&a[3],&a[4],&a[5]);}
+    if n==3 && a[2].as_str()=="produce" {return Request::Produce(&a[0],&a[1]);}
+    if n==4 && (a[2].as_str()=="install" || a[2].as_str()=="verify") {
+        return Request::Shared(&a[0],&a[1],&a[2],&a[3]);
+    }
+    if n==3 && name=="construct-owner-stage" {return Request::Bootstrap(&a[1],&a[2],true);}
+    if n==2 {return Request::Bootstrap(&a[0],&a[1],false);}
+    Request::Unknown
+}
+
+pub fn collect_cargo<B,T,O:FnOnce(B)->T,R:FnOnce(B)->T>(build:B,raw:bool,original:O,report:R)
+    -> (out:T)
+    requires original.requires((build,)),report.requires((build,)),
+    ensures if raw {original.ensures((build,),out)} else {report.ensures((build,),out)},
+{
+    if raw {original(build)} else {report(build)}
+}
+
 pub fn begin_mode<E,C,P,M>(only:bool,declared:bool,capabilities:C,participate:P,missing:M)
     -> (out:Result<bool,E>)
     where C:FnOnce()->Result<(),E>,P:FnOnce()->Result<bool,E>,M:FnOnce()->E,
@@ -256,7 +514,7 @@ fn bootstrap(host: &str, config: &str, stage_only: bool) -> Result<(), BuildFail
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 24a36e1340396ce130d7f9d20734a7035ea01305f26baf1e1976e5d01d46293d Decode native subcommands, run owner and Cargo operations and supply proof_root and publish_proof with receipt and stdout observations.
+// verus-boundary 813e9564fa6d3066aa2f4d57228f41b664e2dbe60011f67663578f5216525e8d Decode OS values, bind request variants to platform and compiler APIs, and read or write native streams.
 fn run() -> Result<(), BuildFailure> {
     let arguments: Vec<String> = std::env::args_os()
         .skip(1)
@@ -268,32 +526,28 @@ fn run() -> Result<(), BuildFailure> {
         .collect::<Result<_, _>>()?;
     let environment = std::env::vars_os().collect();
     let native = bindings::native_platform()?;
-    if let Some((kind, output, sources)) =
-        chrono_host_bootstrap::verified_cargo::owner_source_arguments(&arguments)
-    {
-        return proved_build::check_owner_sources(
+    match request(&arguments) {
+        Request::Sources(kind, output, sources) => proved_build::check_owner_sources(
             kind,
             Path::new(output),
             sources,
             chrono_host_bootstrap::compiler::compiler,
         )
-        .map_err(|error| BuildFailure::from(format!("E_VERUS_COVERAGE: {error}")));
-    }
-    if let Some((manifest, original)) =
-        chrono_host_bootstrap::verified_cargo::native_library_arguments(&arguments)
-    {
-        let stem =
-            chrono_host_bootstrap::compiler::native_cargo_library(manifest, Path::new(original))
-                .map_err(|error| BuildFailure::from(format!("E_VERUS_COVERAGE: {error}")))?;
-        let mut stdout = std::io::stdout().lock();
-        return stdout
-            .write_all(&stem)
-            .and_then(|()| stdout.write_all(b"\n"))
-            .map_err(|error| BuildFailure::from(error.to_string()));
-    }
-    match arguments.as_slice() {
-        [command] if command == "--help" || command == "--help=zh-CN" => {
-            let guidance = if command == "--help=zh-CN" {
+        .map_err(|error| BuildFailure::from(format!("E_VERUS_COVERAGE: {error}"))),
+        Request::Library(manifest, original) => {
+            let stem = chrono_host_bootstrap::compiler::native_cargo_library(
+                manifest,
+                Path::new(original),
+            )
+            .map_err(|error| BuildFailure::from(format!("E_VERUS_COVERAGE: {error}")))?;
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(&stem)
+                .and_then(|()| stdout.write_all(b"\n"))
+                .map_err(|error| BuildFailure::from(error.to_string()))
+        }
+        Request::Help(chinese) => {
+            let guidance = if chinese {
                 include_str!("help.zh-CN.txt")
             } else {
                 include_str!("help.txt")
@@ -314,7 +568,7 @@ fn run() -> Result<(), BuildFailure> {
             .and_then(|()| stdout.flush())
             .map_err(|error| BuildFailure::from(error.to_string()))
         }
-        [command] if command == "--version" => {
+        Request::Version => {
             let mut stdout = std::io::stdout().lock();
             writeln!(
                 stdout,
@@ -324,14 +578,7 @@ fn run() -> Result<(), BuildFailure> {
             .and_then(|()| stdout.flush())
             .map_err(|error| BuildFailure::from(error.to_string()))
         }
-        [
-            command,
-            directory,
-            operation,
-            tool,
-            workspace,
-            packages @ ..,
-        ] if command == "run-cargo-proofs" => {
+        Request::Cargo(directory, operation, tool, workspace, packages) => {
             let root = std::env::current_dir().map_err(|e| BuildFailure::from(e.to_string()))?;
             chrono_host_bootstrap::cargo_proofs::Build::new(
                 &root, directory, operation, tool, workspace,
@@ -339,8 +586,8 @@ fn run() -> Result<(), BuildFailure> {
             .and_then(|build| build.run(packages, &environment))
             .map_err(|e| BuildFailure::from(format!("E_VERUS_COVERAGE: {e}")))
         }
-        [
-            command,
+        Request::Collect(
+            raw,
             directory,
             operation,
             tool,
@@ -349,12 +596,8 @@ fn run() -> Result<(), BuildFailure> {
             version,
             commit,
             manifest,
-            sources @ ..,
-        ] if matches!(
-            cargo_command(command),
-            CargoCommand::Report | CargoCommand::Original
-        ) =>
-        {
+            sources,
+        ) => {
             let root = std::env::current_dir().map_err(|e| BuildFailure::from(e.to_string()))?;
             let contract = chrono_host_bootstrap::compiler::OutputContract {
                 version: version.clone(),
@@ -364,11 +607,12 @@ fn run() -> Result<(), BuildFailure> {
                 &root, directory, operation, tool, workspace,
             )
             .and_then(|build| {
-                if cargo_command(command) == CargoCommand::Original {
-                    build.collect_original(package, &contract, manifest, sources)
-                } else {
-                    build.collect(package, &contract, manifest, sources)
-                }
+                collect_cargo(
+                    build,
+                    raw,
+                    |build| build.collect_original(package, &contract, manifest, sources),
+                    |build| build.collect(package, &contract, manifest, sources),
+                )
             })
             .map_err(|e| BuildFailure::from(format!("E_VERUS_COVERAGE: {e}")))?;
             std::io::stdout()
@@ -376,7 +620,7 @@ fn run() -> Result<(), BuildFailure> {
                 .write_all(report.as_bytes())
                 .map_err(|e| BuildFailure::from(e.to_string()))
         }
-        [command] if cargo_command(command) == CargoCommand::Replay => {
+        Request::Replay => {
             let archive: chrono_host_bootstrap::cargo_proofs::Replay =
                 serde_json::from_reader(std::io::stdin().lock())
                     .map_err(|e| BuildFailure::from(e.to_string()))?;
@@ -386,7 +630,7 @@ fn run() -> Result<(), BuildFailure> {
             serde_json::to_writer(std::io::stdout().lock(), &roots)
                 .map_err(|e| BuildFailure::from(e.to_string()))
         }
-        [command, directory, operation, verifier, source] if command == "run-compiler-proof" => {
+        Request::Prove(directory, operation, verifier, source) => {
             let root = std::env::current_dir().map_err(|e| BuildFailure::from(e.to_string()))?;
             chrono_host_bootstrap::owner_proof::Proof::new(
                 &root,
@@ -398,15 +642,7 @@ fn run() -> Result<(), BuildFailure> {
             .and_then(|proof| proof.run(&environment))
             .map_err(|e| BuildFailure::from(format!("E_VERUS_COVERAGE: {e}")))
         }
-        [
-            command,
-            directory,
-            operation,
-            verifier,
-            version,
-            commit,
-            sources @ ..,
-        ] if command == "collect-compiler-proof" => {
+        Request::Record(directory, operation, verifier, version, commit, sources) => {
             let source = chrono_host_bootstrap::owner_proof::proof_root(sources)
                 .map_err(BuildFailure::from)?;
             let root = std::env::current_dir().map_err(|e| BuildFailure::from(e.to_string()))?;
@@ -436,9 +672,7 @@ fn run() -> Result<(), BuildFailure> {
                     .map_err(|e| BuildFailure::from(e.to_string()))
             })
         }
-        [command, version, commit, report, output, sources @ ..]
-            if command == "check-compiler-proof" =>
-        {
+        Request::Check(version, commit, report, output, sources) => {
             let contract = chrono_host_bootstrap::compiler::OutputContract {
                 version: version.clone(),
                 commit: commit.clone(),
@@ -456,7 +690,7 @@ fn run() -> Result<(), BuildFailure> {
                 .write_all(original.as_bytes())
                 .map_err(|error| BuildFailure::from(error.to_string()))
         }
-        [command, host, config] if command == "compile" => {
+        Request::Compile(host, config) => {
             let root = std::fs::canonicalize(Path::new(host)).map_err(|error| error.to_string())?;
             proved_build::build(
                 &root,
@@ -466,7 +700,7 @@ fn run() -> Result<(), BuildFailure> {
                 &mut std::io::stderr(),
             )
         }
-        [command, host, checksum, curl, headers, url] if command == "download" => {
+        Request::Download(host, checksum, curl, headers, url) => {
             let root = std::fs::canonicalize(Path::new(host)).map_err(|error| error.to_string())?;
             let archive =
                 download::prepare(&root, checksum, Path::new(curl), headers, url, &environment)?;
@@ -476,11 +710,11 @@ fn run() -> Result<(), BuildFailure> {
             );
             Ok(())
         }
-        [host, config, command] if command == "produce" => {
+        Request::Produce(host, config) => {
             let root = std::fs::canonicalize(Path::new(host)).map_err(|error| error.to_string())?;
             shared::Shared::read(&root, config, &native)?.produce(&root, &environment, &native)
         }
-        [host, config, command, selected] if command == "install" || command == "verify" => {
+        Request::Shared(host, config, command, selected) => {
             let root = std::fs::canonicalize(Path::new(host)).map_err(|error| error.to_string())?;
             let shared = shared::Shared::read(&root, config, &native)?;
             shared_command(
@@ -490,11 +724,8 @@ fn run() -> Result<(), BuildFailure> {
                 || BuildFailure::from("unknown native bootstrap command or arguments"),
             )
         }
-        [command, host, config] if command == "construct-owner-stage" => {
-            bootstrap(host, config, true)
-        }
-        [host, config] => bootstrap(host, config, false),
-        _ => Err("unknown native bootstrap command or arguments".into()),
+        Request::Bootstrap(host, config, stage) => bootstrap(host, config, stage),
+        Request::Unknown => Err("unknown native bootstrap command or arguments".into()),
     }
 }
 
@@ -576,49 +807,35 @@ fn logged(root: &Path, operation: &str) -> Result<u8, String> {
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 711aa886c8f412473732e3096f0d1ee5a92930790b3e1f8439a5829f3cd2ae84 Decode OS arguments, route component checks via component_entry and handle other CLI commands and logging.
+// verus-boundary 3898756f048a71cfb3bffbe0ba6c56c934b36ea489989321e9e1fc748cf93971 Supply OS values to entry, scratch and logging_target, invoke the selected native operation and bind its streams and exit code.
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    if let [command, entry, bash_major, recipe, rest @ ..] = arguments.as_slice() {
-        use chrono_host_bootstrap::verified_bindings::component_check;
-        if let Some(code) = component_check::component_entry(command.as_encoded_bytes(), |inner| {
+    use chrono_host_bootstrap::{
+        native_scratch, template,
+        verified_bindings::{ci_batch, development, hosted_setup},
+    };
+    let text = |i: usize| arguments.get(i).and_then(|arg| arg.to_str());
+    let second = text(1).unwrap_or("");
+    let print_error = |message: String| eprintln!("{message}");
+    let code = match entry(&arguments, text(0).unwrap_or(""), second, text(2)) {
+        Entry::Component(inner, entry, bash_major, recipe, rest) => {
             component_check::command::run(inner, entry, bash_major, Path::new(recipe), rest)
-        }) {
-            return code.into();
         }
-    }
-    match arguments.as_slice() {
-        [command, entry, target, runner, rest @ ..] if command == "development-check" => {
-            let base = match rest {
-                [] => None,
-                [base] => Some(base.as_os_str()),
-                _ => {
-                    eprintln!("usage: development-check ENTRY TARGET_REF RUNNER [BASE]");
-                    return ExitCode::from(2);
-                }
-            };
-            return match chrono_host_bootstrap::verified_bindings::development::run(
-                entry, target, runner, base,
-            ) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("development check: {error}");
-                    ExitCode::from(1)
-                }
-            };
-        }
-        [command, rest @ ..] if command == "native-scratch" => {
+        Entry::Development(entry, target, runner, base) => cli_exit(
+            development::run(entry, target, runner, base.map(|v| v.as_os_str())).map(|()| 0),
+            1,
+            |error| eprintln!("development check: {error}"),
+        ),
+        Entry::Scratch => {
             let result = (|| -> std::io::Result<u8> {
                 let root = std::env::current_dir()?.canonicalize()?;
                 let git = std::ffi::OsStr::new("git");
-                match rest {
-                    [action, program, args @ ..] if action == "run" => {
-                        chrono_host_bootstrap::native_scratch::run(&root, program, args, git)
-                    }
-                    [action, seconds] if action == "maintain-legacy" => {
-                        chrono_host_bootstrap::native_scratch::legacy_cli(&root, seconds, git)
-                    }
-                    [action, seconds] if action == "maintain" => {
+                scratch(
+                    &arguments,
+                    second,
+                    |program, args| native_scratch::run(&root, program, args, git),
+                    |seconds| native_scratch::legacy_cli(&root, seconds, git),
+                    |seconds| {
                         let seconds = seconds
                             .to_str()
                             .and_then(|v| v.parse().ok())
@@ -627,165 +844,76 @@ fn main() -> ExitCode {
                             chrono_host_bootstrap::native_scratch::maintain(&root, seconds, git)?;
                         println!("native check directories removed: {removed}");
                         Ok(0)
-                    }
-                    _ => Err(std::io::Error::other(
-                        "usage: native-scratch run PROGRAM [ARG ...] | maintain SECONDS | maintain-legacy SECONDS",
-                    )),
-                }
+                    },
+                    || {
+                        std::io::Error::other(
+                            "usage: native-scratch run PROGRAM [ARG ...] | maintain SECONDS | maintain-legacy SECONDS",
+                        )
+                    },
+                )
             })();
-            return match result {
-                Ok(code) => code.into(),
-                Err(error) => {
-                    eprintln!("native scratch: {error}");
-                    2.into()
-                }
-            };
+            cli_exit(result, 2, |error| eprintln!("native scratch: {error}"))
         }
-        [command, script] if command == "ci-hosted-delegate-v1" => {
-            return chrono_host_bootstrap::verified_bindings::hosted_setup::delegate(Path::new(
-                script,
-            ))
-            .into();
+        Entry::Delegate(script) => hosted_setup::delegate(Path::new(script)),
+        Entry::Setup(request) => hosted_setup::bootstrap(Path::new(request)),
+        Entry::Installation(request) => hosted_setup::check(Path::new(request)),
+        Entry::Batch(request, flags) => {
+            cli_exit(ci_batch::install(Path::new(request), flags), 1, print_error)
         }
-        [command, request]
-            if command == "ci-hosted-setup-v1" || command == "check-installation-v1" =>
-        {
-            use chrono_host_bootstrap::verified_bindings::hosted_setup;
-            let request = Path::new(request);
-            return if command == "ci-hosted-setup-v1" {
-                hosted_setup::bootstrap(request)
-            } else {
-                hosted_setup::check(request)
-            }
-            .into();
-        }
-        [command, request, flags @ ..] if command == "ci-install-batch-v1" => {
-            return match chrono_host_bootstrap::verified_bindings::ci_batch::install(
-                Path::new(request),
-                flags,
-            ) {
-                Ok(code) => code.into(),
-                Err(message) => {
-                    eprintln!("{message}");
-                    1.into()
-                }
-            };
-        }
-        [command, request, tools @ ..] if command == "ci-install-component-v1" => {
-            return match chrono_host_bootstrap::template::ci_install_component(
-                Path::new(request),
-                tools,
-            ) {
-                Ok(code) => code.into(),
-                Err(message) => {
-                    eprintln!("{message}");
-                    1.into()
-                }
-            };
-        }
-        [command, tools @ ..] if command == "ci-install-tools-v1" => {
-            return match chrono_host_bootstrap::template::ci_install_tools(tools) {
-                Ok(code) => code.into(),
-                Err(message) => {
-                    eprintln!("{message}");
-                    1.into()
-                }
-            };
-        }
-        [command, manager, tools @ ..] if command == "ci-link-tools-v1" => {
-            return match chrono_host_bootstrap::template::ci_link_tools(manager, tools, false) {
-                Ok(code) => code.into(),
-                Err(message) => {
-                    eprintln!("{message}");
-                    1.into()
-                }
-            };
-        }
-        [command, selection] if command == "ci-install-table-v1" => {
-            let check_storage_and_links = match selection.to_str() {
-                Some("manager") => false,
-                Some("manager-storage-links") => true,
-                _ => {
-                    eprintln!("expected manager or manager-storage-links");
-                    return ExitCode::from(2);
-                }
-            };
-            print!(
-                "{}",
-                chrono_host_bootstrap::template::ci_install_table(check_storage_and_links)
-            );
-            return ExitCode::SUCCESS;
-        }
-        _ => {}
-    }
-    if arguments
-        .first()
-        .is_some_and(|arg| arg == "prepare-template")
-    {
-        let repository = match arguments.as_slice() {
-            [_] => None,
-            [_, flag, name] if flag == "--template-repository" && name.to_str().is_some() => {
-                name.to_str()
-            }
-            _ => {
-                eprintln!("usage: prepare-template [--template-repository OWNER/REPO]");
-                return ExitCode::from(2);
-            }
-        };
-        return match chrono_host_bootstrap::template::run(repository) {
-            Ok(message) => {
-                println!("{message}");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("E_BOOTSTRAP_TEMPLATE: {error}");
-                2.into()
-            }
-        };
-    }
-    if arguments.first().and_then(|arg| arg.to_str()) == Some("original-report-v1") {
-        use std::io::Write;
-        let read = || -> Result<(), String> {
-            if arguments.len() != 1 {
-                return Err("original-report-v1 reads its query from stdin".into());
-            }
-            let root = std::env::current_dir().map_err(|e| e.to_string())?;
-            let reply = chrono_host_bootstrap::report_query::read(
-                &root,
-                &std::env::vars_os().collect(),
-                std::io::stdin().lock(),
-            )?;
-            let mut out = std::io::stdout().lock();
-            serde_json::to_writer(&mut out, &reply).map_err(|e| e.to_string())?;
-            out.flush().map_err(|e| e.to_string())
-        };
-        return match read() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("E_BOOTSTRAP_ORIGINAL: {e}");
-                2.into()
-            }
-        };
-    }
-    let text = |i: usize| arguments.get(i).and_then(|arg| arg.to_str()).unwrap_or("");
-    let host = log_host(arguments.len(), text(0), text(2));
-    let default_root = arguments
-        .windows(2)
-        .find(|pair| pair[0] == "--host-root")
-        .map(|pair| Path::new(&pair[1]))
-        .unwrap_or(Path::new("."));
-    let (root, operation) = match host {
-        Some((index, operation)) => (Path::new(&arguments[index]), operation),
-        None => (
-            default_root,
-            arguments.first().and_then(|arg| arg.to_str()).unwrap_or(""),
+        Entry::ComponentTools(request, tools) => cli_exit(
+            template::ci_install_component(Path::new(request), tools),
+            1,
+            print_error,
         ),
-    };
-    match logged(root, operation) {
-        Ok(code) => code.into(),
-        Err(error) => {
-            eprintln!("{error}");
-            2.into()
+        Entry::Tools(tools) => cli_exit(template::ci_install_tools(tools), 1, print_error),
+        Entry::Link(manager, tools) => cli_exit(
+            template::ci_link_tools(manager, tools, false),
+            1,
+            print_error,
+        ),
+        Entry::Table(check_storage_and_links) => {
+            print!("{}", template::ci_install_table(check_storage_and_links));
+            0
         }
-    }
+        Entry::Template(repository) => cli_exit(
+            template::run(repository).map(|message| {
+                println!("{message}");
+                0
+            }),
+            2,
+            |error| eprintln!("E_BOOTSTRAP_TEMPLATE: {error}"),
+        ),
+        Entry::Usage(message) => {
+            eprintln!("{message}");
+            2
+        }
+        Entry::Original => {
+            let read = || -> Result<(), String> {
+                let root = std::env::current_dir().map_err(|e| e.to_string())?;
+                let reply = chrono_host_bootstrap::report_query::read(
+                    &root,
+                    &std::env::vars_os().collect(),
+                    std::io::stdin().lock(),
+                )?;
+                let mut out = std::io::stdout().lock();
+                serde_json::to_writer(&mut out, &reply).map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())
+            };
+            cli_exit(read().map(|()| 0), 2, |error| {
+                eprintln!("E_BOOTSTRAP_ORIGINAL: {error}")
+            })
+        }
+        Entry::Logged => {
+            let words: Vec<_> = arguments
+                .iter()
+                .map(|arg| arg.to_str().unwrap_or(""))
+                .collect();
+            let (index, operation) = logging_target(&words);
+            let root = index
+                .map(|i| Path::new(&arguments[i]))
+                .unwrap_or(Path::new("."));
+            cli_exit(logged(root, operation), 2, print_error)
+        }
+    };
+    code.into()
 }
