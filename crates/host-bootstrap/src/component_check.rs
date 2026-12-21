@@ -4,6 +4,72 @@ use super::managed_check as checks;
 use vstd::prelude::*;
 
 verus! {
+/// Apply optional command settings without fabricating a value when a binding is absent.
+pub fn command_setting<S,T,F:FnOnce(S,T)->S>(state:S,value:Option<T>,set:F) -> (out:S)
+    requires forall|t:T| set.requires((state,t)),
+    ensures match value {Some(t)=>set.ensures((state,t),out),None=>out==state},
+{
+    match value {Some(t)=>set(state,t),None=>state}
+}
+
+pub fn command_bindings<T,C>(separate:bool,offline:bool,target:T,consumers:Option<C>,active:bool)
+    -> (out:(Option<T>,Option<&'static str>,Option<C>))
+    ensures out.0==if separate {None} else {Some(target)},
+        out.1==if offline {Some("true")} else {None},
+        out.2==if active {consumers} else {None},
+{
+    let (shared,disconnected,exports)=child_options(separate,offline,consumers.is_some(),active);
+    (if shared {Some(target)} else {None},if disconnected {Some("true")} else {None},
+        if exports {consumers} else {None})
+}
+
+pub fn redirected<T,E,R:FnOnce(T)->u8,D:FnOnce(E)->u8>(file:Result<T,E>,run:R,diagnose:D)
+    -> (code:u8)
+    requires forall|t:T| run.requires((t,)),forall|e:E| diagnose.requires((e,)),
+    ensures match file {Ok(t)=>run.ensures((t,),code),Err(e)=>diagnose.ensures((e,),code)},
+{
+    match file {Ok(t)=>run(t),Err(e)=>diagnose(e)}
+}
+
+pub fn manifest_for<T>(testing:bool,product:T,tests:T) -> (path:T)
+    ensures path==if testing {tests} else {product},
+{
+    if testing {tests} else {product}
+}
+
+pub enum PackageSource<'a> { Local(Option<&'a str>),Remote(&'a str),Invalid }
+
+pub fn package_allowed<'a,L,R>(source:PackageSource<'a>,local:L,remote:R) -> (ok:bool)
+    where L:FnOnce(&'a str)->bool,R:FnOnce(&'a str)->bool,
+    requires forall|s:&'a str| local.requires((s,)),forall|s:&'a str| remote.requires((s,)),
+    ensures match source {
+        PackageSource::Local(Some(path))=>local.ensures((path,),ok),
+        PackageSource::Remote(url)=>remote.ensures((url,),ok),
+        _=>!ok,
+    },
+{
+    match source {
+        PackageSource::Local(Some(path))=>local(path),
+        PackageSource::Remote(url)=>remote(url),
+        _=>false,
+    }
+}
+
+pub fn metadata_exit<M:FnOnce(),P:FnOnce()>(valid:Result<bool,u8>,each:bool,manifest:M,project:P)
+    -> (code:u8)
+    requires manifest.requires(()),project.requires(()),
+    ensures match valid {
+        Err(e)=>code==e,
+        Ok(true)=>code==0,
+        Ok(false)=>code==1 && if each {manifest.ensures((),())} else {project.ensures((),())},
+    },
+{
+    match valid {
+        Err(e)=>e,Ok(true)=>0,
+        Ok(false)=>{if each {manifest();} else {project();} 1},
+    }
+}
+
 pub fn directory_action<S,C,K,R,D>(step:DirectoryStep,state:S,create:C,check:K,retain:R,remove:D)
     -> (status:u8)
     where C:FnOnce(S)->u8,K:FnOnce(S)->u8,R:FnOnce(S,u8)->u8,D:FnOnce(S)->u8,
@@ -1683,108 +1749,119 @@ pub mod command {
             super::separate(self.recipe.dependencies.as_ref().map(|d| d.format_each))
         }
 
-        // verus-boundary 028acd05bb1327b890fe027db0e23e291d6ba415ad2e0d6082dfb89088de0f04 Construct the OS command and environment using child_options for shared target, offline mode and test exports.
+        // verus-boundary 865b5c97eb12cd680bb7e74c38da124537afda84bee8557c7e6a0d9452ef849d Bind TMPDIR and OS environment writes to command_bindings and command_setting for targets, offline mode, Git and test exports.
         fn child(&self, program: impl AsRef<OsStr>) -> Command {
             let mut command = Command::new(program);
             command.env("TMPDIR", &self.scratch);
-            let (shared, offline, exports) = super::child_options(
+            let (shared, offline, exports) = super::command_bindings(
                 self.separate_targets(),
                 self.offline,
-                self.recipe.consumers.is_some(),
+                &self.target,
+                self.recipe.consumers.as_ref(),
                 self.exports_active,
             );
-            if shared {
-                command.env("CARGO_TARGET_DIR", &self.target);
-            }
-            if offline {
-                command.env("CARGO_NET_OFFLINE", "true");
-            }
-            if let Some(path) = self.test_git.as_ref() {
-                command.env("CHRONO_TEST_GIT", path);
-            }
-            if let Some(consumers) = self.recipe.consumers.as_ref().filter(|_| exports) {
+            let command = super::command_setting(command, shared, |mut cmd, path| {
+                cmd.env("CARGO_TARGET_DIR", path);
+                cmd
+            });
+            let command = super::command_setting(command, offline, |mut cmd, flag| {
+                cmd.env("CARGO_NET_OFFLINE", flag);
+                cmd
+            });
+            let command =
+                super::command_setting(command, self.test_git.as_ref(), |mut cmd, path| {
+                    cmd.env("CHRONO_TEST_GIT", path);
+                    cmd
+                });
+            super::command_setting(command, exports, |mut command, consumers| {
                 for (name, binary) in &consumers.exports {
                     command.env(name, Path::new(&self.target).join("debug").join(binary));
                 }
-            }
-            command
+                command
+            })
         }
 
-        // verus-boundary c66e4eb54022948a360875693a1fa0ce2b87008cda20b8f496403cc89f1aa377 Supply Cargo exit, decoded package list, paths and case folds to metadata_status, valid_packages, local_manifest and remote_source.
+        // verus-boundary f3eb95b38696824d26eb76a07eeb08f73e7f6647598e0a2fc0fe2338eab154a5 Run Cargo with redirected output, decode packages and provide native paths and source observations to manifest_for, package_allowed and metadata_exit.
         fn metadata(&self, testing: bool) -> u8 {
             let policy = self.recipe.dependencies.as_ref().unwrap();
-            let manifest = if testing {
-                &self.recipe.tests
-            } else {
-                &self.recipe.product
-            };
+            let manifest = super::manifest_for(testing, &self.recipe.product, &self.recipe.tests);
             let path = self.scratch.join("dependencies.json");
             let site = Site(self.entry, policy.metadata_line);
-            let output = match File::create(&path) {
-                Ok(file) => file,
-                Err(error) => {
+            super::redirected(
+                File::create(&path),
+                |output| {
+                    let status = site.run(
+                        self.child("cargo")
+                            .args(["metadata", "--locked", "--all-features", "--manifest-path"])
+                            .arg(manifest)
+                            .args(["--format-version", "1"])
+                            .stdout(output),
+                    );
+                    let valid = super::metadata_status(status, || {
+                        let cwd = env::current_dir().map_err(|e| site.report(1, e))?;
+                        let product = cwd.join(&self.recipe.product);
+                        let tests = cwd.join(&self.recipe.tests);
+                        let metadata: Option<serde_json::Value> = fs::read(&path)
+                            .ok()
+                            .and_then(|data| serde_json::from_slice(&data).ok());
+                        let packages = metadata
+                            .as_ref()
+                            .and_then(|data| data["packages"].as_array());
+                        Ok(super::valid_packages(packages.map(Vec::len), |index| {
+                            let package =
+                                &packages.expect("index belongs to decoded package list")[index];
+                            use super::PackageSource;
+                            let source = match &package["source"] {
+                                serde_json::Value::Null => {
+                                    PackageSource::Local(package["manifest_path"].as_str())
+                                }
+                                serde_json::Value::String(source) => PackageSource::Remote(source),
+                                _ => PackageSource::Invalid,
+                            };
+                            super::package_allowed(
+                                source,
+                                |path| {
+                                    super::local_manifest(
+                                        path.as_bytes(),
+                                        product.as_os_str().as_bytes(),
+                                        tests.as_os_str().as_bytes(),
+                                        policy.format_each,
+                                        testing,
+                                    )
+                                },
+                                |source| {
+                                    super::remote_source(
+                                        source.as_bytes(),
+                                        source.to_lowercase().as_bytes(),
+                                    )
+                                },
+                            )
+                        }))
+                    });
+                    super::metadata_exit(
+                        valid,
+                        policy.format_each,
+                        || {
+                            eprintln!("unexpected dependency source in {}", manifest.display());
+                        },
+                        || {
+                            let project = manifest
+                                .parent()
+                                .and_then(Path::file_name)
+                                .unwrap_or_default();
+                            eprintln!(
+                                "unexpected source in {} dependencies",
+                                project.to_string_lossy()
+                            );
+                        },
+                    )
+                },
+                |error| {
                     let detail = error.to_string();
                     let reason = detail.split(" (os error ").next().unwrap_or(&detail);
-                    return site.report(1, format_args!("{}: {reason}", path.display()));
-                }
-            };
-            let status = site.run(
-                self.child("cargo")
-                    .args(["metadata", "--locked", "--all-features", "--manifest-path"])
-                    .arg(manifest)
-                    .args(["--format-version", "1"])
-                    .stdout(output),
-            );
-            let valid = super::metadata_status(status, || {
-                let cwd = env::current_dir().map_err(|e| site.report(1, e))?;
-                let product = cwd.join(&self.recipe.product);
-                let tests = cwd.join(&self.recipe.tests);
-                let metadata: Option<serde_json::Value> = fs::read(path)
-                    .ok()
-                    .and_then(|data| serde_json::from_slice(&data).ok());
-                let packages = metadata
-                    .as_ref()
-                    .and_then(|data| data["packages"].as_array());
-                Ok(super::valid_packages(packages.map(Vec::len), |index| {
-                    let package = &packages.expect("index belongs to decoded package list")[index];
-                    match &package["source"] {
-                        serde_json::Value::Null => {
-                            package["manifest_path"].as_str().is_some_and(|path| {
-                                super::local_manifest(
-                                    path.as_bytes(),
-                                    product.as_os_str().as_bytes(),
-                                    tests.as_os_str().as_bytes(),
-                                    policy.format_each,
-                                    testing,
-                                )
-                            })
-                        }
-                        serde_json::Value::String(source) => super::remote_source(
-                            source.as_bytes(),
-                            source.to_lowercase().as_bytes(),
-                        ),
-                        _ => false,
-                    }
-                }))
-            });
-            match valid {
-                Ok(true) => return 0,
-                Err(code) => return code,
-                Ok(false) => (),
-            }
-            if policy.format_each {
-                eprintln!("unexpected dependency source in {}", manifest.display());
-            } else {
-                let project = manifest
-                    .parent()
-                    .and_then(Path::file_name)
-                    .unwrap_or_default();
-                eprintln!(
-                    "unexpected source in {} dependencies",
-                    project.to_string_lossy()
-                );
-            }
-            1
+                    site.report(1, format_args!("{}: {reason}", path.display()))
+                },
+            )
         }
 
         // verus-boundary f19be0cb9000ce60d7a5f4fc70993d5bbdb9f0e2ab8b17db80371eb7901398f3 Run the Cargo fmt invocation at the recorded source position using foreground.
@@ -1803,7 +1880,7 @@ pub mod command {
             )
         }
 
-        // verus-boundary 5c7ffc585a0393e5110d7d9fb1d0cc5527c2268885e2350accde0f47b977a76d Apply build_output to native Cargo arguments and the JSON output file, reporting OS creation and foreground errors.
+        // verus-boundary 3ff9815c4cda0351da3ab10b6d32d7845e32eb63945ad115af72c2cd6ccc07c1 Bind Cargo, the registered managed binary, native target paths and the output file to build_output, command_setting and redirected.
         fn build(&self) -> u8 {
             let mut cmd = self.child("cargo");
             cmd.args(["build", "--locked"]);
@@ -1812,29 +1889,34 @@ pub mod command {
                 _ => None,
             };
             let (log, binary, target) = super::build_output(binary, self.separate_targets());
-            if let Some(name) = binary {
+            let cmd = super::command_setting(cmd, binary, |mut cmd, name| {
                 cmd.arg("--bin").arg(name);
-            }
+                cmd
+            });
             let path = self.scratch.join(log);
             let site = Site(self.entry, self.recipe.lines.build);
-            let output = match File::create(&path) {
-                Ok(file) => file,
-                Err(error) => {
-                    let detail = error.to_string();
-                    let reason = detail.split(" (os error ").next().unwrap_or(&detail);
-                    return site.report(1, format_args!("{}: {reason}", path.display()));
-                }
-            };
-            cmd.arg("--message-format=json-render-diagnostics");
-            if let Some(directory) = target {
-                cmd.arg("--target-dir").arg(self.scratch.join(directory));
-            }
-            site.foreground(
+            super::redirected(
+                File::create(&path),
+                |output| {
+                    let mut cmd = cmd;
+                    cmd.arg("--message-format=json-render-diagnostics");
+                    let mut cmd = super::command_setting(cmd, target, |mut cmd, directory| {
+                        cmd.arg("--target-dir").arg(self.scratch.join(directory));
+                        cmd
+                    });
+                    site.foreground(
                 cmd.arg("--manifest-path")
                     .arg(&self.recipe.product)
                     .stdout(output),
                 self.bash3,
                 || (site.1, r#"cargo build --locked --message-format=json-render-diagnostics --manifest-path "$product" > "$scratch/build.jsonl""#.to_owned()),
+            )
+                },
+                |error| {
+                    let detail = error.to_string();
+                    let reason = detail.split(" (os error ").next().unwrap_or(&detail);
+                    site.report(1, format_args!("{}: {reason}", path.display()))
+                },
             )
         }
 

@@ -2578,6 +2578,56 @@ fn directory_creation_stops_before_claim_and_retention_keeps_status() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn component_output_failures_and_dependency_sources_stay_distinct() {
+    use policy::component_check::*;
+    assert_eq!(redirected(Err::<u8, _>(13), |_| panic!(), |e| e), 13);
+    assert_eq!(redirected(Ok::<_, u8>(7), |n| n + 1, |_| panic!()), 8);
+    assert_eq!(manifest_for(true, "app", "suite"), "suite");
+    assert_eq!(manifest_for(false, "app", "suite"), "app");
+    assert!(package_allowed(
+        PackageSource::Local(Some("app")),
+        |p| p == "app",
+        |_| panic!()
+    ));
+    assert!(!package_allowed(
+        PackageSource::Local(None),
+        |_| panic!(),
+        |_| panic!()
+    ));
+    assert!(!package_allowed(
+        PackageSource::Invalid,
+        |_| panic!(),
+        |_| panic!()
+    ));
+    assert!(package_allowed(
+        PackageSource::Remote("registry"),
+        |_| panic!(),
+        |p| p == "registry"
+    ));
+    assert_eq!(metadata_exit(Err(27), false, || panic!(), || panic!()), 27);
+    assert_eq!(metadata_exit(Ok(false), true, || {}, || panic!()), 1);
+    assert_eq!(metadata_exit(Ok(false), false, || panic!(), || {}), 1);
+    assert_eq!(metadata_exit(Ok(true), true, || panic!(), || panic!()), 0);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn child_bindings_respect_target_isolation_offline_and_export_activation() {
+    use policy::component_check::*;
+    assert_eq!(
+        command_bindings(true, true, "shared", Some("cli"), false),
+        (None, Some("true"), None)
+    );
+    assert_eq!(
+        command_bindings(false, false, "shared", Some("cli"), true),
+        (Some("shared"), None, Some("cli"))
+    );
+    assert_eq!(command_setting(7, None::<u8>, |_, _| panic!()), 7);
+    assert_eq!(command_setting(7, Some(8), |s, t| s + t), 15);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
