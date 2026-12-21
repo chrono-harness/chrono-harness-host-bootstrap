@@ -1026,6 +1026,406 @@ fn sdk_assignments_keep_order_and_probe_errors() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn hosted_failures_retain_shell_context_and_status() {
+    use policy::hosted_setup::*;
+    assert_eq!(
+        diagnostic_site(Site::Check(3), true),
+        (".chrono-harness/check-installation.sh", "line ", 3)
+    );
+    assert_eq!(
+        diagnostic_site(Site::Bootstrap(6), false),
+        (".chrono-harness/ci/bootstrap.sh", "", 6)
+    );
+    assert_eq!(shell_reason(true), (1, "unbound variable", ""));
+    assert_eq!(
+        shell_reason(false),
+        (2, "parameter not set", "cannot create ")
+    );
+    assert_eq!(
+        launch_reason(true, false, true),
+        (127, Some("command not found"))
+    );
+    assert_eq!(
+        launch_reason(false, true, false),
+        (126, Some("Permission denied"))
+    );
+    assert_eq!(launch_reason(false, false, true), (1, None));
+    assert_eq!(
+        capture_result(Err::<(), _>(7), "", |_| panic!(), |e| e),
+        ("", 7)
+    );
+    assert_eq!(
+        capture_result(Ok::<_, ()>(("out", 8)), "", |v| v, |_| panic!()),
+        ("out", 8)
+    );
+    assert_eq!(required_path(Some(("", true)), true, || 2), Err(2));
+    assert_eq!(required_path(Some(("", true)), false, || panic!()), Ok(""));
+    assert_eq!(required_path::<u8, _>(None, false, || 1), Err(1));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn staged_manager_and_occupied_links_do_not_trigger_download_or_replacement() {
+    use policy::hosted_setup::*;
+    assert_eq!(
+        install_argument(7, "mise", &Install::Staged, |_, _| panic!()),
+        7
+    );
+    assert_eq!(install_argument(7, 2, &Install::Download, |n, m| n + m), 9);
+    assert_eq!(locate_tool(b"mise", || 1, || panic!()), Ok(1));
+    assert_eq!(
+        locate_tool(b"other", || panic!(), || Err::<u8, _>(21)),
+        Err(21)
+    );
+    assert_eq!(
+        link_result(bind_link(|| Ok(1), || false, |_| panic!()), || 1),
+        Err(1)
+    );
+    assert_eq!(
+        link_result(bind_link(|| Ok(1), || true, |_| Err(12)), || panic!()),
+        Err(12)
+    );
+    assert_eq!(selection_error(Some(71), || panic!()), 71);
+    assert_eq!(selection_error(None, || 1), 1);
+    assert_eq!(check_output(1, false, |_| panic!()), 1);
+    assert_eq!(check_output(1, true, |n| n + 1), 2);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn hosted_checksum_dispatch_retains_failure_and_delegation_skips_platform_lookup() {
+    use policy::hosted_setup::*;
+    assert_eq!(
+        platform_setting::<u8, _>("linux-x64", true, |_| panic!()),
+        Ok(None)
+    );
+    assert_eq!(
+        platform_setting("linux-x64", false, |key| Ok(key)),
+        Ok(Some("linux-x86_64"))
+    );
+    assert_eq!(
+        platform_setting::<u8, _>("macos-arm64", false, |_| Err(8)),
+        Err(8)
+    );
+    let unexpected = |_: u8| -> Result<(), u8> { panic!() };
+    assert_eq!(
+        perform_step(
+            19,
+            Setup::Checksum,
+            unexpected,
+            unexpected,
+            unexpected,
+            unexpected,
+            unexpected,
+            Err,
+            unexpected,
+            unexpected,
+            unexpected,
+            unexpected,
+            unexpected,
+            unexpected,
+            unexpected,
+            unexpected
+        ),
+        Err(19)
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn managed_registration_rejects_empty_and_incomplete_coverage() {
+    use policy::managed_check::*;
+    assert_eq!(project_edges(true, None::<u8>, |_| panic!()), Ok(()));
+    assert_eq!(
+        project_edges(false, None::<u8>, |_| panic!()),
+        Err("invalid project_edges")
+    );
+    assert_eq!(
+        record_seed(Err("manifest"), |_| panic!()),
+        Err("manifest".into())
+    );
+    assert_eq!(record_seed(Ok(None), |_| panic!()), Ok(()));
+    assert_eq!(
+        record_seed(Ok(Some(b"file")), |id| {
+            assert_eq!(id, b"file");
+            Err("decode".into())
+        }),
+        Err("decode".into())
+    );
+    assert_eq!(
+        collect_coverage(Some("test-execution"), Some("other"), "target", || panic!()),
+        Ok(())
+    );
+    assert_eq!(
+        collect_coverage(Some("test-execution"), Some("target"), "target", || Err(
+            "missing seeds".into()
+        )),
+        Err("missing seeds".into())
+    );
+    assert_eq!(require_coverage(Coverage::Complete, || panic!()), Ok(()));
+    assert_eq!(
+        require_coverage(Coverage::Empty, || panic!()),
+        Err("Cargo reported no local manifests".into())
+    );
+    assert_eq!(
+        require_coverage(Coverage::Missing, || "path".into()),
+        Err("path".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn managed_report_preserves_separator_escape_and_write_errors() {
+    use policy::managed_check::*;
+    assert_eq!(report_separator::<(), _>(true, || panic!()), Ok(()));
+    assert_eq!(
+        report_separator(false, || Err("separator")),
+        Err("separator")
+    );
+    assert_eq!(
+        report_unit((), 126, |_, b| Err(b), |_, _| panic!()),
+        Err(126)
+    );
+    assert_eq!(
+        report_unit((), 127, |_, _| panic!(), |_, u| Err(u)),
+        Err(127)
+    );
+    assert_eq!(
+        report_unit((), 0xd800, |_, _| panic!(), |_, u| Err(u)),
+        Err(0xd800)
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn batch_storage_defaults_and_rejections_precede_the_manager() {
+    use policy::ci_batch::*;
+    assert_eq!(
+        storage_path(Storage::Direct("custom"), || panic!()),
+        Ok(("custom", ""))
+    );
+    assert_eq!(
+        storage_path(Storage::Xdg("xdg"), || panic!()),
+        Ok(("xdg", "/mise"))
+    );
+    assert_eq!(
+        storage_path(Storage::Home, || Some("home")),
+        Ok(("home", "/.local/share/mise"))
+    );
+    assert_eq!(
+        storage_path::<u8, _>(Storage::Home, || None),
+        Err("HOME: parameter not set")
+    );
+    assert_eq!(storage_roots(0, None, None, None, 1, 2), [0, 1, 1, 2]);
+    assert_eq!(storage_roots(0, Some(3), None, Some(4), 1, 2), [0, 3, 3, 4]);
+    assert_eq!(storage_roots(0, None, Some(5), None, 1, 2), [0, 1, 5, 2]);
+    for (declared, conflict, flag, expected) in [
+        (
+            false,
+            None,
+            "",
+            Err("invalid batch installer declaration".to_string()),
+        ),
+        (true, Some(7), "bad", Ok(2)),
+        (
+            true,
+            None,
+            "bad",
+            Err("expected --with-rust or --with-rust=true|false".to_string()),
+        ),
+    ] {
+        let state = admit_request(
+            declared,
+            || {
+                assert!(declared);
+                Ok::<_, ()>(("ctx", conflict))
+            },
+            1,
+            flag.as_bytes(),
+        )
+        .unwrap();
+        let mut warning = None;
+        assert_eq!(
+            dispatch_request(state, |p| warning = Some(p), |_, _| panic!()),
+            expected
+        );
+        assert_eq!(warning, conflict);
+    }
+    let state =
+        admit_request(true, || Ok::<_, ()>(("ctx", None::<u8>)), 1, b"--with-rust").unwrap();
+    assert_eq!(
+        dispatch_request(
+            state,
+            |_| panic!(),
+            |c, r| {
+                assert_eq!((c, r), ("ctx", true));
+                Err("manager".into())
+            }
+        ),
+        Err("manager".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn batch_missing_or_denied_tools_cannot_fall_back_to_download() {
+    use policy::ci_batch::*;
+    assert!(
+        matches!(select_component(component(true,None::<u8>),||"missing".into(),|_|panic!()),Err(Failure::Error(s)) if s=="missing")
+    );
+    let mut fixed = None;
+    assert!(select_component(component(true, Some(42)), || panic!(), |p| fixed = Some(p)).is_ok());
+    assert!(
+        matches!(prepare_tool(fixed, |p| {assert_eq!(p,42);Ok(executable(false,||panic!()))}, ||"invalid".into(), ||panic!()),Err(Failure::Error(s)) if s=="invalid")
+    );
+    assert!(matches!(
+        prepare_tool(
+            fixed,
+            |_| Ok(executable(true, || false)),
+            || panic!(),
+            || panic!()
+        ),
+        Err(Failure::Child(1))
+    ));
+    assert!(matches!(
+        prepare_tool(fixed, |_| Err(Failure::Child(9)), || panic!(), || panic!()),
+        Err(Failure::Child(9))
+    ));
+    let mut downloaded = false;
+    assert!(prepare_tool(None::<u8>, |_| panic!(), || panic!(), || downloaded = true).is_ok());
+    assert!(downloaded);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn batch_stage_write_and_link_failures_keep_the_original_result() {
+    use policy::ci_batch::*;
+    assert_eq!(
+        install_directory::<_, u8, _, _>(false, 0, Some(1), || panic!(), |_| panic!()),
+        Ok(0)
+    );
+    assert_eq!(
+        install_directory(true, 0, None, || Err(8), |_| panic!()),
+        Err(8)
+    );
+    assert_eq!(
+        install_directory(true, 0, Some(1), || panic!(), |p| Err(p + 1)),
+        Err(2)
+    );
+    assert_eq!(
+        install_directory(true, 0, None, || Ok(3), |p| Err(p + 1)),
+        Err(4)
+    );
+    assert_eq!(trust_stage(false, 5, |_| panic!()), 5);
+    assert_eq!(trust_stage(true, 5, |x| x + 1), 6);
+    assert_eq!(cargo_directory(b"/a/bin/cargo"), 6);
+    assert_eq!(cargo_directory(b"cargo"), 5);
+    assert_eq!(cargo_directory(b"/cargo"), 0);
+    let mut tools = vec![("tool", None)];
+    append_sdk(&mut tools, None);
+    append_sdk(&mut tools, Some((1, 2)));
+    assert_eq!(
+        tools,
+        [("tool", None), ("cargo", Some(1)), ("rustc", Some(2))]
+    );
+    assert!(
+        publish_link(
+            binding(true, true, true),
+            || panic!(),
+            || panic!(),
+            || panic!()
+        )
+        .is_ok()
+    );
+    assert!(
+        matches!(publish_link(binding(false,false,true),||"occupied".into(),||panic!(),||panic!()),Err(Failure::Error(s)) if s=="occupied")
+    );
+    assert!(matches!(
+        publish_link(
+            binding(false, false, false),
+            || panic!(),
+            || Err(Failure::Child(7)),
+            || panic!()
+        ),
+        Err(Failure::Child(7))
+    ));
+    assert!(matches!(
+        publish_link(
+            binding(true, false, true),
+            || panic!(),
+            || panic!(),
+            || Err(Failure::Child(8))
+        ),
+        Err(Failure::Child(8))
+    ));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn batch_resolution_keeps_the_suffix_pending_and_rejects_active_links() {
+    use policy::ci_batch::*;
+    let mut stack = vec![(1, None)];
+    assert_eq!(
+        schedule_link(&mut stack, 2, None, |_| panic!(), || panic!()),
+        Ok(Some(2))
+    );
+    assert_eq!(
+        schedule_link(&mut stack, 3, Some(4), |link| *link == 3, || 5),
+        Ok(None)
+    );
+    assert_eq!(stack, [(1, None), (5, Some(3)), (4, None)]);
+    assert_eq!(resume_path(&mut stack, |_| panic!()), Some(4));
+    assert_eq!(
+        schedule_link(&mut stack, 3, Some(4), |_| false, || 6),
+        Err(3)
+    );
+    assert_eq!(stack, [(1, None), (5, Some(3))]);
+    let mut retired = None;
+    assert_eq!(resume_path(&mut stack, |p| retired = Some(p)), Some(5));
+    assert_eq!(retired, Some(3));
+    assert_eq!(resume_path(&mut stack, |_| panic!()), Some(1));
+    assert_eq!(resume_path(&mut stack, |_| panic!()), None);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn batch_recipe_keeps_unclosed_queries_and_fragments_and_stops_at_one_refresh() {
+    use policy::ci_batch::*;
+    let mut out = Vec::new();
+    assert_eq!(refresh_segment(&mut out, b"unclosed", None, b"id"), None);
+    assert_eq!(out, b"unclosed");
+    for (line, asset, refresh) in [
+        (&b"url=none rest"[..], None, false),
+        (&b"url=file?x rest"[..], Some(&b"file?x"[..]), false),
+        (&b"url=file#x rest"[..], Some(&b"file#x"[..]), false),
+        (&b"url=file rest"[..], Some(&b"file"[..]), true),
+    ] {
+        out.clear();
+        let end = line.len() - 5;
+        let next = refresh_segment(
+            &mut out,
+            line,
+            Some(RecipeMatch {
+                prefix: &line[..4],
+                after_prefix: &line[4..],
+                through_url: &line[..end],
+                after_url: &line[end..],
+                asset,
+            }),
+            b"id",
+        );
+        if refresh {
+            assert_eq!(next, None);
+            assert_eq!(out, b"url=file?request=id rest");
+        } else {
+            assert_eq!(next, Some(&line[4..]));
+            assert_eq!(out, b"url=");
+        }
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();

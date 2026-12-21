@@ -8,6 +8,47 @@ pub fn expand_link<T>(first:bool,target:T,suffix:T) -> (out:Option<(T,T)>)
     if first {Some((target,suffix))} else {None}
 }
 
+/// A stack keeps a link active while its target is being expanded. Its suffix
+/// retires the marker before the next component is read.
+pub fn schedule_link<T,I:FnOnce(&T)->bool,S:FnOnce()->T>(
+    stack:&mut Vec<(T,Option<T>)>, next:T, target:Option<T>, insert:I, suffix:S,
+) -> (out:Result<Option<T>,T>)
+    requires insert.requires((&next,)), suffix.requires(()),
+    ensures match target {
+        None => out == Ok(Some(next)) && final(stack)@ == old(stack)@,
+        Some(path) => match out {
+            Ok(None) => insert.ensures((&next,),true) && exists|tail:T| #[trigger] suffix.ensures((),tail)
+                && final(stack)@ == old(stack)@.push((tail,Some(next))).push((path,None)),
+            Err(p) => p == next && insert.ensures((&next,),false) && final(stack)@ == old(stack)@,
+            _ => false,
+        },
+    },
+{
+    let Some(path) = target else { return Ok(Some(next)); };
+    let first = insert(&next);
+    let tail = suffix();
+    assert(suffix.ensures((),tail));
+    let Some((target,rest)) = expand_link(first,path,tail) else { return Err(next); };
+    stack.push((rest,Some(next)));
+    stack.push((target,None));
+    Ok(None)
+}
+
+pub fn resume_path<T,R:FnOnce(T)>(stack:&mut Vec<(T,Option<T>)>, remove:R) -> (out:Option<T>)
+    requires forall|t:T| remove.requires((t,)),
+    ensures if old(stack)@.len() == 0 { out == None && final(stack)@ == old(stack)@ }
+        else {
+            let last = old(stack)@.last();
+            &&& final(stack)@ == old(stack)@.drop_last()
+            &&& out == Some(last.0)
+            &&& last.1.is_some() ==> remove.ensures((last.1.unwrap(),),())
+        },
+{
+    let (path,finished) = stack.pop()?;
+    if let Some(link) = finished { remove(link); }
+    Some(path)
+}
+
 pub fn refresh_asset(output:&mut Vec<u8>,through_url:&[u8],prefix:&[u8],asset:Option<&[u8]>,id:&[u8]) -> (done:bool)
     ensures done==(asset.is_some() && forall|i:int| 0<=i<asset.unwrap().len() ==>
         asset.unwrap()@[i]!=63 && asset.unwrap()@[i]!=35),
@@ -24,6 +65,40 @@ pub fn refresh_asset(output:&mut Vec<u8>,through_url:&[u8],prefix:&[u8],asset:Op
     }
     output.extend_from_slice(prefix);
     false
+}
+
+/// Native byte searches delimit one candidate. A line can receive at most
+/// one refresh. On a mismatch resume immediately after the organization prefix.
+pub struct RecipeMatch<'a> {
+    pub prefix:&'a [u8],
+    pub after_prefix:&'a [u8],
+    pub through_url:&'a [u8],
+    pub after_url:&'a [u8],
+    pub asset:Option<&'a [u8]>,
+}
+
+pub fn refresh_segment<'a>(output:&mut Vec<u8>,line:&'a [u8],found:Option<RecipeMatch<'a>>,id:&[u8])
+    -> (next:Option<&'a [u8]>)
+    ensures match found {
+        None => next == None && final(output)@ == old(output)@ + line@,
+        Some(m) => if m.asset.is_some() && (forall|i:int| 0 <= i < m.asset.unwrap().len() ==>
+            m.asset.unwrap()@[i] != 63 && m.asset.unwrap()@[i] != 35) {
+            next == None && final(output)@ == old(output)@ + m.through_url@ + b"?request="@ + id@ + m.after_url@
+        } else {
+            next == Some(m.after_prefix) && final(output)@ == old(output)@ + m.prefix@
+        },
+    },
+{
+    let Some(m) = found else {
+        output.extend_from_slice(line);
+        return None;
+    };
+    if refresh_asset(output,m.through_url,m.prefix,m.asset,id) {
+        output.extend_from_slice(m.after_url);
+        None
+    } else {
+        Some(m.after_prefix)
+    }
 }
 
 pub fn tool_target<T,E,F:FnOnce()->Result<T,E>>(fixed:Option<T>,lookup:F) -> (out:Result<T,E>)
@@ -147,6 +222,180 @@ pub fn storage<T>(custom: Option<T>, mise: Option<T>, xdg: Option<T>) -> (path: 
         Store::Mise => Storage::Direct(mise.expect("mise selected")),
         Store::Xdg => Storage::Xdg(xdg.expect("xdg selected")),
         Store::Home => Storage::Home,
+    }
+}
+
+pub fn storage_path<T,H:FnOnce()->Option<T>>(source:Storage<T>, home:H)
+    -> (out:Result<(T,&'static str),&'static str>)
+    requires home.requires(()),
+    ensures match source {
+        Storage::Direct(path) => out == Ok((path,"")),
+        Storage::Xdg(path) => out == Ok((path,"/mise")),
+        Storage::Home => match out {
+            Ok((path,suffix)) => home.ensures((),Some(path)) && suffix == "/.local/share/mise",
+            Err(msg) => home.ensures((),None) && msg == "HOME: parameter not set",
+        },
+    },
+{
+    match source {
+        Storage::Direct(path) => Ok((path,"")),
+        Storage::Xdg(path) => Ok((path,"/mise")),
+        Storage::Home => match home() {
+            Some(path) => Ok((path,"/.local/share/mise")),
+            None => Err("HOME: parameter not set"),
+        },
+    }
+}
+
+pub fn storage_roots<T:Copy>(data:T, installs:Option<T>, store:Option<T>, downloads:Option<T>,
+    default_installs:T, default_downloads:T) -> (out:[T;4])
+    ensures out[0] == data,
+        out[1] == installs.unwrap_or(default_installs),
+        out[2] == store.unwrap_or(out[1]),
+        out[3] == downloads.unwrap_or(default_downloads),
+{
+    let root = installs.unwrap_or(default_installs);
+    [data,root,store.unwrap_or(root),downloads.unwrap_or(default_downloads)]
+}
+
+pub fn dispatch_request<C,P,W:FnOnce(P),R:FnOnce(C,bool)->Result<u8,String>>(
+    state:RequestState<C,P>, warn:W, run:R,
+) -> (out:Result<u8,String>)
+    requires forall|p:P| warn.requires((p,)), forall|c:C,r:bool| run.requires((c,r)),
+    ensures match state {
+        RequestState::Invalid => out.is_err() && out->Err_0@ == "invalid batch installer declaration"@,
+        RequestState::Storage(p,_) => out == Ok(2u8) && warn.ensures((p,),()),
+        RequestState::Flags(_) => out.is_err() && out->Err_0@ == "expected --with-rust or --with-rust=true|false"@,
+        RequestState::Ready(c,r) => run.ensures((c,r),out),
+    },
+{
+    match state {
+        RequestState::Invalid => Err("invalid batch installer declaration".to_string()),
+        RequestState::Storage(path,_) => { warn(path); Ok(2) },
+        RequestState::Flags(_) => Err("expected --with-rust or --with-rust=true|false".to_string()),
+        RequestState::Ready(context,rust) => run(context,rust),
+    }
+}
+
+pub fn select_component<T,M:FnOnce()->String,S:FnOnce(T)>(
+    source:Component<T>, missing:M, select:S,
+) -> (out:Result<(),Failure>)
+    requires missing.requires(()), forall|t:T| select.requires((t,)),
+    ensures match source {
+        Component::Missing => match out { Err(Failure::Error(msg)) => missing.ensures((),msg), _ => false },
+        Component::Download => out == Ok(()),
+        Component::Fixed(path) => out == Ok(()) && select.ensures((path,),()),
+    },
+{
+    match source {
+        Component::Missing => Err(Failure::Error(missing())),
+        Component::Download => Ok(()),
+        Component::Fixed(path) => { select(path); Ok(()) },
+    }
+}
+
+pub fn prepare_tool<T,V:FnOnce(T)->Result<Admission,Failure>,I:FnOnce()->String,D:FnOnce()>(
+    fixed:Option<T>, validate:V, invalid:I, download:D,
+) -> (out:Result<(),Failure>)
+    requires forall|p:T| validate.requires((p,)), invalid.requires(()), download.requires(()),
+    ensures match fixed {
+        None => out == Ok(()) && download.ensures((),()),
+        Some(path) => match out {
+            Ok(()) => validate.ensures((path,),Ok(Admission::Allowed)),
+            Err(e) => validate.ensures((path,),Err(e)) || match e {
+                Failure::Child(code) => code == 1 && validate.ensures((path,),Ok(Admission::Denied)),
+                Failure::Error(msg) => validate.ensures((path,),Ok(Admission::Invalid)) && invalid.ensures((),msg),
+            },
+        },
+    },
+{
+    let Some(path) = fixed else { download(); return Ok(()); };
+    match validate(path)? {
+        Admission::Invalid => Err(Failure::Error(invalid())),
+        Admission::Denied => Err(Failure::Child(1)),
+        Admission::Allowed => Ok(()),
+    }
+}
+
+pub fn install_directory<T:Copy,E,A:FnOnce()->Result<T,E>,W:FnOnce(T)->Result<(),E>>(
+    hosted:bool, checkout:T, stage:Option<T>, allocate:A, write:W,
+) -> (out:Result<T,E>)
+    requires allocate.requires(()), forall|path:T| write.requires((path,)),
+    ensures if !hosted { out == Ok(checkout) } else {
+        match out {
+            Ok(path) => write.ensures((path,),Ok(())) && (if stage.is_some() { stage == Some(path) }
+                else { allocate.ensures((),Ok(path)) }),
+            Err(e) => match stage {
+                Some(path) => write.ensures((path,),Err(e)),
+                None => allocate.ensures((),Err(e)) || exists|path:T|
+                    #[trigger] allocate.ensures((),Ok(path)) && write.ensures((path,),Err(e)),
+            },
+        }
+    },
+{
+    if !hosted { return Ok(checkout); }
+    let path = match stage {
+        Some(path) => path,
+        None => {
+            let path = allocate()?;
+            assert(allocate.ensures((),Ok(path)));
+            path
+        },
+    };
+    write(path)?;
+    Ok(path)
+}
+
+pub fn publish_link<R:FnOnce()->String,C:FnOnce()->Result<(),Failure>,L:FnOnce()->Result<(),Failure>>(
+    action:Link, reject:R, create:C, replace:L,
+) -> (out:Result<(),Failure>)
+    requires reject.requires(()), create.requires(()), replace.requires(()),
+    ensures match action {
+        Link::Keep => out == Ok(()),
+        Link::Reject => match out { Err(Failure::Error(msg)) => reject.ensures((),msg), _ => false },
+        Link::Create => create.ensures((),out),
+        Link::Replace => replace.ensures((),out),
+    },
+{
+    match action {
+        Link::Keep => Ok(()),
+        Link::Reject => Err(Failure::Error(reject())),
+        Link::Create => create(),
+        Link::Replace => replace(),
+    }
+}
+
+pub fn trust_stage<T,F:FnOnce(T)->T>(hosted:bool, command:T, configure:F) -> (out:T)
+    requires configure.requires((command,)),
+    ensures if hosted { configure.ensures((command,),out) } else { out == command },
+{
+    if hosted { configure(command) } else { command }
+}
+
+pub fn cargo_directory(path:&[u8]) -> (end:usize)
+    ensures end <= path.len(), end < path.len() ==> path@[end as int] == 47,
+        forall|i:int| 0 <= i < path.len() && path@[i] == 47 ==> i <= end && end < path.len(),
+{
+    let mut i = path.len();
+    while i > 0
+        invariant i <= path.len(), forall|j:int| i <= j < path.len() ==> path@[j] != 47,
+        decreases i,
+    {
+        i -= 1;
+        if path[i] == 47 { return i; }
+    }
+    path.len()
+}
+
+pub fn append_sdk<'a,T>(tools:&mut Vec<(&'a str,Option<T>)>, sdk:Option<(T,T)>)
+    ensures final(tools)@ == match sdk {
+        None => old(tools)@,
+        Some((cargo,rustc)) => old(tools)@.push(("cargo",Some(cargo))).push(("rustc",Some(rustc))),
+    },
+{
+    if let Some((cargo,rustc)) = sdk {
+        tools.push(("cargo",Some(cargo)));
+        tools.push(("rustc",Some(rustc)));
     }
 }
 
@@ -314,14 +563,14 @@ pub use native::install;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{Component as ComponentSource, Failure, Link, Storage, binding, install_rust};
+    use super::{Failure, binding, install_rust};
     use crate::{
         template::{command_path_end, component_path, with_ci_manager},
         verified_bindings::native_policy::shell_exit,
     };
     use serde::Deserialize;
     use std::{
-        collections::{HashSet, VecDeque},
+        collections::HashSet,
         env,
         ffi::{OsStr, OsString},
         fs, io,
@@ -355,32 +604,26 @@ mod native {
         PathBuf::from(base)
     }
 
-    // verus-boundary bc17da5f956f91f27713bd7aa5898f6373fd20659304609d2e3667056abd704c Read the OS overrides and apply the verified storage precedence to native directory names.
+    // verus-boundary 8946598e570d6783b47692f93aefdcead92404401be988181faf96bdd10db5c8 Read OS variables for storage and storage_path and append the selected suffix.
     fn data_directory(name: &str) -> Result<PathBuf, String> {
         let custom = nonempty(name);
         let mise = nonempty("MISE_DATA_DIR");
         let xdg = nonempty("XDG_DATA_HOME");
-        Ok(match super::storage(custom, mise, xdg) {
-            Storage::Direct(path) => PathBuf::from(path),
-            Storage::Xdg(path) => with_suffix(path, "/mise"),
-            Storage::Home => with_suffix(
-                env::var_os("HOME").ok_or("HOME: parameter not set")?,
-                "/.local/share/mise",
-            ),
-        })
+        let (path, suffix) =
+            super::storage_path(super::storage(custom, mise, xdg), || env::var_os("HOME"))?;
+        Ok(with_suffix(path, suffix))
     }
 
     // Expand each existing symbolic link before traversing subsequent components,
     // including .. following a link. Absent suffixes still select a storage path.
-    // verus-boundary 677f88f6fb87dc5fd855015796d4b1cbd85d06ab54c03d4431c4cec13387f5b8 Read native path components and symlink targets, passing the active expansion set and deferred suffix to expand_link.
+    // verus-boundary 5d8039472b921a8c662e4fbfaca60a52c1cf23bae8f4bf970599cd778d24d17a Read path components, symlink targets and active set membership for resume_path and schedule_link.
     fn resolved(path: &Path, checkout: &Path) -> io::Result<PathBuf> {
         let mut current = checkout.to_owned();
-        let mut remaining = VecDeque::from([(path.to_owned(), None)]);
+        let mut remaining = vec![(path.to_owned(), None)];
         let mut expanding = HashSet::new();
-        while let Some((path, finished_link)) = remaining.pop_front() {
-            if let Some(link) = finished_link {
-                expanding.remove(&link);
-            }
+        while let Some(path) = super::resume_path(&mut remaining, |link| {
+            expanding.remove(&link);
+        }) {
             let mut parts = path.components();
             while let Some(part) = parts.next() {
                 match part {
@@ -391,22 +634,21 @@ mod native {
                     }
                     Component::Normal(name) => {
                         let next = current.join(name);
-                        if let Ok(target) = fs::read_link(&next) {
-                            let Some((target, suffix)) = super::expand_link(
-                                expanding.insert(next.clone()),
-                                target,
-                                parts.as_path().to_owned(),
-                            ) else {
-                                return Err(io::Error::other(format!(
-                                    "too many symbolic links: {}",
-                                    next.display()
-                                )));
-                            };
-                            remaining.push_front((suffix, Some(next)));
-                            remaining.push_front((target, None));
+                        let target = fs::read_link(&next).ok();
+                        let Some(ordinary) = super::schedule_link(
+                            &mut remaining,
+                            next,
+                            target,
+                            |link| expanding.insert(link.clone()),
+                            || parts.as_path().to_owned(),
+                        )
+                        .map_err(|link| {
+                            io::Error::other(format!("too many symbolic links: {}", link.display()))
+                        })?
+                        else {
                             break;
-                        }
-                        current = next;
+                        };
+                        current = ordinary;
                     }
                     Component::Prefix(_) => unreachable!(),
                 }
@@ -415,18 +657,21 @@ mod native {
         Ok(current)
     }
 
-    // verus-boundary 345af3b7c750a33fb50e2d9e63c0a1a3f3392efb832bc6118c161dc4210cc4e2 Read OS storage overrides and resolve native paths for storage_conflict in data, installs, store and downloads order.
+    // verus-boundary f0671e81786a1b0c5b60f986ac019b4834d304e54293c8cb7faf5ebcb292942c Read overrides and supply resolved path observations for storage_roots and storage_conflict.
     fn checkout_storage(data: &Path, checkout: &Path) -> Result<Option<PathBuf>, String> {
-        let installs = nonempty("MISE_INSTALLS_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| data.join("installs"));
-        let store = nonempty("MISE_INSTALL_STORE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| installs.clone());
-        let downloads = nonempty("MISE_DOWNLOADS_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| data.join("downloads"));
-        let paths = [data, &installs, &store, &downloads];
+        let installs = nonempty("MISE_INSTALLS_DIR").map(PathBuf::from);
+        let store = nonempty("MISE_INSTALL_STORE_DIR").map(PathBuf::from);
+        let downloads = nonempty("MISE_DOWNLOADS_DIR").map(PathBuf::from);
+        let default_installs = data.join("installs");
+        let default_downloads = data.join("downloads");
+        let paths = super::storage_roots(
+            data,
+            installs.as_deref(),
+            store.as_deref(),
+            downloads.as_deref(),
+            &default_installs,
+            &default_downloads,
+        );
         super::storage_conflict(|i| {
             let target = resolved(paths[i], checkout).map_err(|e| e.to_string())?;
             let inside = target.starts_with(checkout);
@@ -435,31 +680,35 @@ mod native {
     }
 
     // The caller's public hosted recipe refreshes organization release redirects only.
-    // verus-boundary aa81f54e77823b5a50324666e151117bb4ae3b274ad4d2fddde54606d14212b2 Find native line, URL, quote and release path slices and supply each matched candidate to refresh_asset.
+    // verus-boundary 6be2f7646316ead52f477d31116c65ecb8e9d45ccdde2f5e991c73e564bd901d Locate line, URL, quote and release path slices for refresh_segment.
     fn fresh_recipe(source: &[u8], id: &[u8]) -> Vec<u8> {
         const PREFIX: &[u8] = b"url = \"https://github.com/chrono-harness/";
         const DOWNLOAD: &[u8] = b"/releases/download/";
         let mut out = Vec::with_capacity(source.len());
         for original in source.split_inclusive(|b| *b == b'\n') {
-            let mut line = original;
-            while let Some(start) = line.windows(PREFIX.len()).position(|bytes| bytes == PREFIX) {
-                let after = start + PREFIX.len();
-                let Some(length) = line[after..].iter().position(|b| *b == b'"') else {
-                    break;
-                };
-                let end = after + length;
-                let url = &line[after..end];
-                let matched = url
-                    .windows(DOWNLOAD.len())
-                    .rposition(|bytes| bytes == DOWNLOAD)
-                    .map(|offset| &url[offset + DOWNLOAD.len()..]);
-                if super::refresh_asset(&mut out, &line[..end], &line[..after], matched, id) {
-                    line = &line[end..];
-                    break;
-                }
-                line = &line[after..];
+            let mut remaining = Some(original);
+            while let Some(line) = remaining {
+                let found = line
+                    .windows(PREFIX.len())
+                    .position(|bytes| bytes == PREFIX)
+                    .and_then(|start| {
+                        let after = start + PREFIX.len();
+                        let end = after + line[after..].iter().position(|b| *b == b'"')?;
+                        let url = &line[after..end];
+                        let asset = url
+                            .windows(DOWNLOAD.len())
+                            .rposition(|bytes| bytes == DOWNLOAD)
+                            .map(|offset| &url[offset + DOWNLOAD.len()..]);
+                        Some(super::RecipeMatch {
+                            prefix: &line[..after],
+                            after_prefix: &line[after..],
+                            through_url: &line[..end],
+                            after_url: &line[end..],
+                            asset,
+                        })
+                    });
+                remaining = super::refresh_segment(&mut out, line, found, id);
             }
-            out.extend_from_slice(line);
         }
         out
     }
@@ -491,7 +740,7 @@ mod native {
         Ok(OsString::from_vec(path))
     }
 
-    // verus-boundary 4088c12aa589cd43dc0a324889f178b9f2bb8341f46f5a3a33fa3f829b428c2b Resolve OS variables and run native mise and link operations through component, executable, install_batch, tool_target and binding.
+    // verus-boundary 8a2ce0274063c8f0b1e8efa10591869307c1ef4b509e60d4c56a655432609cf8 Map tools, inspect paths and execute directory, command and link effects through prepare_tool, install_directory, install_batch and publish_link.
     fn batch(
         request: &Request,
         checkout: &Path,
@@ -505,79 +754,72 @@ mod native {
         let mut fallback = Vec::new();
         let mut selected = std::collections::BTreeMap::new();
         for (name, variable) in &request.components {
-            match super::component(hosted, nonempty(variable)) {
-                ComponentSource::Missing => {
-                    return Err(Failure::Error(format!(
-                        "{variable}: missing fixed {name} from the installation Action"
-                    )));
-                }
-                ComponentSource::Download => (),
-                ComponentSource::Fixed(path) => {
+            super::select_component(
+                super::component(hosted, nonempty(variable)),
+                || format!("{variable}: missing fixed {name} from the installation Action"),
+                |path| {
                     selected.insert(name, path);
-                }
-            }
+                },
+            )?;
         }
         for name in &request.tools {
             tools.push((name.as_str(), selected.remove(name)));
         }
         for (name, fixed) in &tools {
-            if let Some(path) = fixed {
-                let mut prefix = nonempty("RUNNER_TEMP")
-                    .ok_or_else(|| Failure::Error("RUNNER_TEMP: missing runner temp".into()))?;
-                prefix.push("/chrono-component.");
-                let valid = component_path(
-                    path.as_bytes(),
-                    prefix.as_bytes(),
-                    format!("/{name}").as_bytes(),
-                );
-                match super::executable(valid, || {
-                    rustix::fs::access(Path::new(path), rustix::fs::Access::EXEC_OK).is_ok()
-                }) {
-                    super::Admission::Invalid => {
-                        return Err(Failure::Error(format!("Invalid verified {name} path")));
-                    }
-                    super::Admission::Denied => return Err(Failure::Child(1)),
-                    super::Admission::Allowed => (),
-                }
-            } else {
-                fallback.push(format!("http:{name}"));
-            }
-        }
-        let staged;
-        let directory = if hosted {
-            let path = match stage {
-                Some(dir) => dir,
-                None => {
-                    let parent = env::var_os("RUNNER_TEMP")
-                        .ok_or_else(|| Failure::Error("RUNNER_TEMP: parameter not set".into()))?;
-                    staged = tempfile::Builder::new()
-                        .prefix(&request.stage_prefix)
-                        .rand_bytes(8)
-                        .tempdir_in(parent)?;
-                    staged.path()
-                }
-            };
-            fs::write(
-                path.join("mise.toml"),
-                fresh_recipe(
-                    &fs::read(checkout.join(&request.recipe))?,
-                    path.file_name().unwrap().as_bytes(),
-                ),
+            super::prepare_tool(
+                fixed.as_ref(),
+                |path| {
+                    let mut prefix = nonempty("RUNNER_TEMP")
+                        .ok_or_else(|| Failure::Error("RUNNER_TEMP: missing runner temp".into()))?;
+                    prefix.push("/chrono-component.");
+                    let valid = component_path(
+                        path.as_bytes(),
+                        prefix.as_bytes(),
+                        format!("/{name}").as_bytes(),
+                    );
+                    Ok(super::executable(valid, || {
+                        rustix::fs::access(Path::new(path), rustix::fs::Access::EXEC_OK).is_ok()
+                    }))
+                },
+                || format!("Invalid verified {name} path"),
+                || fallback.push(format!("http:{name}")),
             )?;
-            path
-        } else {
-            checkout
-        };
+        }
+        let mut staged = None;
+        let directory = super::install_directory(
+            hosted,
+            checkout,
+            stage,
+            || {
+                let parent = env::var_os("RUNNER_TEMP")
+                    .ok_or_else(|| Failure::Error("RUNNER_TEMP: parameter not set".into()))?;
+                let dir = tempfile::Builder::new()
+                    .prefix(&request.stage_prefix)
+                    .rand_bytes(8)
+                    .tempdir_in(parent)?;
+                Ok::<_, Failure>(staged.insert(dir).path())
+            },
+            |path| {
+                fs::write(
+                    path.join("mise.toml"),
+                    fresh_recipe(
+                        &fs::read(checkout.join(&request.recipe))?,
+                        path.file_name().unwrap().as_bytes(),
+                    ),
+                )?;
+                Ok(())
+            },
+        )?;
         let manager_command = |cwd: &Path| {
             let mut cmd = Command::new(manager);
             cmd.current_dir(cwd).env("MISE_DATA_DIR", data);
-            if hosted {
+            super::trust_stage(hosted, cmd, |mut cmd| {
                 let mut trusted = checkout.as_os_str().to_owned();
                 trusted.push(":");
                 trusted.push(directory);
                 cmd.env("MISE_TRUSTED_CONFIG_PATHS", trusted);
-            }
-            cmd
+                cmd
+            })
         };
         let sdk = super::install_batch(
             rust,
@@ -588,10 +830,7 @@ mod native {
                     true,
                 )?;
                 let cargo_bytes = cargo.as_bytes();
-                let directory_end = cargo_bytes
-                    .iter()
-                    .rposition(|b| *b == b'/')
-                    .unwrap_or(cargo_bytes.len());
+                let directory_end = super::cargo_directory(cargo_bytes);
                 let rustc = with_suffix(
                     OsString::from_vec(cargo_bytes[..directory_end].to_vec()),
                     "/rustc",
@@ -607,10 +846,7 @@ mod native {
                 .map(|_| ())
             },
         )?;
-        if let Some((cargo, rustc)) = sdk {
-            tools.push(("cargo", Some(cargo)));
-            tools.push(("rustc", Some(rustc)));
-        }
+        super::append_sdk(&mut tools, sdk);
         let bin = checkout.join(".chrono-harness/bin");
         fs::create_dir_all(&bin)?;
         for (name, fixed) in tools {
@@ -619,33 +855,32 @@ mod native {
             })?;
             let link = bin.join(name);
             let old = fs::read_link(&link).ok();
-            match binding(
-                old.is_some(),
-                old.as_ref().map(|p| p.as_os_str()) == Some(target.as_os_str()),
-                link.exists(),
-            ) {
-                Link::Keep => (),
-                Link::Reject => {
-                    return Err(Failure::Error(format!(
+            super::publish_link(
+                binding(
+                    old.is_some(),
+                    old.as_ref().map(|p| p.as_os_str()) == Some(target.as_os_str()),
+                    link.exists(),
+                ),
+                || {
+                    format!(
                         "Cannot install {name}: .chrono-harness/bin/{name} already exists and is not a symlink"
-                    )));
-                }
-                Link::Create => symlink(&target, &link)?,
-                Link::Replace => {
+                    )
+                },
+                || symlink(&target, &link).map_err(Failure::from),
+                || {
                     let mut cmd = Command::new("ln");
-                    child(cmd.arg("-sfn").arg(&target).arg(&link), false)?;
-                }
-            }
+                    child(cmd.arg("-sfn").arg(&target).arg(&link), false).map(|_| ())
+                },
+            )?;
         }
         Ok(())
     }
 
-    // verus-boundary 78ae78726c25c7aee08a888c98545b5ef1809424d0a31772da0fcaff71fb515c Decode the batch file and OS flags for declared and admit_request, render diagnostics and supply the admitted context to with_ci_manager.
+    // verus-boundary e53a598fc0b35f5f2f1100fe46ce26fc8872b94789c794846d178f78505727cb Decode the request, provide path observations to admit_request and supply diagnostics and the manager to dispatch_request.
     pub fn install(request_path: &Path, flags: &[OsString]) -> Result<u8, String> {
         let request: Request =
             serde_json::from_slice(&fs::read(request_path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-        use super::RequestState;
         let valid = super::declared(
             request.storage_override.as_bytes(),
             request.stage_prefix.as_bytes(),
@@ -663,33 +898,30 @@ mod native {
             flags.len(),
             flags.first().map_or(&[][..], |flag| flag.as_bytes()),
         )?;
-        let ((checkout, data), rust) = match state {
-            RequestState::Invalid => return Err("invalid batch installer declaration".into()),
-            RequestState::Storage(inside, _) => {
+        super::dispatch_request(
+            state,
+            |inside| {
                 eprintln!(
                     "Choose a mise storage directory outside the checkout: {}",
                     inside.display()
-                );
-                return Ok(2);
-            }
-            RequestState::Flags(_) => {
-                return Err("expected --with-rust or --with-rust=true|false".into());
-            }
-            RequestState::Ready(context, rust) => (context, rust),
-        };
-        with_ci_manager(
-            &request.stage_prefix,
-            Some(data.as_os_str()),
-            |manager, stage, hosted, _| {
-                super::batch_result(batch(
-                    &request,
-                    &checkout,
-                    &data,
-                    manager,
-                    stage,
-                    hosted,
-                    install_rust(hosted, rust),
-                ))
+                )
+            },
+            |(checkout, data), rust| {
+                with_ci_manager(
+                    &request.stage_prefix,
+                    Some(data.as_os_str()),
+                    |manager, stage, hosted, _| {
+                        super::batch_result(batch(
+                            &request,
+                            &checkout,
+                            &data,
+                            manager,
+                            stage,
+                            hosted,
+                            install_rust(hosted, rust),
+                        ))
+                    },
+                )
             },
         )
     }
