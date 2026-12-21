@@ -22,7 +22,7 @@ pub fn available() -> Result<bool, String> {
 
 /// The helper replaces itself with the actual target, preserving the operation PID and native streams.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f2f30c12e134db5cd48779eb1aeef82513c4d88c4aafee190585f28c578e3c8a Configure the native process, environment and child-only pre_exec descriptors from carrier_source.
+// verus-boundary c2152432459a047a47ddb56f1a6d8c2ce00419cdc3f4544d645b2c53c8683fbf Build OS commands for carrier_source and carrier_command and configure child-only descriptors via pre_exec.
 pub fn command(
     root: &Path,
     program: &Path,
@@ -32,28 +32,31 @@ pub fn command(
     let inherited = std::env::var_os(ENV);
     let leases = crate::retention::active_descriptors()?;
     let carrier = carrier_source(inherited, leases.len());
-    let mut cmd = if !matches!(carrier, Carrier::None) {
-        let current_path = std::env::var_os("PATH").ok_or("PATH is missing")?;
-        let search = current_path.to_str().ok_or("non UTF-8 PATH")?;
-        let runtime = crate::files::resolve_program(root, "chrono-harness", Some(search))?;
-        let mut cmd = Command::new(runtime);
-        cmd.arg("exec-with-descriptors-v1").arg(program);
+    let prepare = |mut cmd: Command| {
+        cmd.current_dir(root).args(args).env_clear();
+        cmd.envs(
+            environment
+                .iter()
+                .filter(|(key, _)| key.as_os_str() != OsStr::new(ENV)),
+        );
         cmd
-    } else {
-        Command::new(program)
     };
-    cmd.current_dir(root).args(args).env_clear();
-    cmd.envs(
-        environment
-            .iter()
-            .filter(|(key, _)| key.as_os_str() != OsStr::new(ENV)),
-    );
-    match carrier {
-        Carrier::None => (),
-        Carrier::Inherited(value) => {
+    carrier_command(
+        carrier,
+        || prepare(Command::new(program)),
+        || {
+            let current_path = std::env::var_os("PATH").ok_or("PATH is missing")?;
+            let search = current_path.to_str().ok_or("non UTF-8 PATH")?;
+            let runtime = crate::files::resolve_program(root, "chrono-harness", Some(search))?;
+            let mut cmd = Command::new(runtime);
+            cmd.arg("exec-with-descriptors-v1").arg(program);
+            Ok(prepare(cmd))
+        },
+        |mut cmd, value| {
             cmd.env(ENV, value);
-        }
-        Carrier::Leases(inherited) => {
+            cmd
+        },
+        |mut cmd, inherited| {
             use std::{io, os::fd::AsRawFd, os::unix::process::CommandExt};
             let mut carrier = Vec::new();
             if let Some(inherited) = inherited {
@@ -75,9 +78,9 @@ pub fn command(
                     Ok(())
                 });
             }
-        }
-    }
-    Ok(cmd)
+            Ok(cmd)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -87,6 +90,28 @@ use vstd::prelude::*;
 
 verus! {
 enum Carrier<T> { None, Inherited(T), Leases(Option<T>) }
+
+fn carrier_command<T,C,E,D,W,I,L>(carrier:Carrier<T>, direct:D, wrapped:W, inherit:I, leases:L)
+    -> (out:Result<C,E>)
+    where D:FnOnce()->C, W:FnOnce()->Result<C,E>, I:FnOnce(C,T)->C, L:FnOnce(C,Option<T>)->Result<C,E>,
+    requires direct.requires(()), wrapped.requires(()),
+        forall|c:C,t:T| inherit.requires((c,t)), forall|c:C,t:Option<T>| leases.requires((c,t)),
+    ensures match carrier {
+        Carrier::None => out.is_ok() && direct.ensures((),out->Ok_0),
+        Carrier::Inherited(value) => (out.is_err() && wrapped.ensures((),out))
+            || (exists|cmd:C| #[trigger] wrapped.ensures((),Ok::<C,E>(cmd))
+                && out.is_ok() && inherit.ensures((cmd,value),out->Ok_0)),
+        Carrier::Leases(values) => (out.is_err() && wrapped.ensures((),out))
+            || (exists|cmd:C| #[trigger] wrapped.ensures((),Ok::<C,E>(cmd))
+                && leases.ensures((cmd,values),out)),
+    },
+{
+    match carrier {
+        Carrier::None => Ok(direct()),
+        Carrier::Inherited(value) => Ok(inherit(wrapped()?,value)),
+        Carrier::Leases(values) => leases(wrapped()?,values),
+    }
+}
 
 fn carrier_source<T>(inherited: Option<T>, leases: usize) -> (source: Carrier<T>)
     ensures (source is None) == (inherited.is_none() && leases == 0),

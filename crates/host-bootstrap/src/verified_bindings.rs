@@ -43,8 +43,9 @@ pub mod retention;
 #[cfg(not(verus_keep_ghost))]
 pub mod retention {
     pub use crate::retention::{
-        acquired, complete_once, descriptor_batch, descriptor_pages, filename, read_lease, reply,
-        reserved_write, session, transfer,
+        acquired, close_publication, complete_once, descriptor_batch, descriptor_pages, filename,
+        live_session, read_lease, receive_rights, reply, reserved_write, retained_handle,
+        send_request, session, transfer,
     };
 }
 

@@ -33,7 +33,7 @@ impl Drop for Session {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Session {
-    // verus-boundary baa9f05047e47e9bb42a8068592d285684f6e22aca6eade61e9c5f77bf608012 Supply a weak-cache lookup, socket pair and chrono-harness subprocess to session.
+    // verus-boundary 3b04fb74561e4547f4d88adf5c7d2c8bd425562cf6f9f4894d168017269369af Supply native weak reference counts to live_session and create a retained-artifacts child only through session.
     fn open(root: &Path) -> Result<Client, String> {
         SESSIONS.with(|sessions| {
             let mut sessions = sessions.borrow_mut();
@@ -52,16 +52,18 @@ impl Session {
                     output,
                     child,
                 }));
-                sessions.retain(|_, weak| weak.strong_count() > 0);
+                sessions.retain(|_, weak| live_session(weak.strong_count()));
                 sessions.insert(root.to_owned(), Rc::downgrade(&session));
                 Ok(session)
             })
         })
     }
-    // verus-boundary 3d2b554c1ecfe4bca7b638496fc95066d4d6eb118ef16289cd3d7672f1cccda0 Serialize one JSON request and supply read_until bytes, child wait and response decoder to reply.
+    // verus-boundary 4b90102b84d6380c463fac314892b8d8a75bac4dea71d0b084498f808fa8dc85 Encode JSON and exchange a line over the native socket for send_request and reply.
     fn call<T: serde::de::DeserializeOwned>(&mut self, op: Value) -> Result<T, String> {
-        serde_json::to_writer(&mut self.socket, &op).map_err(|e| e.to_string())?;
-        self.socket.write_all(b"\n").map_err(|e| e.to_string())?;
+        send_request(
+            serde_json::to_writer(&mut self.socket, &op).map_err(|e| e.to_string()),
+            || self.socket.write_all(b"\n").map_err(|e| e.to_string()),
+        )?;
         let mut line = Vec::new();
         self.output
             .read_until(b'\n', &mut line)
@@ -81,7 +83,7 @@ impl Session {
     fn publication<T: serde::de::DeserializeOwned>(&mut self, action: Value) -> Result<T, String> {
         self.call(json!({"operation":"publication","action":action}))
     }
-    // verus-boundary 1c1a4cab46de588d7253f08fd68b2c4790eac4336ec3d16f19bf70a8e43fb968 Supply recvmsg, SCM_RIGHTS and CLOEXEC observations to descriptor_pages, descriptor_batch and transfer.
+    // verus-boundary aa2f23411cd571bb7a0a8d2f02d9050b63c36ac794bbbd92f84a85519100e2c8 Supply recvmsg flags and marker to receive_rights before extracting native SCM_RIGHTS for descriptor_batch and descriptor_pages.
     fn append_descriptors(&mut self, result: &mut Vec<OwnedFd>) -> Result<(), String> {
         use rustix::net::{
             RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recvmsg,
@@ -107,52 +109,48 @@ impl Session {
                     flags,
                 )
                 .map_err(|e| e.to_string())?;
-                if !transfer(
+                receive_rights(
                     msg.bytes,
                     marker[0],
                     msg.flags.contains(ReturnFlags::CTRUNC),
-                ) {
-                    return Err("invalid retained descriptor transfer".into());
-                }
-                let before = result.len();
-                for control in controls.drain() {
-                    if let RecvAncillaryMessage::ScmRights(fds) = control {
-                        for fd in fds {
-                            rustix::io::fcntl_setfd(fd.as_fd(), rustix::io::FdFlags::CLOEXEC)
-                                .map_err(|e| e.to_string())?;
-                            result.push(fd);
+                    || {
+                        let before = result.len();
+                        for control in controls.drain() {
+                            if let RecvAncillaryMessage::ScmRights(fds) = control {
+                                for fd in fds {
+                                    rustix::io::fcntl_setfd(
+                                        fd.as_fd(),
+                                        rustix::io::FdFlags::CLOEXEC,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    result.push(fd);
+                                }
+                            }
                         }
-                    }
-                }
-                Ok(result.len() - before)
+                        Ok(result.len() - before)
+                    },
+                )
             })
         })
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e71e3761fa6882ab204549c2f79ec9104ed3037a0d1c97abef9cea82400a84c7 Supply thread-local weak clients and owned Unix descriptors to visit_until.
+// verus-boundary e9e4927a14a74dc7ad758e834574ddb47ee6f7ce7f95a0df62cc9175919427ce Visit weak OS sessions and collect OwnedFd values via descriptor_step and descriptor_result.
 pub(crate) fn active_descriptors() -> Result<Vec<OwnedFd>, String> {
     SESSIONS.with(|sessions| {
-        use crate::files::{Visit, visit_until};
         let sessions = sessions.borrow();
         let clients = sessions.values().filter_map(Weak::upgrade);
-        match visit_until(
+        descriptor_result(crate::files::visit_until(
             (clients, Vec::new()),
             sessions.len(),
-            |(mut remaining, mut fds)| {
-                let Some(client) = remaining.next() else {
-                    return Visit::Stop(Ok(fds));
-                };
-                let result = client.borrow_mut().append_descriptors(&mut fds);
-                match result {
-                    Ok(()) => Visit::Next((remaining, fds)),
-                    Err(error) => Visit::Stop(Err(error)),
-                }
+            |(mut remaining, fds)| {
+                let next = remaining.next();
+                descriptor_step(remaining, next, fds, |client, mut fds| {
+                    client.borrow_mut().append_descriptors(&mut fds)?;
+                    Ok(fds)
+                })
             },
-        ) {
-            Visit::Next((_, fds)) => Ok(fds),
-            Visit::Stop(result) => result,
-        }
+        ))
     })
 }
 #[cfg(not(verus_keep_ghost))]
@@ -182,15 +180,14 @@ pub struct Publication {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Drop for Publication {
-    // verus-boundary f090a06bbdbf6b6710e9b7ac3927c76c1fe6a5ed3f7961c90387777eb8b8bc80 Send the JSON close request when take_close consumes an active lease.
+    // verus-boundary 61739b02396091f0292fe21b917085266a010e7615282ff1f41ade4a947f9f83 Supply the native close request to close_publication before dropping the Rust guard.
     fn drop(&mut self) {
-        if take_close(&mut self.open) {
-            let _: Result<(), _> = self
-                .scope
+        let _ = close_publication(&mut self.open, || {
+            self.scope
                 .client
                 .borrow_mut()
-                .publication(json!({"kind":"close","path":self.path}));
-        }
+                .publication(json!({"kind":"close","path":self.path}))
+        });
     }
 }
 #[cfg(not(verus_keep_ghost))]
@@ -246,7 +243,7 @@ impl Scope {
             .borrow_mut()
             .publication(json!({"kind":"settle","slot":slot,"path":path}))
     }
-    // verus-boundary 14d6e955610034d92103b52b51715b3066c51da0532426b13d899fd37e6fb5bb Supply read-selected and retain-read requests to read_lease and attach the returned token.
+    // verus-boundary 82789fa68ac08be94ec870aa807f8f767190db5b77aed83276966b40a92ea922 Dispatch native retention calls for read_lease and wrap the returned token via retained_handle.
     pub fn read(&self, path: &str, slot: Option<&str>) -> Result<Option<Read>, String> {
         let token: Option<u64> = read_lease(
             slot,
@@ -261,7 +258,7 @@ impl Scope {
                     .call(json!({"operation":"retain-read","path":path}))
             },
         )?;
-        Ok(token.map(|token| Read {
+        Ok(retained_handle(token, |token| Read {
             client: self.client.clone(),
             token,
         }))
@@ -368,8 +365,86 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::files::Visit;
+#[cfg(not(verus_keep_ghost))]
+use crate::files::Visit;
+
 verus! {
 pub const BATCH: usize = 32;
+
+fn descriptor_step<S,C,T,E,F:FnOnce(C,T)->Result<T,E>>(remaining:S, next:Option<C>, fds:T, append:F)
+    -> (out:Visit<(S,T),Result<T,E>>)
+    requires forall|c:C| append.requires((c,fds)),
+    ensures match next {
+        None => out == Visit::Stop(Ok(fds)),
+        Some(c) => match out {
+            Visit::Next((rest,all)) => rest == remaining && append.ensures((c,fds),Ok::<T,E>(all)),
+            Visit::Stop(Err(error)) => append.ensures((c,fds),Err::<T,E>(error)),
+            _ => false,
+        },
+    },
+{
+    let Some(client) = next else { return Visit::Stop(Ok(fds)); };
+    match append(client,fds) {
+        Ok(all) => Visit::Next((remaining,all)),
+        Err(e) => Visit::Stop(Err(e)),
+    }
+}
+
+fn descriptor_result<S,T,E>(visited:Visit<(S,T),Result<T,E>>) -> (out:Result<T,E>)
+    ensures out == match visited {
+        Visit::Next((_,fds)) => Ok(fds),
+        Visit::Stop(result) => result,
+    },
+{
+    match visited {
+        Visit::Next((_,fds)) => Ok(fds),
+        Visit::Stop(result) => result,
+    }
+}
+
+pub fn live_session(strong:usize) -> (keep:bool)
+    ensures keep == (strong > 0),
+{ strong > 0 }
+
+pub fn send_request<E,N:FnOnce()->Result<(),E>>(encoded:Result<(),E>, newline:N) -> (out:Result<(),E>)
+    requires newline.requires(()),
+    ensures match encoded { Err(e) => out == Err(e), Ok(()) => newline.ensures((),out) },
+{
+    encoded?;
+    newline()
+}
+
+pub fn receive_rights<F:FnOnce()->Result<usize,String>>(bytes:usize, marker:u8, truncated:bool,
+    receive:F) -> (out:Result<usize,String>)
+    requires receive.requires(()),
+    ensures if bytes == 1 && marker == 1 && !truncated { receive.ensures((),out) }
+        else { out.is_err() && out->Err_0@ == "invalid retained descriptor transfer"@ },
+{
+    if !transfer(bytes,marker,truncated) {
+        return Err("invalid retained descriptor transfer".to_string());
+    }
+    receive()
+}
+
+pub fn close_publication<E,F:FnOnce()->Result<(),E>>(open:&mut bool, close:F)
+    -> (out:Result<(),E>)
+    requires close.requires(()),
+    ensures !*final(open), if *old(open) { close.ensures((),out) } else { out == Ok(()) },
+{
+    if take_close(open) { close() } else { Ok(()) }
+}
+
+pub fn retained_handle<T,H,F:FnOnce(T)->H>(token:Option<T>, create:F) -> (out:Option<H>)
+    requires forall|t:T| create.requires((t,)),
+    ensures match token {
+        Some(t) => out.is_some() && create.ensures((t,),out.unwrap()),
+        None => out.is_none(),
+    },
+{
+    match token { Some(t) => Some(create(t)), None => None }
+}
 
 pub fn transfer(bytes: usize, marker: u8, truncated: bool) -> (ok: bool)
     ensures ok == (bytes == 1 && marker == 1 && !truncated),

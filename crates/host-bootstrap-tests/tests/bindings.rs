@@ -856,6 +856,39 @@ fn storage_rejection_precedes_flags_and_stops_at_the_first_conflict() {
 }
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn retained_session_checks_framing_before_using_descriptors() {
+    use policy::retention::*;
+    assert!(!live_session(0));
+    assert!(live_session(1));
+    assert_eq!(send_request(Err("json"), || panic!()), Err("json"));
+    assert_eq!(send_request(Ok(()), || Err("newline")), Err("newline"));
+    for (n, marker, truncated) in [(1, 1, true), (0, 1, false), (1, 0, false)] {
+        assert!(receive_rights(n, marker, truncated, || panic!()).is_err());
+    }
+    assert_eq!(receive_rights(1, 1, false, || Ok(3)), Ok(3));
+    assert_eq!(
+        receive_rights(1, 1, false, || Err("io".into())),
+        Err("io".into())
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn retained_handles_close_once_even_after_a_lost_reply() {
+    use policy::retention::*;
+    assert_eq!(retained_handle(None::<u8>, |_| panic!()), None::<u8>);
+    assert_eq!(retained_handle(Some(7), |token| token + 1), Some(8));
+    let mut active = true;
+    assert_eq!(close_publication(&mut active, || Err("lost")), Err("lost"));
+    assert!(!active);
+    assert_eq!(close_publication::<(), _>(&mut active, || panic!()), Ok(()));
+    active = true;
+    assert_eq!(complete_once(&mut active, || Err("io")), Err("io"));
+    assert_eq!(close_publication::<(), _>(&mut active, || panic!()), Ok(()));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn profile_preserves_registration_sources_and_operation_roles() {
     use chrono_host_bootstrap::profile::*;
     let first = vec!["prepare".into()];
