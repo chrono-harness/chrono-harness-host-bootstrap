@@ -15,6 +15,85 @@ use vstd::prelude::*;
 
 verus! {
 
+pub fn admitted_origin<'a,F:FnOnce()->String>(valid:bool,path:&'a str,invalid:F)
+    -> (out:Result<&'a str,String>)
+    requires invalid.requires(()),
+    ensures if valid { out == Ok(path) } else { out.is_err() && invalid.ensures((),out->Err_0) },
+{
+    if valid { Ok(path) } else { Err(invalid()) }
+}
+
+pub fn when_present<T,E,F:FnOnce(T)->Result<(),E>>(item:Option<T>, apply:F) -> (out:Result<(),E>)
+    requires forall|t:T| apply.requires((t,)),
+    ensures match item { Some(t) => apply.ensures((t,),out), None => out == Ok(()) },
+{
+    match item { Some(t) => apply(t), None => Ok(()) }
+}
+
+pub fn bind_check<T,E,F:FnOnce()->E,A:FnOnce(T)>(
+    check:T, empty:bool, matched:bool, present:bool, invalid:F, append:A,
+) -> (out:Result<(),E>)
+    requires invalid.requires(()), append.requires((check,)),
+    ensures if empty { out.is_err() && invalid.ensures((),out->Err_0) }
+        else { out == Ok(()) && (matched && !present ==> append.ensures((check,),())) },
+{
+    if include_check(empty,matched,present,invalid)? { append(check); }
+    Ok(())
+}
+
+pub fn load_policies<T,D:FnOnce(T)->Result<(),String>,P:FnOnce(T)->Result<(),String>,U:FnOnce()->String>(
+    kind:ConfigKind, paths:T, direct:D, platforms:P, unsupported:U,
+) -> (out:Result<(),String>)
+    requires direct.requires((paths,)), platforms.requires((paths,)), unsupported.requires(()),
+    ensures match kind {
+        ConfigKind::Direct => direct.ensures((paths,),out),
+        ConfigKind::Platforms => platforms.ensures((paths,),out),
+        ConfigKind::Missing => out.is_err() && out->Err_0@ == "missing platform configurations"@,
+        ConfigKind::Unsupported => out.is_err() && unsupported.ensures((),out->Err_0),
+    },
+{
+    match kind {
+        ConfigKind::Direct => direct(paths),
+        ConfigKind::Platforms => platforms(paths),
+        ConfigKind::Missing => Err("missing platform configurations".to_string()),
+        ConfigKind::Unsupported => Err(unsupported()),
+    }
+}
+
+pub fn require_target(target:Option<String>) -> (out:Result<String,String>)
+    ensures match target {
+        Some(branch) => out == Ok(branch),
+        None => out.is_err() && out->Err_0@ == "source template requires a registered workflow target"@,
+    },
+{
+    match target {
+        Some(branch) => Ok(branch),
+        None => Err("source template requires a registered workflow target".to_string()),
+    }
+}
+
+pub fn check_output<F:FnOnce()->String>(pr:bool,answers:bool,overlap:F) -> (out:Result<(),String>)
+    requires overlap.requires(()),
+    ensures if pr || answers { out.is_err() && overlap.ensures((),out->Err_0) } else { out == Ok(()) },
+{
+    if separate_output(pr,answers) { Ok(()) } else { Err(overlap()) }
+}
+
+pub fn publish_setup<T,E,F:FnOnce(Vec<T>)->Result<(),E>>(plan:Result<Vec<T>,E>,apply:F)
+    -> (out:Result<(),E>)
+    requires forall|changes:Vec<T>| apply.requires((changes,)),
+    ensures match plan { Err(e) => out == Err(e), Ok(changes) => apply.ensures((changes,),out) },
+{
+    apply(plan?)
+}
+
+pub fn event_path<T,F:FnOnce()->Option<T>>(ci:bool,read:F) -> (out:Option<T>)
+    requires read.requires(()),
+    ensures if ci { read.ensures((),out) } else { out == None },
+{
+    if ci { read() } else { None }
+}
+
 pub fn origin_parts<'a>(url:Option<Option<(&'a str,&'a str)>>, scp:Option<(&'a str,&'a str)>)
     -> (out:Option<(&'a str,&'a str)>)
     ensures out == match url { Some(pair) => pair, None => scp },
@@ -875,7 +954,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 58bdb85a53ba77d6399cab340667c866f2d8c31cb922fae2612ffdcea2c3261c Split native URL and SCP fields and strip Git transport decorations for origin_parts and github_repository.
+// verus-boundary 4728016901e1c6deda2dad5be4c7d58dd3a1d1bcf016aae22ca9d51c92510625 Split native URL and SCP fields for origin_parts, github_repository and admitted_origin.
 fn repository(url: &str) -> Result<&str, String> {
     let invalid = || "origin must identify a GitHub owner/repository".to_owned();
     let scheme = url.split_once("://").map(|(_, rest)| {
@@ -891,14 +970,15 @@ fn repository(url: &str) -> Result<&str, String> {
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let (owner, name) = path.split_once('/').ok_or_else(invalid)?;
-    if !crate::verified_bindings::github_repository(
-        authority.as_bytes(),
-        owner.as_bytes(),
-        name.as_bytes(),
-    ) {
-        return Err(invalid());
-    }
-    Ok(path)
+    admitted_origin(
+        crate::verified_bindings::github_repository(
+            authority.as_bytes(),
+            owner.as_bytes(),
+            name.as_bytes(),
+        ),
+        path,
+        invalid,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -932,44 +1012,48 @@ fn update_answers(text: &str, repo: &str, branch: &str) -> Result<String, String
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ef6373f4b1064110373026b72e21f85518a4d7249c1ad366e7e6b5c7b3f30303 Decode ordered policy rows and provide ASCII identity, set insertion and JSON membership observations to checked_repo and include_check.
+// verus-boundary 209d5895c3232d3abdcc69a1a7c55efdd0d21779491a4e154debef515906875f Decode JSON and supply set and membership observations to checked_repo and bind_check.
 fn bind_repository_checks(settings: &mut Map<String, Value>, repo: &str) -> Result<(), String> {
-    let Some(scoped) = settings.remove("additional_required_checks_by_repository") else {
-        return Ok(());
-    };
-    let scoped: std::collections::BTreeMap<String, Vec<String>> =
-        serde_json::from_value(scoped).map_err(|e| format!("pr-policy.json: {e}"))?;
-    let base = settings
-        .get_mut("required_checks")
-        .and_then(Value::as_array_mut)
-        .ok_or("pr-policy.json: expected a required_checks array")?;
-    let mut repositories = std::collections::BTreeSet::new();
-    for (name, checks) in scoped {
-        let valid = name.split_once('/').is_some_and(|(owner, project)| {
-            crate::verified_bindings::github_repository(
-                b"github.com",
-                owner.as_bytes(),
-                project.as_bytes(),
-            )
-        });
-        checked_repo(
-            valid,
-            repositories.insert(name.to_ascii_lowercase()),
-            format!("pr-policy.json: invalid or duplicate repository {name}"),
-        )?;
-        let matched = name.eq_ignore_ascii_case(repo);
-        for check in checks {
-            if include_check(
-                check.trim().is_empty(),
-                matched,
-                matched && base.iter().any(|existing| existing == &check),
-                || format!("pr-policy.json: empty check for {name}"),
-            )? {
-                base.push(Value::String(check));
+    when_present(
+        settings.remove("additional_required_checks_by_repository"),
+        |scoped| {
+            let scoped: std::collections::BTreeMap<String, Vec<String>> =
+                serde_json::from_value(scoped).map_err(|e| format!("pr-policy.json: {e}"))?;
+            let base = settings
+                .get_mut("required_checks")
+                .and_then(Value::as_array_mut)
+                .ok_or("pr-policy.json: expected a required_checks array")?;
+            let mut repositories = std::collections::BTreeSet::new();
+            for (name, checks) in scoped {
+                let valid = name.split_once('/').is_some_and(|(owner, project)| {
+                    crate::verified_bindings::github_repository(
+                        b"github.com",
+                        owner.as_bytes(),
+                        project.as_bytes(),
+                    )
+                });
+                checked_repo(
+                    valid,
+                    repositories.insert(name.to_ascii_lowercase()),
+                    format!("pr-policy.json: invalid or duplicate repository {name}"),
+                )?;
+                let matched = name.eq_ignore_ascii_case(repo);
+                for check in checks {
+                    let present = matched && base.iter().any(|existing| existing == &check);
+                    let empty = check.trim().is_empty();
+                    bind_check(
+                        check,
+                        empty,
+                        matched,
+                        present,
+                        || format!("pr-policy.json: empty check for {name}"),
+                        |check| base.push(Value::String(check)),
+                    )?;
+                }
             }
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -991,63 +1075,63 @@ struct TemplateIdentity {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a973fcecca6e284cd62228a3f515de25e692598e0026d8193c1a7e2295d75eb3 Translate JSON field kinds for registry_path and insert the selected path into the ordered set.
+// verus-boundary e40ff4c12875a4eb5d54bcef00da085b5ecd4e207dd245b9ef3fecd42b74d24f Supply JSON field kinds to registry_path and insert the selected workflow via when_present.
 fn add_workflow(
     policy: &Value,
     paths: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
     let registry = policy.get("registries");
     let workflow = registry.and_then(|v| v.get("workflow"));
-    if let Some(path) = registry_path(
-        policy.is_object(),
-        registry.map(Value::is_object),
-        workflow.map(Value::as_str),
-    )? {
-        paths.insert(path.to_owned());
-    }
-    Ok(())
+    when_present(
+        registry_path(
+            policy.is_object(),
+            registry.map(Value::is_object),
+            workflow.map(Value::as_str),
+        )?,
+        |path| {
+            paths.insert(path.to_owned());
+            Ok(())
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f67d618dd4cc17f9c5d7a477bdddbaf8e2467d1066c2099e3714e0a81cd38b02 Resolve host paths and decode JSON for selector and direct_config, iterating the ordered platform path set.
+// verus-boundary a2900744db0f5bf0dce11295d18e72b46b6085f4e9fdd8130c718d9400b5d20e Decode native configuration files and iterate platform entries through load_policies and direct_config.
 fn registered_workflows(root: &Path) -> Result<std::collections::BTreeSet<String>, String> {
     use std::collections::BTreeSet;
     let mut workflows = BTreeSet::new();
     let entry = crate::files::checked_path(root, ".chrono-harness/config.json")?;
-    let Some(bytes) = read_optional(&entry)? else {
-        return Ok(workflows);
-    };
-    let config = crate::codec::json(&bytes).map_err(|e| format!("{}: {e}", entry.display()))?;
-    let schema = config["schema"].as_str().unwrap_or_default();
-    let platforms = config["platforms"].as_object();
-    match selector(schema, platforms.map_or(0, Map::len)) {
-        ConfigKind::Direct => {
-            add_workflow(&config, &mut workflows)?;
-            return Ok(workflows);
-        }
-        ConfigKind::Missing => return Err("missing platform configurations".into()),
-        ConfigKind::Unsupported => {
-            return Err(format!(
-                "unsupported Git config selector {schema}, use chrono-git-configs/v1"
-            ));
-        }
-        ConfigKind::Platforms => {}
-    }
-    let configs = platforms
-        .ok_or("missing platform configurations")?
-        .values()
-        .map(|p| p.as_str().ok_or("missing platform policy path"))
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    for registered in configs {
-        let path = crate::files::checked_path(root, registered)?;
-        let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let policy = crate::codec::json(&bytes).map_err(|e| format!("{registered}: {e}"))?;
-        direct_config(
-            policy.get("platforms").is_some(),
-            || add_workflow(&policy, &mut workflows).map_err(|e| format!("{registered}: {e}")),
-            || format!("{registered}: expected a direct host configuration"),
-        )?;
-    }
+    when_present(read_optional(&entry)?, |bytes| {
+        let config = crate::codec::json(&bytes).map_err(|e| format!("{}: {e}", entry.display()))?;
+        let schema = config["schema"].as_str().unwrap_or_default();
+        let platforms = config["platforms"].as_object();
+
+        load_policies(
+            selector(schema, platforms.map_or(0, Map::len)),
+            &mut workflows,
+            |paths| add_workflow(&config, paths),
+            |paths| {
+                let configs = platforms
+                    .ok_or("missing platform configurations")?
+                    .values()
+                    .map(|p| p.as_str().ok_or("missing platform policy path"))
+                    .collect::<Result<BTreeSet<_>, _>>()?;
+                for registered in configs {
+                    let path = crate::files::checked_path(root, registered)?;
+                    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let policy =
+                        crate::codec::json(&bytes).map_err(|e| format!("{registered}: {e}"))?;
+                    direct_config(
+                        policy.get("platforms").is_some(),
+                        || add_workflow(&policy, paths).map_err(|e| format!("{registered}: {e}")),
+                        || format!("{registered}: expected a direct host configuration"),
+                    )?;
+                }
+                Ok(())
+            },
+            || format!("unsupported Git config selector {schema}, use chrono-git-configs/v1"),
+        )
+    })?;
     Ok(workflows)
 }
 
@@ -1076,7 +1160,7 @@ fn workflow_target<'a>(registered: &str, bytes: &'a [u8]) -> Result<(&'a str, St
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a6ec7fb3e5ec4b5603af195f3e0da0d162ec7b20e06efebc92fe4220b9806501 Supply checked workflow files, decoded names and Unicode whitespace observations to merge_target.
+// verus-boundary f6e5d396ea69e04bcf8a4db0df66dc90c9e3c224055fb8dae0ea03ebf89e6c79 Read workflow tokens and diagnose conflicting and absent targets through merge_target and require_target.
 fn source_target(root: &Path) -> Result<String, String> {
     let mut target = None;
     for registered in registered_workflows(root)? {
@@ -1094,11 +1178,11 @@ fn source_target(root: &Path) -> Result<String, String> {
             },
         )?;
     }
-    target.ok_or_else(|| "source template requires a registered workflow target".into())
+    require_target(target)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 073986417d5c8651e6477cfff6e434d9ef3dd154cf1aee042a167503c0b28950 Resolve native paths for migrate and separate_output, supplying JSON token replacement and mode reads to workflow_edit.
+// verus-boundary 5539099272a5fe675a4dca3f7dd79291c0e9b010ea0a0e5d32736ebaaf5f1ab1 Compare native paths, decode the borrowed target and apply selected edits through check_output and workflow_edit.
 fn workflow_changes(
     root: &Path,
     answers: &str,
@@ -1110,29 +1194,27 @@ fn workflow_changes(
         serde_yaml_ng::from_str(answers).map_err(|e| format!("template-answers.yml: {e}"))?;
     let old_branch = inherited_target(&source.dev_branch);
     let mut changes = Vec::new();
-    if !migrate(
-        source.repository.eq_ignore_ascii_case(repo),
-        old_branch,
-        branch,
-    ) {
-        return Ok(changes);
-    }
-    for registered in registered_workflows(root)? {
+    let paths = selected(
+        migrate(
+            source.repository.eq_ignore_ascii_case(repo),
+            old_branch,
+            branch,
+        ),
+        || registered_workflows(root),
+    )?;
+    for registered in paths.into_iter().flatten() {
         let path = crate::files::checked_path(root, &registered)?;
-        if !separate_output(
+        check_output(
             path == root.join(".chrono-harness/pr.json"),
             path == root.join(".chrono-harness/template-answers.yml"),
-        ) {
-            return Err(format!(
-                "{registered}: workflow registry overlaps another setup output"
-            ));
-        }
+            || format!("{registered}: workflow registry overlaps another setup output"),
+        )?;
         let bytes = fs::read(&path).map_err(|e| format!("{registered}: {e}"))?;
         let (raw, target) = workflow_target(&registered, &bytes)?;
         // RawValue borrows this exact top-level token from the input.
         let start = raw.as_ptr().addr() - bytes.as_ptr().addr();
         let token = start..start + raw.len();
-        if let Some(change) =
+        when_present(
             workflow_edit(&target, old_branch, || -> Result<FileChange, String> {
                 let mut next = bytes.clone();
                 next.splice(
@@ -1149,10 +1231,12 @@ fn workflow_changes(
                     next: Some(next),
                     mode,
                 })
-            })?
-        {
-            changes.push(change);
-        }
+            })?,
+            |change| {
+                changes.push(change);
+                Ok::<_, String>(())
+            },
+        )?;
     }
     Ok(changes)
 }
@@ -1211,7 +1295,7 @@ pub fn prepare(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 910e1e5cc70355c6ff0411d0031fde152a15f19281990fc496d9c6e9c2a08e12 Supply Git, event, mise, lock and policy adapters for origin_target, source_branch, selected and setup_changes.
+// verus-boundary 12e860574a67761d6b76c0d0d11026863cced9d348d762466036ce28fe1dba98 Read Git and mise outputs, lock host files and hand setup_changes to publish_setup.
 pub fn prepare_host(
     root: &Path,
     event: Option<&Path>,
@@ -1316,16 +1400,16 @@ pub fn prepare_host(
             next: Some(new_answers.into_bytes()),
             mode: 0o600,
         },
-    )?;
-    apply_changes(&changes)?;
+    );
+    publish_setup(changes, |changes| apply_changes(&changes))?;
     Ok(format!("Configured {repo} on {branch}"))
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4c13c6129a799939f81e67409bb2030a79c58fee720ba3baa01f3a96d7ae09bc Pass the host CI environment, native command status and UTF-8 decoder to prepare_host and command_text.
+// verus-boundary 8f319da76d96a26156709bf41d6d2fd36330c27d2865e36da33a83d91e55d164 Read CI variables for event_path and launch native commands for command_text.
 pub fn run(template_repository: Option<&str>) -> Result<String, String> {
     let ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true");
-    let event = ci.then(|| std::env::var_os("GITHUB_EVENT_PATH")).flatten();
+    let event = event_path(ci, || std::env::var_os("GITHUB_EVENT_PATH"));
     prepare_host(
         Path::new("."),
         event.as_deref().map(Path::new),

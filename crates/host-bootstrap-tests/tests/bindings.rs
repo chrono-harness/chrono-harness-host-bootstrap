@@ -1426,6 +1426,109 @@ fn batch_recipe_keeps_unclosed_queries_and_fragments_and_stops_at_one_refresh() 
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn template_policy_rejects_invalid_inputs_before_publishing() {
+    use chrono_host_bootstrap::template::*;
+    assert_eq!(
+        admitted_origin(false, "org/repo", || "invalid".into()),
+        Err("invalid".into())
+    );
+    assert_eq!(
+        admitted_origin(true, "org/repo", || panic!()),
+        Ok("org/repo")
+    );
+    assert_eq!(event_path::<u8, _>(false, || panic!()), None);
+    assert_eq!(event_path(true, || Some(2)), Some(2));
+    let mut appended = Vec::new();
+    for (matched, present) in [(false, false), (true, true), (true, false)] {
+        bind_check(
+            "check",
+            false,
+            matched,
+            present,
+            || "empty",
+            |s| appended.push(s),
+        )
+        .unwrap();
+    }
+    assert_eq!(appended, ["check"]);
+    assert_eq!(
+        bind_check("", true, false, false, || "empty", |_| panic!()),
+        Err("empty")
+    );
+    assert_eq!(check_output(true, false, || "pr".into()), Err("pr".into()));
+    assert_eq!(
+        check_output(false, true, || "answers".into()),
+        Err("answers".into())
+    );
+    assert_eq!(check_output(false, false, || panic!()), Ok(()));
+    assert_eq!(
+        publish_setup::<u8, _, _>(Err("plan"), |_| panic!()),
+        Err("plan")
+    );
+    assert_eq!(
+        publish_setup(Ok(vec![1, 2]), |rows| {
+            assert_eq!(rows, [1, 2]);
+            Err("commit")
+        }),
+        Err("commit")
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn template_direct_and_platform_workflows_do_not_fall_through() {
+    use chrono_host_bootstrap::template::*;
+    assert_eq!(when_present::<_, u8, _>(None::<u8>, |_| panic!()), Ok(()));
+    assert_eq!(when_present(Some(7), |n| Err(n)), Err(7));
+    assert_eq!(
+        load_policies(
+            ConfigKind::Direct,
+            "root",
+            |t| Err(t.into()),
+            |_| panic!(),
+            || panic!()
+        ),
+        Err("root".into())
+    );
+    assert_eq!(
+        load_policies(
+            ConfigKind::Platforms,
+            "map",
+            |_| panic!(),
+            |t| Err(t.into()),
+            || panic!()
+        ),
+        Err("map".into())
+    );
+    assert_eq!(
+        load_policies(
+            ConfigKind::Missing,
+            (),
+            |_| panic!(),
+            |_| panic!(),
+            || panic!()
+        ),
+        Err("missing platform configurations".into())
+    );
+    assert_eq!(
+        load_policies(
+            ConfigKind::Unsupported,
+            (),
+            |_| panic!(),
+            |_| panic!(),
+            || "schema".into()
+        ),
+        Err("schema".into())
+    );
+    assert_eq!(
+        require_target(None),
+        Err("source template requires a registered workflow target".into())
+    );
+    assert_eq!(require_target(Some("dev".into())), Ok("dev".into()));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
