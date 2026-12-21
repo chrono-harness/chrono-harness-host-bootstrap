@@ -11,7 +11,130 @@ use super::{
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_bindings::{artifact_identity::equal_text, bootstrap_uses_local_owner};
 
+#[cfg(verus_keep_ghost)]
+use super::byte_prefix;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_bindings::byte_prefix;
+use vstd::slice::slice_subrange;
+
 verus! {
+pub fn upgrade_schema(schema:&str) -> (out:Result<(),&'static str>)
+    ensures out==if schema@=="chrono-bootstrap-owner-upgrade/v1"@ {Ok(())}
+        else {Err("unsupported owner upgrade declaration")},
+{
+    if equal_text(schema,"chrono-bootstrap-owner-upgrade/v1") {Ok(())}
+    else {Err("unsupported owner upgrade declaration")}
+}
+
+pub fn existing_report<T,E,R,V>(present:bool,read:R,validate:V) -> (out:Result<bool,E>)
+    where R:FnOnce()->Result<(T,Option<(bool,bool)>),E>,V:FnOnce(T)->Result<(),E>,
+    requires read.requires(()),forall|t:T| validate.requires((t,)),
+    ensures if !present {out==Ok(false)} else {
+        (out.is_err() && read.ensures((),Err::<(T,Option<(bool,bool)>),E>(out->Err_0))) ||
+        exists|pair:(T,Option<(bool,bool)>)| #[trigger] read.ensures((),Ok::<(T,Option<(bool,bool)>),E>(pair))
+            && if pair.1==Some((true,true)) {
+                match out {
+                    Ok(reuse)=>reuse && validate.ensures((pair.0,),Ok::<(),E>(())),
+                    Err(e)=>validate.ensures((pair.0,),Err::<(),E>(e)),
+                }
+            } else {out==Ok(false)}
+    },
+{
+    if !present {return Ok(false);}
+    let pair=read()?;
+    assert(read.ensures((),Ok::<(T,Option<(bool,bool)>),E>(pair)));
+    match pair.1 {
+        None=>Ok(false),
+        Some((commit,tree))=>current_report(commit,tree,|| -> (r:Result<(),E>)
+            ensures validate.ensures((pair.0,),r)
+        {validate(pair.0)}),
+    }
+}
+
+pub fn upgrade_unless_current<E,F:FnOnce()->Result<(),E>>(reuse:Result<bool,E>,construct:F)
+    -> (out:Result<(),E>)
+    requires construct.requires(()),
+    ensures match reuse {
+        Err(e)=>out==Err(e),
+        Ok(true)=>out==Ok(()),
+        Ok(false)=>construct.ensures((),out),
+    },
+{
+    if reuse? {return Ok(());}
+    construct()
+}
+
+pub fn final_line(bytes:&[u8]) -> (line:Option<&[u8]>)
+    ensures match line {
+        None=>forall|i:int| 0<=i<bytes.len() ==> bytes@[i]==10,
+        Some(s)=>exists|start:int,end:int| 0<=start<end<=bytes.len()
+            && s@==bytes@.subrange(start,end) && (start==0 || bytes@[start-1]==10)
+            && (forall|i:int| start<=i<end ==> bytes@[i]!=10)
+            && (forall|j:int| end<=j<bytes.len() ==> bytes@[j]==10),
+    },
+{
+    let mut end=bytes.len();
+    while end>0 && bytes[end-1]==10
+        invariant end<=bytes.len(),forall|j:int| end<=j<bytes.len() ==> bytes@[j]==10,
+        decreases end,
+    {end-=1;}
+    if end==0 {return None;}
+    let mut start=end-1;
+    while start>0 && bytes[start-1]!=10
+        invariant start<end<=bytes.len(),forall|j:int| end<=j<bytes.len() ==> bytes@[j]==10,
+            forall|i:int| start<=i<end ==> bytes@[i]!=10,
+        decreases start,
+    {start-=1;}
+    Some(slice_subrange(bytes,start,end))
+}
+
+pub fn stage_payload(line:Option<&[u8]>) -> (out:Result<&[u8],&'static str>)
+    ensures ({
+        let prefix=b"chrono-owner-stage-result "@;
+        match line {
+            Some(s) if prefix.len()<=s.len() && (forall|i:int| 0<=i<prefix.len() ==> s@[i]==prefix[i])=>
+                out.is_ok() && out->Ok_0@==s@.skip(prefix.len() as int),
+            _=>out==Err("construction lacks its original stage result"),
+        }
+    }),
+{
+    let prefix=b"chrono-owner-stage-result ";
+    if let Some(s)=line {
+        if byte_prefix(s,prefix) {return Ok(slice_subrange(s,prefix.len(),s.len()));}
+    }
+    Err("construction lacks its original stage result")
+}
+
+pub fn announce_attempt<E,F:FnOnce()->Result<(),E>>(retained:bool,diagnostic:F) -> (out:Result<(),E>)
+    requires diagnostic.requires(()),
+    ensures if retained {diagnostic.ensures((),out)} else {out==Ok(())},
+{
+    if retained {diagnostic()} else {Ok(())}
+}
+
+pub fn close_attempt<P,C,D>(publication:Option<P>,outcome:Result<(),BuildFailure>,complete:C,diagnostic:D)
+    -> (out:Result<(),BuildFailure>)
+    where C:FnOnce(P,&'static str,&Result<(),BuildFailure>)->Result<(),String>,D:FnOnce()->Option<String>,
+    requires forall|p:P,s:&'static str,o:&Result<(),BuildFailure>| complete.requires((p,s,o)),diagnostic.requires(()),
+    ensures match publication {
+        None=>out==outcome,
+        Some(p)=>exists|done:Result<(),String>,s:&'static str| #[trigger] complete.ensures((p,s,&outcome),done) &&
+            s==(if outcome.is_ok() {"completed"} else {"failed"}) &&
+            (out.is_ok()==(outcome.is_ok() && done.is_ok())) &&
+            (outcome.is_err() ==> out.is_err() && out->Err_0.exit_code==outcome->Err_0.exit_code) &&
+            (outcome.is_ok() && done.is_err() ==> out.is_err() && out->Err_0.message==done->Err_0),
+    },
+{
+    match publication {
+        None=>outcome,
+        Some(p)=>{
+            let status=if outcome.is_ok() {"completed"} else {"failed"};
+            let completion=complete(p,status,&outcome);
+            finish_attempt(outcome,completion,diagnostic)
+        }
+    }
+}
+
 pub fn lifecycle_status<F:FnOnce()->String>(used:bool,failed:bool,describe:F) -> (out:Result<(),String>)
     requires describe.requires(()),
     ensures if used || failed {out==Ok(())} else {out.is_err() && describe.ensures((),out->Err_0)},
@@ -527,7 +650,7 @@ struct Upgrade {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3a00ea3733b0c22916ec4a1263b6212dbf9f3fbef03933f62acca8515d8c4a9b Read the owner declaration and files for upgrade_path, recheck_owner, owner_transaction and finish_attempt, and bind native publication.
+// verus-boundary 4102f8508d3522f9495eb9deea9ad8d98cad26c495c24cd51094addf0790289d Read configuration and Git observations, supply owner and filesystem operations to verified reuse, transaction and completion decisions, and decode the selected stage payload.
 pub fn upgrade(
     root: &Path,
     config: &str,
@@ -543,9 +666,7 @@ pub fn upgrade(
             .ok_or("owner upgrade is missing")?,
         b".chrono-harness/ci/",
     )?)?;
-    if declaration.schema != "chrono-bootstrap-owner-upgrade/v1" {
-        return Err("unsupported owner upgrade declaration".into());
-    }
+    upgrade_schema(&declaration.schema)?;
     profile::path(
         root,
         &declaration.selected_original,
@@ -559,7 +680,7 @@ pub fn upgrade(
         &profile.participation.program,
         b".chrono-harness/bin/",
     )?;
-    if upgrade_path(
+    let reuse = upgrade_path(
         owner::adopted_owner(
             root,
             environment,
@@ -580,18 +701,18 @@ pub fn upgrade(
         },
         || {
             let original = profile.report_destination(root)?;
-            if !original.exists() {
-                return Ok(false);
-            }
-            let raw = fs::read(original).map_err(|error| error.to_string())?;
-            let report: crate::construction::Report = decode(&raw)?;
-            let Some(identity) = report.source.as_ref() else {
-                return Ok(false);
-            };
-            current_report(
-                identity.commit == observed.commit,
-                identity.tree == observed.tree,
+            existing_report(
+                original.exists(),
                 || {
+                    let raw = fs::read(original).map_err(|error| error.to_string())?;
+                    let report: crate::construction::Report = decode(&raw)?;
+                    let identity = report
+                        .source
+                        .as_ref()
+                        .map(|id| (id.commit == observed.commit, id.tree == observed.tree));
+                    Ok((raw, identity))
+                },
+                |raw| {
                     original::Producer::read(config, native, &|path| {
                         profile::read(root, path, b".chrono-harness/")
                     })?
@@ -602,191 +723,187 @@ pub fn upgrade(
                 },
             )
         },
-    )? {
-        return Ok(());
-    }
-    let qualification = owner::qualified_selected_original(
-        root,
-        environment,
-        native,
-        &declaration.selected_original,
-        &profile.participation.program,
-    )?;
-    let original = profile::read_original(
-        root,
-        &qualification.path,
-        b".chrono-harness/state/",
-        qualification.report_slot.as_deref(),
-    )?;
-    let bytes = fs::read(&selected).map_err(|error| error.to_string())?;
-    recheck_owner(
-        qualified_copy_matches(
-            sha256(&original) == qualification.sha256,
-            sha256(&bytes) == qualification.selected.sha256,
-            bytes.len() as u64,
-            qualification.selected.size,
-        ),
-        || Ok(owner::file_binding(&selected)? == qualification.selected),
-    )?;
-    let parent = profile::path(
-        root,
-        ".chrono-harness/state/bootstrap-owner-upgrade",
-        b".chrono-harness/state/",
-    )?;
-    fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
-    let scope = retention::scope(root)?;
-    let (directory, publication) = scope.create(
-        root,
-        &parent,
-        "attempt-",
-        "check-original",
-        serde_json::json!({"status":"started","completion":"not-established"}),
-    )?;
-    let relative = directory
-        .strip_prefix(root)
-        .map_err(|error| error.to_string())?
-        .to_str()
-        .ok_or("non UTF-8 owner attempt")?;
-    if publication.is_some() {
-        scope.diagnostic(relative)?;
-    }
-    let outcome = (|| -> Result<(), BuildFailure> {
-        write_attempt(
-            publication.as_ref(),
-            &directory.join("selected-producer.json"),
-            &original,
+    );
+    upgrade_unless_current(reuse, || {
+        let qualification = owner::qualified_selected_original(
+            root,
+            environment,
+            native,
+            &declaration.selected_original,
+            &profile.participation.program,
         )?;
-        write_attempt(
-            publication.as_ref(),
-            &directory.join("selected-qualification.json"),
-            &serde_json::to_vec(&qualification).map_err(|error| error.to_string())?,
+        let original = profile::read_original(
+            root,
+            &qualification.path,
+            b".chrono-harness/state/",
+            qualification.report_slot.as_deref(),
         )?;
-        let carrier = directory.join("construction-owner");
-        write_attempt(publication.as_ref(), &carrier, &bytes)?;
-        fs::set_permissions(&carrier, fs::Permissions::from_mode(0o755))
-            .map_err(|error| error.to_string())?;
+        let bytes = fs::read(&selected).map_err(|error| error.to_string())?;
         recheck_owner(
-            owner::file_binding(&selected)? == qualification.selected,
-            || Ok(file_identity(&carrier)?.0 == qualification.selected.sha256),
+            qualified_copy_matches(
+                sha256(&original) == qualification.sha256,
+                sha256(&bytes) == qualification.selected.sha256,
+                bytes.len() as u64,
+                qualification.selected.size,
+            ),
+            || Ok(owner::file_binding(&selected)? == qualification.selected),
         )?;
-        write_attempt(
-            publication.as_ref(),
-            &directory.join("upgrade.json"),
-            &profile::read(
-                root,
-                profile.owner_upgrade.as_ref().unwrap(),
-                b".chrono-harness/ci/",
-            )?,
+        let parent = profile::path(
+            root,
+            ".chrono-harness/state/bootstrap-owner-upgrade",
+            b".chrono-harness/state/",
         )?;
-        let host = root.to_str().ok_or("non UTF-8 host root")?;
-        let common = [
-            "--host-root",
-            host,
-            "--config",
-            profile.participation.config.as_str(),
-        ];
-        owner_transaction(
-            || {
-                run_owner(
+        fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
+        let scope = retention::scope(root)?;
+        let (directory, publication) = scope.create(
+            root,
+            &parent,
+            "attempt-",
+            "check-original",
+            serde_json::json!({"status":"started","completion":"not-established"}),
+        )?;
+        let relative = directory
+            .strip_prefix(root)
+            .map_err(|error| error.to_string())?
+            .to_str()
+            .ok_or("non UTF-8 owner attempt")?;
+        announce_attempt(publication.is_some(), || scope.diagnostic(relative))?;
+        let outcome = (|| -> Result<(), BuildFailure> {
+            write_attempt(
+                publication.as_ref(),
+                &directory.join("selected-producer.json"),
+                &original,
+            )?;
+            write_attempt(
+                publication.as_ref(),
+                &directory.join("selected-qualification.json"),
+                &serde_json::to_vec(&qualification).map_err(|error| error.to_string())?,
+            )?;
+            let carrier = directory.join("construction-owner");
+            write_attempt(publication.as_ref(), &carrier, &bytes)?;
+            fs::set_permissions(&carrier, fs::Permissions::from_mode(0o755))
+                .map_err(|error| error.to_string())?;
+            recheck_owner(
+                owner::file_binding(&selected)? == qualification.selected,
+                || Ok(file_identity(&carrier)?.0 == qualification.selected.sha256),
+            )?;
+            write_attempt(
+                publication.as_ref(),
+                &directory.join("upgrade.json"),
+                &profile::read(
                     root,
-                    environment,
-                    &carrier,
-                    &[
-                        "migrate", common[0], common[1], common[2], common[3], "--path", host,
-                    ],
-                    &directory,
-                    "migration",
-                    publication.as_ref(),
-                )
-                .map(|_| ())
-            },
-            || {
-                let built = run_owner(
-                    root,
-                    environment,
-                    &carrier,
-                    &[
-                        "bootstrap",
-                        common[0],
-                        common[1],
-                        common[2],
-                        common[3],
-                        "--bootstrap-config",
-                        &declaration.stage_config,
-                    ],
-                    &directory,
-                    "construction",
-                    publication.as_ref(),
-                )?;
-                let process = retained_process(&built["managed_process"])?;
-                let last = process
-                    .stdout_bytes
-                    .split(|byte| *byte == b'\n')
-                    .filter(|line| !line.is_empty())
-                    .next_back()
-                    .ok_or("construction lacks its original stage result")?;
-                let descriptor: owner::Reference = decode(
-                    last.strip_prefix(b"chrono-owner-stage-result ")
-                        .ok_or("construction lacks its original stage result")?,
-                )?;
-                let qualified = owner::stage_report(
-                    root,
-                    environment,
-                    native,
-                    &descriptor.path,
-                    Some(&descriptor.sha256),
-                    None,
-                    None,
-                )?;
-                let staged =
-                    profile::path(root, &qualified.stage.staged.path, owner::STAGES.as_bytes())?;
-                Ok((staged, descriptor))
-            },
-            |(staged, descriptor)| {
-                run_owner(
-                    root,
-                    environment,
-                    &staged,
-                    &[
-                        "deploy-owner",
-                        common[0],
-                        common[1],
-                        common[2],
-                        common[3],
-                        "--bootstrap-config",
-                        &declaration.stage_config,
-                        "--stage-result",
+                    profile.owner_upgrade.as_ref().unwrap(),
+                    b".chrono-harness/ci/",
+                )?,
+            )?;
+            let host = root.to_str().ok_or("non UTF-8 host root")?;
+            let common = [
+                "--host-root",
+                host,
+                "--config",
+                profile.participation.config.as_str(),
+            ];
+            owner_transaction(
+                || {
+                    run_owner(
+                        root,
+                        environment,
+                        &carrier,
+                        &[
+                            "migrate", common[0], common[1], common[2], common[3], "--path", host,
+                        ],
+                        &directory,
+                        "migration",
+                        publication.as_ref(),
+                    )
+                    .map(|_| ())
+                },
+                || {
+                    let built = run_owner(
+                        root,
+                        environment,
+                        &carrier,
+                        &[
+                            "bootstrap",
+                            common[0],
+                            common[1],
+                            common[2],
+                            common[3],
+                            "--bootstrap-config",
+                            &declaration.stage_config,
+                        ],
+                        &directory,
+                        "construction",
+                        publication.as_ref(),
+                    )?;
+                    let process = retained_process(&built["managed_process"])?;
+                    let descriptor: owner::Reference =
+                        decode(stage_payload(final_line(&process.stdout_bytes))?)?;
+                    let qualified = owner::stage_report(
+                        root,
+                        environment,
+                        native,
                         &descriptor.path,
-                        "--stage-sha256",
-                        &descriptor.sha256,
-                    ],
-                    &directory,
-                    "deployment",
-                    publication.as_ref(),
-                )
-                .map(|_| ())
+                        Some(&descriptor.sha256),
+                        None,
+                        None,
+                    )?;
+                    let staged = profile::path(
+                        root,
+                        &qualified.stage.staged.path,
+                        owner::STAGES.as_bytes(),
+                    )?;
+                    Ok((staged, descriptor))
+                },
+                |(staged, descriptor)| {
+                    run_owner(
+                        root,
+                        environment,
+                        &staged,
+                        &[
+                            "deploy-owner",
+                            common[0],
+                            common[1],
+                            common[2],
+                            common[3],
+                            "--bootstrap-config",
+                            &declaration.stage_config,
+                            "--stage-result",
+                            &descriptor.path,
+                            "--stage-sha256",
+                            &descriptor.sha256,
+                        ],
+                        &directory,
+                        "deployment",
+                        publication.as_ref(),
+                    )
+                    .map(|_| ())
+                },
+                || {
+                    current_adoption(owner::adopted_owner(
+                        root,
+                        environment,
+                        &profile.participation.program,
+                        true,
+                        observed.commit.as_deref(),
+                    ))?;
+                    Ok(())
+                },
+            )
+        })();
+        close_attempt(
+            publication,
+            outcome,
+            |publication, status, outcome| {
+                publication.complete(serde_json::json!({
+                    "status":status,
+                    "error":outcome.as_ref().err().map(|error| &error.message),
+                    "exit_code":outcome.as_ref().err().and_then(|error| error.exit_code),
+                }))
             },
-            || {
-                current_adoption(owner::adopted_owner(
-                    root,
-                    environment,
-                    &profile.participation.program,
-                    true,
-                    observed.commit.as_deref(),
-                ))?;
-                Ok(())
-            },
+            || scope.diagnostic(relative).err(),
         )
-    })();
-    if let Some(publication) = publication {
-        let completion = publication.complete(serde_json::json!({
-            "status":if outcome.is_ok() {"completed"} else {"failed"},
-            "error":outcome.as_ref().err().map(|error| &error.message),
-            "exit_code":outcome.as_ref().err().and_then(|error| error.exit_code),
-        }));
-        return finish_attempt(outcome, completion, || scope.diagnostic(relative).err());
-    }
-    outcome
+    })
 }
 
 /// 返回 true 表示实际生命周期子进程已经完成本次 bootstrap。

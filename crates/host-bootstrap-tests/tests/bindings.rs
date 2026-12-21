@@ -2322,6 +2322,147 @@ fn report_query_never_enters_component_mode() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn archive_inputs_and_metadata_fail_before_fetch() {
+    use chrono_host_bootstrap::download::{archive_record, observe_archive};
+    let hash = "f".repeat(64);
+    let record = Some((hash.as_str(), "archive"));
+    assert_eq!(
+        archive_record(record, b"https://host").unwrap(),
+        record.unwrap()
+    );
+    assert_eq!(
+        archive_record(None, b"https://host"),
+        Err("archive checksum requires one SHA256 and path record")
+    );
+    assert!(archive_record(record, b"http://host").is_err());
+    assert!(archive_record(Some(("bad", "archive")), b"https://host").is_err());
+    assert_eq!(
+        observe_archive::<u8, _, _>(Err((false, 13)), || panic!()),
+        Err(13)
+    );
+    assert_eq!(
+        observe_archive::<u8, _, _>(Err((true, 2)), || panic!()),
+        Ok(None)
+    );
+    assert_eq!(observe_archive::<u8, _, _>(Ok(()), || Err(7)), Err(7));
+    assert_eq!(observe_archive(Ok(()), || Ok::<_, u8>(4)), Ok(Some(4)));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn checkout_summary_is_bound_to_the_validated_bytes() {
+    use chrono_host_bootstrap::report_query::checkout_report;
+    assert_eq!(
+        checkout_report::<u8, _, _>(None, |_| panic!(), |_| panic!()).unwrap_err(),
+        "missing bootstrap report path"
+    );
+    assert_eq!(
+        checkout_report::<u8, _, _>(Some("p"), |_| Err("read".into()), |_| panic!()).unwrap_err(),
+        "read"
+    );
+    let read = |path: &str| {
+        assert_eq!(path, "state");
+        Ok(vec![4u8, 9])
+    };
+    assert_eq!(
+        checkout_report::<u8, _, _>(Some("state"), read, |_| Err("invalid".into())).unwrap_err(),
+        "invalid"
+    );
+    assert_eq!(
+        checkout_report(Some("state"), read, |bytes| {
+            assert_eq!(bytes, [4, 9]);
+            Ok(5)
+        })
+        .unwrap(),
+        (vec![4, 9], 5)
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn upgrade_checks_reuse_before_constructing_or_replacing_the_owner() {
+    use chrono_host_bootstrap::lifecycle::*;
+    assert!(upgrade_schema("chrono-bootstrap-owner-upgrade/v1").is_ok());
+    assert!(upgrade_schema("chrono-bootstrap-owner-upgrade/v2").is_err());
+    assert_eq!(
+        existing_report::<u8, u8, _, _>(false, || panic!(), |_| panic!()),
+        Ok(false)
+    );
+    for identity in [None, Some((false, true)), Some((true, false))] {
+        assert_eq!(
+            existing_report(true, || Ok::<_, u8>((7, identity)), |_| panic!()),
+            Ok(false)
+        );
+    }
+    let matched = || Ok((9, Some((true, true))));
+    let denied = existing_report(true, matched, |n| Err(n));
+    assert_eq!(upgrade_unless_current(denied, || panic!()), Err(9));
+    let valid = existing_report(true, matched, |_| Ok(()));
+    assert_eq!(upgrade_unless_current(valid, || panic!()), Ok(()));
+    assert_eq!(upgrade_unless_current(Ok(false), || Err(8)), Err(8));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn stage_receipt_must_be_on_the_last_nonempty_line() {
+    use chrono_host_bootstrap::lifecycle::*;
+    assert_eq!(
+        stage_payload(final_line(b"log\nchrono-owner-stage-result {}\n\n")).unwrap(),
+        b"{}"
+    );
+    for bytes in [
+        &b""[..],
+        b"\n\n",
+        b"chrono-owner-stage-result {}\nnoise\n",
+        b" chrono-owner-stage-result {}",
+    ] {
+        assert_eq!(
+            stage_payload(final_line(bytes)),
+            Err("construction lacks its original stage result")
+        );
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn upgrade_completion_retains_the_primary_exit_and_diagnostic() {
+    use chrono_host_bootstrap::{construction::BuildFailure, lifecycle::*};
+    assert_eq!(announce_attempt::<u8, _>(false, || panic!()), Ok(()));
+    assert_eq!(announce_attempt(true, || Err(7)), Err(7));
+    close_attempt(None::<u8>, Ok(()), |_, _, _| panic!(), || panic!()).unwrap();
+    let failure = BuildFailure {
+        message: "deploy".into(),
+        exit_code: Some(19),
+    };
+    let error = close_attempt(
+        Some(7),
+        Err(failure),
+        |ticket, status, outcome| {
+            assert_eq!((ticket, status), (7, "failed"));
+            assert_eq!(outcome.as_ref().unwrap_err().message, "deploy");
+            Err("retention".into())
+        },
+        || None,
+    )
+    .unwrap_err();
+    assert_eq!(error.exit_code, Some(19));
+    assert_eq!(error.message, "deploy; owner attempt retention: retention");
+    let error = close_attempt(
+        Some(4),
+        Ok(()),
+        |_, status, outcome| {
+            assert_eq!(status, "completed");
+            assert!(outcome.is_ok());
+            Err("completion".into())
+        },
+        || None,
+    )
+    .unwrap_err();
+    assert_eq!(error.message, "completion");
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();
