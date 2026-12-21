@@ -2628,6 +2628,95 @@ fn child_bindings_respect_target_isolation_offline_and_export_activation() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn producer_claims_paths_and_reads_stderr_only_after_stdout() {
+    use chrono_host_bootstrap::original::*;
+    assert_eq!(
+        register_input("p", || false).unwrap_err(),
+        "duplicate original producer input: p"
+    );
+    assert_eq!(
+        tool_path(&"x/y".into(), false, true, || Ok("joined".into())).unwrap(),
+        "joined"
+    );
+    assert_eq!(
+        tool_path(&"/x".into(), true, true, || panic!()).unwrap(),
+        "/x"
+    );
+    assert!(environment_entry("RUSTC", None, "").is_err());
+    execution_streams(
+        true,
+        || 0,
+        1,
+        |s| Ok(s + 1),
+        |s| {
+            assert_eq!(s, 2);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        execution_streams(false, || 8, (), |_| panic!(), |_| panic!()),
+        Err(8)
+    );
+    assert_eq!(
+        execution_streams(true, || 0, (), |_| Err(9), |_| panic!()),
+        Err(9)
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn shared_transfer_stops_before_reobservation_and_rejects_collisions() {
+    use chrono_host_bootstrap::{
+        construction::{BuildFailure, ConstructionSteps},
+        shared::*,
+    };
+    struct Build(Vec<usize>);
+    impl ConstructionSteps<BuildFailure> for Build {
+        fn run(&mut self, n: usize) -> Result<(), BuildFailure> {
+            self.0.push(n);
+            if n == 1 { Err("first".into()) } else { Ok(()) }
+        }
+    }
+    let mut steps = Build(vec![]);
+    assert!(produce_profiles(true, 3, &mut steps, || panic!()).is_err());
+    assert!(steps.0.is_empty());
+    assert_eq!(
+        produce_profiles(false, 3, &mut steps, || panic!())
+            .unwrap_err()
+            .message,
+        "first"
+    );
+    assert_eq!(steps.0, [0, 1]);
+    assert!(produce_profiles(false, 0, &mut steps, || Ok(false)).is_err());
+    assert!(build_enabled(false, || panic!()).is_ok());
+    assert!(destination(true, || false).is_err());
+    assert!(destination(false, || panic!()).is_ok());
+    assert!(profile_binding("a", "b", "x", "x", || panic!()).is_err());
+    assert!(profile_binding("a", "a", "x", "x", || false).is_err());
+    assert_eq!(
+        retained_status(Ok(false), true).unwrap_err(),
+        "startup original process stream collision"
+    );
+    assert!(checked_manifest("", || panic!(), |_| panic!()).is_err());
+    let expected = "a".repeat(64);
+    assert_eq!(
+        checked_manifest(
+            &expected,
+            || Ok(vec![5]),
+            |b| {
+                assert_eq!(b, [5]);
+                expected.clone()
+            }
+        )
+        .unwrap(),
+        [5]
+    );
+    assert!(checked_manifest(&expected, || Ok(vec![5]), |_| "b".repeat(64)).is_err());
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();

@@ -18,6 +18,135 @@ use crate::verified_bindings::{
 use vstd::prelude::*;
 
 verus! {
+pub fn retained_status(result:Result<bool,String>,stream:bool) -> (out:Result<(),String>)
+    ensures match result {
+        Err(e)=>out==Err(e),Ok(true)=>out==Ok(()),
+        Ok(false)=>out.is_err() && out->Err_0@==if stream {"startup original process stream collision"@}
+            else {"startup original differs"@},
+    },
+{
+    if result? {return Ok(());}
+    Err(if stream {"startup original process stream collision".to_string()}
+        else {"startup original differs".to_string()})
+}
+
+pub fn checked_source<T,F:FnOnce(T)->String>(state:Checkout<T>,describe:F) -> (out:Result<T,String>)
+    requires forall|t:T| describe.requires((t,)),
+    ensures match state {
+        Checkout::Clean(t)=>out==Ok(t),
+        Checkout::Linked=>out.is_err() && out->Err_0@=="shared startup requires a primary checkout"@,
+        Checkout::Unclean(t,_,_)=>out.is_err() && describe.ensures((t,),out->Err_0),
+    },
+{
+    match state {
+        Checkout::Clean(t)=>Ok(t),
+        Checkout::Linked=>Err("shared startup requires a primary checkout".to_string()),
+        Checkout::Unclean(t,_,_)=>Err(describe(t)),
+    }
+}
+
+pub fn profile_slots<E,T:ConstructionSteps<E>,R:FnOnce()->Result<bool,E>>(
+    count:usize,report:R,tools:&mut T,empty:E,duplicate:E) -> (out:Result<(),E>)
+    requires report.requires(()),
+    ensures ({
+        let before=old(tools).trace();
+        let after=final(tools).trace();
+        let n=after.len()-before.len();
+        if count==0 {out==Err(empty) && after==before}
+        else { (after==before && out.is_err() && (report.ensures((),Err::<bool,E>(out->Err_0))
+            || (out==Err(duplicate) && report.ensures((),Ok::<bool,E>(false))))) ||
+            (report.ensures((),Ok::<bool,E>(true)) && if out.is_ok() {
+                n==count && completed_prefix(before,after,n)
+            } else {0<n<=count && completed_prefix(before,after,n-1) && after.last().0==n-1 && after.last().1==out}) }
+    }),
+{
+    if count==0 {return Err(empty);}
+    if !report()? {return Err(duplicate);}
+    execute_ordered(count,tools)
+}
+
+pub fn producer_program<'a>(configured:Option<&'a str>,tool:&'a str) -> (program:&'a str)
+    ensures program==match configured {Some(p)=>p,None=>tool},
+{
+    match configured {Some(p)=>p,None=>tool}
+}
+
+pub fn produce_profiles<T:ConstructionSteps<BuildFailure>,F:FnOnce()->Result<bool,BuildFailure>>(
+    exists:bool,count:usize,build:&mut T,recheck:F) -> (out:Result<(),BuildFailure>)
+    requires recheck.requires(()),
+    ensures ({
+        let before=old(build).trace();
+        let after=final(build).trace();
+        let n=after.len()-before.len();
+        if exists {before==after && out.is_err() && out->Err_0.message@=="startup transfer already exists"@}
+        else {
+            (0<n<=count && completed_prefix(before,after,n-1) && after.last().0==n-1 && after.last().1==out && out.is_err())
+            || (n==count && completed_prefix(before,after,n) && match out {
+                Ok(())=>recheck.ensures((),Ok::<bool,BuildFailure>(true)),
+                Err(e)=>recheck.ensures((),Err::<bool,BuildFailure>(e)) ||
+                    (recheck.ensures((),Ok::<bool,BuildFailure>(false)) && e.message@=="startup source changed during production"@),
+            })
+        }
+    }),
+{
+    if exists {return Err(BuildFailure::from("startup transfer already exists".to_string()));}
+    execute_ordered(count,build)?;
+    if !recheck()? {return Err(BuildFailure::from("startup source changed during production".to_string()));}
+    Ok(())
+}
+
+pub fn profile_binding<F:FnOnce()->bool>(config:&str,expected:&str,hash:&str,digest:&str,claim:F)
+    -> (out:Result<(),&'static str>)
+    requires claim.requires(()),
+    ensures if config@!=expected@ || hash@!=digest@ {out==Err("startup profile differs")}
+        else {match out {Ok(())=>claim.ensures((),true),Err(e)=>e=="startup profile differs" && claim.ensures((),false)}},
+{
+    if !artifact_identity::equal_text(config,expected) || !artifact_identity::equal_text(hash,digest) || !claim() {
+        return Err("startup profile differs");
+    }
+    Ok(())
+}
+
+pub fn destination<F:FnOnce()->bool>(exists:bool,regular:F) -> (out:Result<(),&'static str>)
+    requires regular.requires(()),
+    ensures if !exists {out==Ok(())} else {match out {
+        Ok(())=>regular.ensures((),true),
+        Err(e)=>e=="startup destination is not a file" && regular.ensures((),false),
+    }},
+{
+    if exists && !regular() {return Err("startup destination is not a file");}
+    Ok(())
+}
+
+pub fn checked_manifest<R,H>(binding:&str,read:R,digest:H) -> (out:Result<Vec<u8>,String>)
+    where R:FnOnce()->Result<Vec<u8>,String>,H:FnOnce(&[u8])->String,
+    requires read.requires(()),forall|b:&[u8]| digest.requires((b,)),
+    ensures if !artifact_identity::digest_format(vstd::utf8::encode_utf8(binding@)) {
+        out.is_err() && out->Err_0@=="missing or invalid startup producer binding"@
+    } else {
+        (out.is_err() && read.ensures((),Err::<Vec<u8>,String>(out->Err_0))) ||
+        exists|bytes:Vec<u8>,s:&[u8],hash:String| read.ensures((),Ok::<Vec<u8>,String>(bytes)) && s@==bytes@
+            && digest.ensures((s,),hash) && if hash@==binding@ {out==Ok(bytes)}
+                else {out.is_err() && out->Err_0@=="startup manifest differs from producer binding"@}
+    },
+{
+    if !artifact_identity::valid_sha256(binding.as_bytes()) {
+        return Err("missing or invalid startup producer binding".to_string());
+    }
+    let raw=read()?;
+    if !artifact_identity::equal_text(digest(raw.as_slice()).as_str(),binding) {
+        return Err("startup manifest differs from producer binding".to_string());
+    }
+    Ok(raw)
+}
+
+pub fn build_enabled<F:FnOnce()->Result<(),BuildFailure>>(enabled:bool,build:F) -> (out:Result<(),BuildFailure>)
+    requires build.requires(()),
+    ensures if enabled {build.ensures((),out)} else {out==Ok(())},
+{
+    if enabled {build()} else {Ok(())}
+}
+
 pub fn manifest_admission(schema:&str,config:&str,expected:&str,hash:&str,registered:&str,
     source:bool,platform:bool,names:&Vec<String>,profiles:&Vec<String>) -> (out:Result<(),&'static str>)
     ensures out==if schema@=="chrono-host-startup-artifact/v1"@ && config@==expected@ && hash@==registered@
@@ -534,20 +663,20 @@ fn existing_original(path: &Path) -> Result<Option<Vec<u8>>, std::io::Error> {
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2fbe4e85be67aabc30e84ad83c70aa39aa84e92c5186009f436c7866ce16132e Supply observed file bytes and the exclusive file writer to retain_original.
+// verus-boundary 62b1085691d49d85d329c95429a6ab94f02c39950c512b1b14fdc17e449aa1a5 Supply observed bytes and write_new to retain_original and retained_status.
 fn retain(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let existing = existing_original(path);
-    if !retain_original(
-        existing
-            .as_ref()
-            .map(|value| value.as_deref())
-            .map_err(ToString::to_string),
-        bytes,
-        || write_new(path, bytes),
-    )? {
-        return Err("startup original differs".into());
-    }
-    Ok(())
+    retained_status(
+        retain_original(
+            existing
+                .as_ref()
+                .map(|value| value.as_deref())
+                .map_err(ToString::to_string),
+            bytes,
+            || write_new(path, bytes),
+        ),
+        false,
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary e2e274c6a89444c97c7eda74d2cb7c77e583d3a6f86cb71fd7ae65a2f70c4a29 Write, chmod and persist a tempfile on the destination filesystem.
@@ -567,21 +696,18 @@ pub(crate) fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e61587603970e50bee6c924cf0bf9495f275d671e98bd2bc462bc11f1353b8ca Read .git metadata and supply native SourceObservation to checkout.
+// verus-boundary a4e2c6923b58ae5b571689e57df72a88e88fff87c1a518ba77945b7127da435e Supply checkout metadata and Git observations to checkout and checked_source.
 fn source(root: &Path, environment: &Environment) -> Result<SourceObservation, String> {
     let metadata = fs::symlink_metadata(root.join(".git")).map_err(|e| e.to_string())?;
-    match checkout(metadata.is_dir(), || {
-        let observed = source::observe(root, environment);
-        let dirty = observed.dirty;
-        let error = observed.error.is_some();
-        (observed, dirty, error)
-    }) {
-        Checkout::Linked => Err("shared startup requires a primary checkout".into()),
-        Checkout::Unclean(observed, _, _) => Err(format!(
-            "shared startup requires clean source: {observed:?}"
-        )),
-        Checkout::Clean(observed) => Ok(observed),
-    }
+    checked_source(
+        checkout(metadata.is_dir(), || {
+            let observed = source::observe(root, environment);
+            let dirty = observed.dirty;
+            let error = observed.error.is_some();
+            (observed, dirty, error)
+        }),
+        |observed| format!("shared startup requires clean source: {observed:?}"),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary a62c0e789eac8c78612f6b3d2b446ee5c7150e49a08c03d1dedbad39363e52b5 Enumerate both native stdout and stderr descriptors from each operation record.
@@ -603,7 +729,7 @@ fn imported(original: &[u8], binding: &str) -> Result<Vec<u8>, String> {
 #[cfg(not(verus_keep_ghost))]
 impl Shared {
     /// 全部配置和目的地先预检；不选择工具链或建立缓存目录。
-    // verus-boundary 36f5c5faa37b9f5ba44d765f9a7df10d16c80d06cb94063cba2b0e9291e0debb Decode startup JSON and profile files, passing sizes, transfer path and map keys to registration_ready, isolated_transfer and declared_profiles.
+    // verus-boundary 966b582183d751becf51fedc53f4d03c25cd9c2db395ec865ee93ea1710183f8 Decode profiles, check native paths and supply report and destination set insertions to profile_slots and declared_profiles.
     pub fn read(root: &Path, config: &str, native: &NativePlatform) -> Result<Self, String> {
         let raw = profile::read(root, config, b".chrono-harness/ci/")?;
         let registration: Registration = decode(&raw)?;
@@ -629,17 +755,19 @@ impl Shared {
             }
             let bytes = profile::read(root, &entry.config, b".chrono-harness/ci/")?;
             let parsed = Profile::decode(root, &bytes)?;
-            if parsed.install.is_empty() {
-                return Err("startup profile must install declared tools".into());
-            }
-            if !reports.insert(parsed.report_destination(root)?) {
-                return Err("startup profiles must have separate reports".into());
-            }
-            for installed in &parsed.install {
-                if !destinations.insert(installed.destination.clone()) {
-                    return Err("startup profiles must have separate tools".into());
-                }
-            }
+            profile_slots(
+                parsed.install.len(),
+                || Ok(reports.insert(parsed.report_destination(root)?)),
+                &mut NativeSteps(|i: usize| {
+                    if destinations.insert(parsed.install[i].destination.clone()) {
+                        Ok(())
+                    } else {
+                        Err("startup profiles must have separate tools".to_string())
+                    }
+                }),
+                "startup profile must install declared tools".to_string(),
+                "startup profiles must have separate reports".to_string(),
+            )?;
             let producer = Producer::read(&entry.config, native, &|p| {
                 profile::read(root, p, b".chrono-harness/")
             })?;
@@ -696,7 +824,7 @@ impl Shared {
         installation_lists(&expected, &actual, &reported, &hashes, &installed).map_err(String::from)
     }
 
-    // verus-boundary babdf44d2b54d5f194458e767dee3b0f254bcd32a7fe88b0f9825cd77ea4b676 Execute the configured native entrypoint and pass the decoded process exit to producer_outcome.
+    // verus-boundary 188a147d667180ac53cc8e59371bc1af509a3e3c35f6fd81c887ebee72e40bf7 Supply tool lookups, PATH, process and signal observations to producer_program and producer_outcome.
     fn build_profile(
         &self,
         root: &Path,
@@ -706,7 +834,7 @@ impl Shared {
     ) -> Result<(), BuildFailure> {
         let profile = &self.profiles[name].producer.profile;
         let tool = &profile.entrypoint.tool;
-        let selected = profile.tools.get(tool).unwrap_or(tool);
+        let selected = producer_program(profile.tools.get(tool).map(String::as_str), tool);
         let search = environment
             .get(std::ffi::OsStr::new("PATH"))
             .map(|value| value.to_str().ok_or("non UTF-8 PATH"))
@@ -724,7 +852,7 @@ impl Shared {
         producer_outcome(exit, || format!("startup producer {name} failed: {status}"))
     }
 
-    // verus-boundary 32d29dc1ad1de09351b293eba49618ad5a1138a12b39becc2fc1f4f93fec99ef Export original streams, modes and reports in a temporary directory and wire retain, rename and GitHub output into publish_export.
+    // verus-boundary 2c2f2b5a516bc5f3a44bb43eb107f5763f3a5997da37c320f2d4db70e5fa7210 Bind registered rows, native build process, staging writes and manifest effects to produce_profiles, build_enabled and publish_export.
     pub fn produce(
         &self,
         root: &Path,
@@ -732,17 +860,23 @@ impl Shared {
         native: &NativePlatform,
     ) -> Result<(), BuildFailure> {
         let observed = source(root, environment)?;
-        if self.transfer.exists() {
-            return Err("startup transfer already exists".into());
-        }
-        for (name, entry) in &self.registration.profiles {
-            if entry.build {
-                self.build_profile(root, name, &entry.config, environment)?;
-            }
-        }
-        if !policy::observation_matches(&observed, &source(root, environment)?) {
-            return Err("startup source changed during production".into());
-        }
+        let mut profiles = self.registration.profiles.iter();
+        produce_profiles(
+            self.transfer.exists(),
+            profiles.len(),
+            &mut NativeSteps(|_: usize| {
+                let (name, entry) = profiles.next().expect("registered profile count");
+                build_enabled(entry.build, || {
+                    self.build_profile(root, name, &entry.config, environment)
+                })
+            }),
+            || {
+                Ok(policy::observation_matches(
+                    &observed,
+                    &source(root, environment)?,
+                ))
+            },
+        )?;
         let state = profile::path(root, ".chrono-harness/state", b".chrono-harness/")?;
         fs::create_dir_all(&state).map_err(|e| e.to_string())?;
         let temporary = tempfile::Builder::new()
@@ -849,7 +983,7 @@ impl Shared {
         Ok(())
     }
 
-    // verus-boundary 9f0b687cc7cdb71cdcaaa9282c8b3e0eb0836cd365d3b7e42817a3d913cdfdb7 Decode the manifest and supply native source, platform, file and uniqueness observations to manifest_admission, installation_lists and startup_tool.
+    // verus-boundary 5286f8f7d63f3e48f00e185d9d482dda8461221ffff39d5ef4a3ad138f25ac2a Decode manifests and read, hash and claim native files under checked_manifest, manifest_admission, profile_binding and startup_tool.
     fn validate(
         &self,
         root: &Path,
@@ -858,13 +992,11 @@ impl Shared {
         binding: &str,
     ) -> Result<Validated, String> {
         let observed = source(root, environment)?;
-        if !crate::verified_bindings::valid_sha256(binding.as_bytes()) {
-            return Err("missing or invalid startup producer binding".into());
-        }
-        let raw = profile::read(&self.transfer, "manifest.json", b"")?;
-        if !policy::startup_schema(&sha256(&raw), binding) {
-            return Err("startup manifest differs from producer binding".into());
-        }
+        let raw = checked_manifest(
+            binding,
+            || profile::read(&self.transfer, "manifest.json", b""),
+            sha256,
+        )?;
         let manifest: Manifest = decode(&raw)?;
         let names = manifest.profiles.keys().cloned().collect();
         let expected_names = self.profiles.keys().cloned().collect();
@@ -885,12 +1017,13 @@ impl Shared {
         let mut reports = BTreeMap::new();
         for (name, selected) in &self.profiles {
             let entry = &manifest.profiles[name];
-            if !policy::startup_schema(&entry.config, &self.registration.profiles[name].config)
-                || !policy::startup_schema(&entry.config_sha256, &selected.config_sha256)
-                || !seen.insert(entry.report.path.clone())
-            {
-                return Err("startup profile differs".into());
-            }
+            profile_binding(
+                &entry.config,
+                &self.registration.profiles[name].config,
+                &entry.config_sha256,
+                &selected.config_sha256,
+                || seen.insert(entry.report.path.clone()),
+            )?;
             let original = profile::read(&self.transfer, &entry.report.path, b"reports/")?;
             if !policy::startup_schema(&sha256(&original), &entry.report.sha256) {
                 return Err("startup original report differs".into());
@@ -966,7 +1099,7 @@ impl Shared {
         )?)
     }
 
-    // verus-boundary f45404858718e851c259854b1c1d5db595cdccedb76d7db573133b0ce4c48572 Prepare native paths, SDK and stream inputs, supply ordered replace operations and the encoded installation receipt to install_writes.
+    // verus-boundary 4581f9431af4a71749dff6bb9034a519142513041707f0f2bb72febe957e18f3 Bind native result paths, stream reads, destinations and SDK lookups to retained_status, destination and install_writes.
     pub fn install(
         &self,
         root: &Path,
@@ -1018,23 +1151,26 @@ impl Shared {
                 let target = profile::path(root, &descriptor.path, b".chrono-harness/state/")?;
                 let bytes =
                     profile::read(&self.transfer, &descriptor.path, b".chrono-harness/state/")?;
-                if !original_matches(
-                    existing_original(&target)
-                        .as_ref()
-                        .map(|value| value.as_deref())
-                        .map_err(ToString::to_string),
-                    &bytes,
-                )? {
-                    return Err("startup original process stream collision".into());
-                }
+                retained_status(
+                    original_matches(
+                        existing_original(&target)
+                            .as_ref()
+                            .map(|value| value.as_deref())
+                            .map_err(ToString::to_string),
+                        &bytes,
+                    ),
+                    true,
+                )?;
                 writes.push((target, bytes, 0o644));
             }
         }
-        for (target, _, _) in &writes {
-            if target.exists() && !target.is_file() {
-                return Err("startup destination is not a file".into());
-            }
-        }
+        execute_ordered(
+            writes.len(),
+            &mut NativeSteps(|i: usize| {
+                let target = &writes[i].0;
+                destination(target.exists(), || target.is_file()).map_err(BuildFailure::from)
+            }),
+        )?;
         let mut local_executables = BTreeMap::new();
         for name in selected {
             local_executables.insert(
