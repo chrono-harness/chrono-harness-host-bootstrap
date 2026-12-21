@@ -1598,6 +1598,95 @@ fn template_optional_recipe_and_component_inputs_preserve_failure() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn template_manager_and_refresh_stop_on_the_original_status() {
+    use chrono_host_bootstrap::template::*;
+    assert_eq!(
+        start_manager(Manager::Reject, 7, |_| panic!()),
+        Err("Install mise and run mise trust in the checkout".into())
+    );
+    assert_eq!(start_manager(Manager::Stage, 7, |_| panic!()), Ok(Ok(7)));
+    assert_eq!(start_manager(Manager::Existing, 7, |v| Ok(v)), Ok(Err(7)));
+    assert_eq!(
+        optional_refresh::<_, u8, _>(None::<u8>, |_| panic!()),
+        Ok(Ok(false))
+    );
+    let decision = optional_refresh(Some(9), |code| {
+        stage_after_refresh(Ok::<_, u8>(code), || panic!(), true)
+    })
+    .unwrap();
+    assert_eq!(refreshed_manager(decision, 1, |_| panic!()), Ok(Err(9)));
+    assert_eq!(
+        refreshed_manager(Ok(true), 1, |_| Err("install".into())),
+        Err("install".into())
+    );
+    assert_eq!(refreshed_manager(Ok(false), 1, |_| panic!()), Ok(Ok(1)));
+    assert_eq!(manager_asset(Some(3), || panic!()), Ok::<_, u8>(3));
+    assert_eq!(manager_asset(None::<u8>, || Err(5)), Err(5));
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn template_stage_and_permissions_preserve_shell_and_native_errors() {
+    use chrono_host_bootstrap::template::*;
+    assert_eq!(
+        stage_location::<_, u8, _, _, _>(
+            None::<u8>,
+            false,
+            true,
+            || panic!(),
+            |_| panic!(),
+            |_| panic!()
+        ),
+        Err("RUNNER_TEMP: parameter not set".into())
+    );
+    assert_eq!(
+        stage_location::<_, u8, _, _, _>(None::<u8>, true, false, || 2, |_| panic!(), |_| panic!()),
+        Ok(Err(2))
+    );
+    assert_eq!(
+        stage_location(Some(9), false, false, || panic!(), |_| panic!(), Ok),
+        Ok(Ok(9))
+    );
+    assert_eq!(
+        stage_location::<_, u8, _, _, _>(
+            Some(9),
+            false,
+            true,
+            || panic!(),
+            |n| accept_stage(false, n, || panic!()),
+            |_| panic!()
+        ),
+        Ok(Err(9))
+    );
+    assert_eq!(
+        accept_stage::<u8, _, _>(true, 0, || Err("bad path")),
+        Err("bad path")
+    );
+    assert_eq!(
+        set_manager_mode(false, || panic!(), || Err("mode")),
+        Err("mode")
+    );
+    assert_eq!(
+        set_manager_mode::<u8, _, _>(true, || Ok(47), || panic!()),
+        Ok(47)
+    );
+    assert_eq!(active_line(false, 7, 8), 7);
+    assert_eq!(active_line(true, 7, 8), 8);
+    assert_eq!(
+        export_directory(true, false, true, None, || Some("cwd")),
+        Some("cwd")
+    );
+    assert_eq!(
+        export_directory(true, true, true, Some("stage"), || panic!()),
+        Some("stage")
+    );
+    assert_eq!(request_url("file".into(), false, "id"), "file");
+    assert_eq!(request_url("file".into(), true, "id"), "file?request=id");
+    assert_eq!(download_flags(true, "file"), ["-fsSL", "file", "-o"]);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn retained_operation_skips_lookup_and_new_execution_requires_bindings() {
     use chrono_host_bootstrap::construction::*;
     let mut log = Vec::new();

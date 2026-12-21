@@ -165,6 +165,139 @@ pub fn optional_step<T,E,F:FnOnce(T)->Result<u8,E>>(step:Option<T>, run:F) -> (o
     match step { None => Ok(0), Some(v) => run(v) }
 }
 
+/// Only staging retains the installer for a later call. Existing managers
+/// return their actual status, including a successful early exit.
+pub fn start_manager<I,R:FnOnce(I)->Result<u8,String>>(choice:Manager,install:I,existing:R)
+    -> (out:Result<Result<I,u8>,String>)
+    requires existing.requires((install,)),
+    ensures match choice {
+        Manager::Reject => out.is_err() && out->Err_0@ == "Install mise and run mise trust in the checkout"@,
+        Manager::Stage => out == Ok(Ok(install)),
+        Manager::Existing => match out {
+            Err(e) => existing.ensures((install,),Err(e)),
+            Ok(Err(code)) => existing.ensures((install,),Ok(code)),
+            _ => false,
+        },
+    },
+{
+    match choice {
+        Manager::Reject => Err("Install mise and run mise trust in the checkout".to_string()),
+        Manager::Existing => Ok(Err(existing(install)?)),
+        Manager::Stage => Ok(Ok(install)),
+    }
+}
+
+pub fn stage_location<T,P,M:FnOnce()->u8,S:FnOnce(T)->Result<Result<P,u8>,String>,N:FnOnce(T)->Result<P,String>>(
+    temp:Option<T>,public:bool,recipe:bool,missing:M,shell:S,native:N,
+) -> (out:Result<Result<P,u8>,String>)
+    requires missing.requires(()), forall|t:T| shell.requires((t,)), forall|t:T| native.requires((t,)),
+    ensures match temp {
+        None => if public { out.is_ok() && out->Ok_0.is_err() && missing.ensures((),out->Ok_0->Err_0) }
+            else { out.is_err() && out->Err_0@ == "RUNNER_TEMP: parameter not set"@ },
+        Some(t) => if public || recipe { shell.ensures((t,),out) } else { match out {
+            Ok(Ok(p)) => native.ensures((t,),Ok(p)),
+            Err(e) => native.ensures((t,),Err(e)),
+            _ => false,
+        }},
+    },
+{
+    match temp {
+        None => if public { Ok(Err(missing())) } else { Err("RUNNER_TEMP: parameter not set".to_string()) },
+        Some(t) => if public || recipe { shell(t) } else { Ok(Ok(native(t)?)) },
+    }
+}
+
+pub fn accept_stage<T,E,F:FnOnce()->Result<T,E>>(success:bool,status:u8,validate:F)
+    -> (out:Result<Result<T,u8>,E>)
+    requires validate.requires(()),
+    ensures if !success { out == Ok(Err(status)) } else { match out {
+        Ok(Ok(p)) => validate.ensures((),Ok(p)),
+        Err(e) => validate.ensures((),Err(e)),
+        _ => false,
+    }},
+{
+    if !success { return Ok(Err(status)); }
+    Ok(Ok(validate()?))
+}
+
+pub fn refreshed_manager<I,R:FnOnce(I)->Result<u8,String>>(decision:Result<bool,u8>,install:I,existing:R)
+    -> (out:Result<Result<I,u8>,String>)
+    requires existing.requires((install,)),
+    ensures match decision {
+        Err(status) => out == Ok(Err(status)),
+        Ok(false) => out == Ok(Ok(install)),
+        Ok(true) => match out {
+            Ok(Err(code)) => existing.ensures((install,),Ok(code)),
+            Err(e) => existing.ensures((install,),Err(e)),
+            _ => false,
+        },
+    },
+{
+    match decision {
+        Err(code) => Ok(Err(code)),
+        Ok(true) => start_manager(Manager::Existing,install,existing),
+        Ok(false) => Ok(Ok(install)),
+    }
+}
+
+pub fn manager_asset<T,E,F:FnOnce()->Result<T,E>>(early:Option<T>,lookup:F) -> (out:Result<T,E>)
+    requires lookup.requires(()),
+    ensures match early { Some(asset) => out == Ok(asset), None => lookup.ensures((),out) },
+{
+    match early { Some(asset) => Ok(asset), None => lookup() }
+}
+
+pub fn set_manager_mode<E,F:FnOnce()->Result<u8,E>,N:FnOnce()->Result<(),E>>(public:bool,chmod:F,native:N)
+    -> (out:Result<u8,E>)
+    requires chmod.requires(()), native.requires(()),
+    ensures if public { chmod.ensures((),out) } else { match out {
+        Err(e) => native.ensures((),Err(e)),
+        Ok(code) => code == 0 && native.ensures((),Ok(())),
+    }},
+{
+    if public { chmod() } else { native()?; Ok(0) }
+}
+
+pub fn download_flags<'a>(data:bool,url:&'a str) -> (out:Vec<&'a str>)
+    ensures out@ == if data { seq!["-fsSL",url,"-o"] }
+        else { seq!["--fail","--silent","--show-error","--location",url,"--output"] },
+{
+    if data { vec!["-fsSL",url,"-o"] }
+    else { vec!["--fail","--silent","--show-error","--location",url,"--output"] }
+}
+
+pub fn active_line(component:bool, prior:u32, current:u32) -> (out:u32)
+    ensures out == if component { current } else { prior },
+{
+    if component { current } else { prior }
+}
+
+pub fn export_directory<T,F:FnOnce()->Option<T>>(component:bool,recipe:bool,hosted:bool,old_path:Option<T>,cwd:F)
+    -> (out:Option<T>)
+    requires cwd.requires(()),
+    ensures if component && !recipe && hosted { cwd.ensures((),out) } else { out == old_path },
+{
+    if component && !recipe && hosted { cwd() } else { old_path }
+}
+
+pub fn optional_refresh<T,E,F:FnOnce(T)->Result<Result<bool,u8>,E>>(recipe:Option<T>,run:F)
+    -> (out:Result<Result<bool,u8>,E>)
+    requires forall|r:T| run.requires((r,)),
+    ensures match recipe { None => out == Ok(Ok(false)), Some(r) => run.ensures((r,),out) },
+{
+    match recipe { None => Ok(Ok(false)), Some(r) => run(r) }
+}
+
+pub fn request_url(mut url:String, filtered:bool, request:&str) -> (out:String)
+    ensures out@ == if filtered { url@ + "?request="@ + request@ } else { url@ },
+{
+    if filtered {
+        url.push_str("?request=");
+        url.push_str(request);
+    }
+    url
+}
+
 pub fn origin_parts<'a>(url:Option<Option<(&'a str,&'a str)>>, scp:Option<(&'a str,&'a str)>)
     -> (out:Option<(&'a str,&'a str)>)
     ensures out == match url { Some(pair) => pair, None => scp },
@@ -1964,7 +2097,7 @@ pub(crate) fn with_ci_manager(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 82b550259777961e0659e49119c14598fbb78c4d03a4b61aa10ec811f6ad5c8e Bind process status, temporary directory, download, checksum, mode and removal operations to choose_manager, check_stage, stage_after_refresh, bind_manager and cleanup_result.
+// verus-boundary ae47ee10fa6add011fb80afda52b382d4f238d0e015fc439c6e86fcae6e2cfae Observe environment and file state, launch commands and keep the tempdir alive for start_manager, stage_location, refreshed_manager, bind_manager and cleanup_result.
 fn run_ci_manager(
     stage_prefix: &str,
     data_directory: Option<&std::ffi::OsStr>,
@@ -1984,24 +2117,26 @@ fn run_ci_manager(
     let manager_mode = ci_manager(available, hosted);
     let recipe = component.and_then(|plan| plan.recipe.as_deref());
     let staged_recipe = stage_component_recipe(recipe.is_some(), hosted);
-    match choose_manager(available, hosted, recipe.is_some()) {
-        Manager::Reject => return Err("Install mise and run mise trust in the checkout".into()),
-        Manager::Existing => return install(OsStr::new("mise"), None, hosted, &mut cleanup_line),
-        Manager::Stage => {}
-    }
+    let install = match start_manager(
+        choose_manager(available, hosted, recipe.is_some()),
+        install,
+        |run| run(OsStr::new("mise"), None, hosted, &mut cleanup_line),
+    )? {
+        Ok(install) => install,
+        Err(code) => return Ok(code),
+    };
     let configured = |tool: &str| {
-        let mut cmd = Command::new(tool);
-        if let Some(directory) = data_directory {
-            cmd.env("MISE_DATA_DIR", directory);
-        }
-        cmd
+        configure_path(Command::new(tool), data_directory, |mut cmd, path| {
+            cmd.env("MISE_DATA_DIR", path);
+            cmd
+        })
     };
     let platform_asset = |trusted: Option<&Path>| -> Result<(&str, &str), String> {
         let uname = |option| -> Result<String, String> {
-            let mut command = configured("uname");
-            if let Some(directory) = trusted {
-                command.env("MISE_TRUSTED_CONFIG_PATHS", directory);
-            }
+            let mut command = configure_path(configured("uname"), trusted, |mut cmd, path| {
+                cmd.env("MISE_TRUSTED_CONFIG_PATHS", path);
+                cmd
+            });
             let out = entry_output(
                 command.arg(option).stderr(Stdio::inherit()),
                 component.map_or(25, |p| p.lines.platform),
@@ -2016,115 +2151,104 @@ fn run_ci_manager(
             ci_mise_digest(asset).ok_or("Unsupported runner platform")?,
         ))
     };
-    let early_asset = if staged_recipe {
-        None
-    } else {
-        Some(platform_asset(None)?)
-    };
+    let early_asset = selected(!staged_recipe, || platform_asset(None))?;
     let stage_line = component.map_or(28, |p| p.lines.stage);
     let public_entry =
         data_directory.is_none() && std::env::var_os("CHRONO_PUBLIC_SH_ENTRY").is_some();
-    let Some(temp) = std::env::var_os("RUNNER_TEMP") else {
-        if public_entry {
-            return Ok(missing_parameter(stage_line, "RUNNER_TEMP", None));
-        }
-        return Err("RUNNER_TEMP: parameter not set".into());
-    };
-    let native_stage;
-    let stage = if public_entry || staged_recipe {
-        use std::os::unix::ffi::OsStringExt;
-        let parent = PathBuf::from(temp);
-        let out = entry_output(
-            Command::new("mktemp")
-                .arg("-d")
-                .arg(parent.join(format!("{stage_prefix}XXXXXXXX")))
-                .stderr(Stdio::inherit()),
-            stage_line,
-        )?;
-        if !out.status.success() {
-            return Ok(crate::verified_bindings::native_policy::shell_exit(
-                out.status.code(),
-                out.status.signal(),
-            ));
-        }
-        let mut bytes = out.stdout;
-        bytes.truncate(command_path_end(&bytes));
-        let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
-        check_stage(
-            path.parent() == Some(parent.as_path()),
-            path.file_name()
-                .is_some_and(|n| n.as_encoded_bytes().starts_with(stage_prefix.as_bytes())),
-            path.symlink_metadata().is_ok_and(|m| m.is_dir()),
-        )?;
-        path
-    } else {
-        native_stage = tempfile::Builder::new()
-            .prefix(stage_prefix)
-            .rand_bytes(8)
-            .tempdir_in(temp)
-            .map_err(|e| e.to_string())?;
-        native_stage.path().to_owned()
+    let mut native_stage = None;
+    let stage = match stage_location(
+        std::env::var_os("RUNNER_TEMP"),
+        public_entry,
+        staged_recipe,
+        || missing_parameter(stage_line, "RUNNER_TEMP", None),
+        |temp| {
+            use std::os::unix::ffi::OsStringExt;
+            let parent = PathBuf::from(temp);
+            let out = entry_output(
+                Command::new("mktemp")
+                    .arg("-d")
+                    .arg(parent.join(format!("{stage_prefix}XXXXXXXX")))
+                    .stderr(Stdio::inherit()),
+                stage_line,
+            )?;
+            accept_stage(
+                out.status.success(),
+                crate::verified_bindings::native_policy::shell_exit(
+                    out.status.code(),
+                    out.status.signal(),
+                ),
+                || {
+                    let mut bytes = out.stdout;
+                    bytes.truncate(command_path_end(&bytes));
+                    let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+                    check_stage(
+                        path.parent() == Some(parent.as_path()),
+                        path.file_name().is_some_and(|n| {
+                            n.as_encoded_bytes().starts_with(stage_prefix.as_bytes())
+                        }),
+                        path.symlink_metadata().is_ok_and(|m| m.is_dir()),
+                    )?;
+                    Ok(path)
+                },
+            )
+        },
+        |temp| {
+            let dir = tempfile::Builder::new()
+                .prefix(stage_prefix)
+                .rand_bytes(8)
+                .tempdir_in(temp)
+                .map_err(|e| e.to_string())?;
+            Ok(native_stage.insert(dir).path().to_owned())
+        },
+    )? {
+        Ok(path) => path,
+        Err(code) => return Ok(code),
     };
     let mut exported: Option<PathBuf> = None;
     let install = || -> Result<u8, String> {
-        if let (Some(plan), Some(recipe)) = (component, recipe) {
+        let decision = optional_refresh(component.zip(recipe), |(plan, recipe)| {
             cleanup_line = plan.lines.refresh;
-            match stage_after_refresh(
+            stage_after_refresh(
                 refresh_component_recipe(plan, recipe, &stage),
                 || {
                     exported = Some(stage.clone());
-                    match &plan.system_binutils {
-                        Some(binutils) => {
-                            prepare_component_binutils(binutils, &stage, &mut cleanup_line)
-                        }
-                        None => Ok(0),
-                    }
+                    optional_step(plan.system_binutils.as_ref(), |binutils| {
+                        prepare_component_binutils(binutils, &stage, &mut cleanup_line)
+                    })
                 },
                 manager_mode == "existing",
-            )? {
-                Err(code) => return Ok(code),
-                Ok(true) => {
-                    return install(OsStr::new("mise"), Some(&stage), hosted, &mut cleanup_line);
-                }
-                Ok(false) => cleanup_line = plan.lines.platform_error,
-            }
-        }
+            )
+        })?;
+        let install = match refreshed_manager(decision, install, |run| {
+            run(OsStr::new("mise"), Some(&stage), hosted, &mut cleanup_line)
+        })? {
+            Ok(install) => install,
+            Err(code) => return Ok(code),
+        };
+        let trusted = recipe.map(|_| stage.as_path());
+        cleanup_line = component
+            .filter(|_| trusted.is_some())
+            .map_or(cleanup_line, |p| p.lines.platform_error);
         let configured = |name: &str| {
-            let mut command = configured(name);
-            if recipe.is_some() {
-                command.env("MISE_TRUSTED_CONFIG_PATHS", &stage);
-            }
-            command
+            configure_path(configured(name), trusted, |mut cmd, path| {
+                cmd.env("MISE_TRUSTED_CONFIG_PATHS", path);
+                cmd
+            })
         };
-        let (asset, digest) = match early_asset {
-            Some(selected) => selected,
-            None => platform_asset(Some(&stage))?,
-        };
+        let (asset, digest) = manager_asset(early_asset, || platform_asset(Some(&stage)))?;
         let manager = stage.join("mise");
-        let mut url = format!(
+        let url = format!(
             "https://github.com/jdx/mise/releases/download/v2026.11.12/mise-v2026.11.12-{asset}"
         );
-        if component.is_some_and(|p| p.filter.is_some()) {
-            url.push_str("?request=");
-            url.push_str(&stage.file_name().unwrap_or_default().to_string_lossy());
-        }
+        let url = request_url(
+            url,
+            component.is_some_and(|p| p.filter.is_some()),
+            &stage.file_name().unwrap_or_default().to_string_lossy(),
+        );
         let mut download = configured("curl");
-        if data_directory.is_some() {
-            download.args(["-fsSL", &url, "-o"]);
-        } else {
-            download.args([
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--location",
-                &url,
-                "--output",
-            ]);
-        }
+        download.args(download_flags(data_directory.is_some(), &url));
         let download_line = component.map_or(31, |p| p.lines.download);
-        if component.is_some() {
-            cleanup_line = download_line;
-        }
+        cleanup_line = active_line(component.is_some(), cleanup_line, download_line);
         let downloaded = entry_run(download.arg(&manager), download_line);
         let line = std::cell::Cell::new(cleanup_line);
         let result = bind_manager(
@@ -2135,9 +2259,7 @@ fn run_ci_manager(
                 writeln!(input, "{digest}  mise").map_err(|e| e.to_string())?;
                 input.rewind().map_err(|e| e.to_string())?;
                 let checksum_line = component.map_or(32, |p| p.lines.checksum);
-                if component.is_some() {
-                    line.set(checksum_line);
-                }
+                line.set(active_line(component.is_some(), line.get(), checksum_line));
                 let checksum = entry_output(
                     configured("shasum")
                         .args(["-a", "256", "-c", "-"])
@@ -2154,22 +2276,27 @@ fn run_ci_manager(
                 ))
             },
             || {
-                if public_entry {
-                    let chmod_line = component.map_or(33, |p| p.lines.chmod);
-                    if component.is_some() {
-                        line.set(chmod_line);
-                    }
-                    entry_run(configured("chmod").arg("700").arg(&manager), chmod_line)
-                } else {
-                    fs::set_permissions(&manager, fs::Permissions::from_mode(0o700))
-                        .map_err(|e| e.to_string())?;
-                    Ok(0)
-                }
+                set_manager_mode(
+                    public_entry,
+                    || {
+                        let chmod_line = component.map_or(33, |p| p.lines.chmod);
+                        line.set(active_line(component.is_some(), line.get(), chmod_line));
+                        entry_run(configured("chmod").arg("700").arg(&manager), chmod_line)
+                    },
+                    || {
+                        fs::set_permissions(&manager, fs::Permissions::from_mode(0o700))
+                            .map_err(|e| e.to_string())
+                    },
+                )
             },
             || {
-                if component.is_some() && recipe.is_none() && hosted {
-                    exported = std::env::var_os("PWD").map(PathBuf::from);
-                }
+                exported = export_directory(
+                    component.is_some(),
+                    recipe.is_some(),
+                    hosted,
+                    exported.take(),
+                    || std::env::var_os("PWD").map(PathBuf::from),
+                );
                 let mut active = line.get();
                 let result = install(manager.as_os_str(), Some(&stage), hosted, &mut active);
                 line.set(active);
@@ -2187,10 +2314,11 @@ fn run_ci_manager(
         cfg!(target_os = "macos"),
         |message| eprintln!("{message}"),
         |trap_line| {
-            let mut remove = Command::new("rm");
-            if let Some(directory) = &exported {
-                remove.env("MISE_TRUSTED_CONFIG_PATHS", directory);
-            }
+            let mut remove =
+                configure_path(Command::new("rm"), exported.as_ref(), |mut cmd, path| {
+                    cmd.env("MISE_TRUSTED_CONFIG_PATHS", path);
+                    cmd
+                });
             entry_run(remove.args(["-rf", "--"]).arg(stage), trap_line)
         },
     )
