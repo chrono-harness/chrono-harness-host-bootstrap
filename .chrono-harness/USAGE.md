@@ -22,13 +22,17 @@ For a build of this revision, run `chrono-host-bootstrap --help` for English or 
 
 ## Choose tool versions
 
-The default `pinned` policy reads [the mise recipe](../.config/mise/conf.d/chrono-harness.toml). The `tool_versions` template answer selects stable, preview or an exact tag for each tool. To try each selected organization tool's latest prerelease, run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`. Replace `preview` with `stable` or an exact `v` tag as needed. Rerun ordinary setup to restore the repository selection. Branches, tags and detached HEAD follow the same rules.
+Ordinary setup selects the latest public stable release of each chosen organization command. The [launcher](install-tools.sh) runs the bundled Distribution installer with the fixed Host Release resolver in the [request](installer/request.json). Setup checks installed files and records versions and platform digests in `.chrono-harness/state/tool-selection/versions.toml`. Locate the selected command with `mise which chrono-host-bootstrap`. Rust and Verus stay paired in the [mise recipe](../.config/mise/conf.d/chrono-harness.toml).
 
-## Install CI tools without mise
+For per-command overrides set `tool_versions` in the [template answers](template-answers.yml) and sync the request. For one run use `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` or substitute `stable` or an exact `v` tag. If selection fails before publication, the old receipt remains in use. Correct the input and repeat ordinary setup to restore repository choices. Branches, tags and detached HEAD follow the same rules.
 
-This repository's CI invokes the fixed component Action's `chrono-host-bootstrap ci-install-tools-v1`. [units.json](ci/units.json) registers component mappings and order. With arguments, the local `./check.sh` delegates to the Rust program using that registration.
+## Local and CI check tools
 
-Run `sh .chrono-harness/ci/install.sh` from the root, or pass its absolute path from another host. The launcher selects the pinned v0.1.20-alpha.4 Rust installer from adjacent `seeds/` and creates or updates 15 links in the calling directory. It can start without mise.
+The request sets `bind_registered` to `false`. Setup in a linked worktree selects commands for mise. Run `mise exec -- ./check.sh` to create or refresh check links before Runner starts. The primary checkout also prepares links when installing its maintenance service.
+
+Local checks call `sh .chrono-harness/ci/install.sh`. The launcher verifies the adjacent Host Bootstrap 0.1.26 seed and uses `ci-install-tools-v1` to publish 15 links under `.chrono-harness/bin/` in the caller’s working directory. From another host use the absolute launcher path. Local use requires mise. With arguments, `./check.sh` delegates to the seed with [the native check recipe](ci/native-check.json).
+
+GitHub Actions runs `ci-install-tools-v1` through the separately [pinned Host Bootstrap Action](ci/fixed-components/action.yml). [units.json](ci/units.json) registers the command order and fixed component outputs. CI can download and verify mise if needed. Dependabot proposes Action updates independently.
 
 The existing `python3 .chrono-harness/ci/test_install.py -v` entry runs two named regressions. Python provides unittest options and display. Each method passes the original installer path to the adjacent Rust test program built from [first_install.rs](../crates/host-bootstrap-tests/tests/support/first_install.rs) with the pinned toolchain and `rustc --edition 2024 -C opt-level=s -C strip=symbols -C panic=abort`. macOS arm64 uses its native target. Linux x86_64 adds `--target x86_64-unknown-linux-musl -C linker=rust-lld`.
 

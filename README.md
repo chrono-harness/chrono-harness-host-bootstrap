@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [Setup](.chrono-harness/USAGE.md) · [Build reports](#query-a-build-report) · [Compiler evidence](#verify-compiler-inputs) · [Recovery](#retain-and-recover-check-results)
 
-Prepare a host's tools from its registered recipe. Start at the repository root. Follow [the setup guide](.chrono-harness/USAGE.md) to install the pinned tools, then run `mise exec -- ./check.sh`. The mise configuration pins Verus. The check selects the tool bindings, Cargo modules and consumers affected by your changes.
+Prepare a host’s tools from its registered recipe. Follow the [setup guide](.chrono-harness/USAGE.md) and run `mise run harness-setup` to select the latest stable releases of the chosen organization commands. Then run `mise exec -- ./check.sh` to link the check tools and verify affected tool bindings, Cargo modules and consumers. Rust and Verus keep their registered versions.
 
 ## Migrate to 0.2.0
 

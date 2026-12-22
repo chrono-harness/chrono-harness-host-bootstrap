@@ -10,9 +10,13 @@
 
 ## 安装工具与选择版本
 
-首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓默认安装策略为 `pinned`。固定配方读取 [.config/mise/conf.d/chrono-harness.toml](../.config/mise/conf.d/chrono-harness.toml)。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版，也可以把 `preview` 换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。本仓 CI 用固定组件 Action 提供的 `chrono-host-bootstrap ci-install-tools-v1` 安装检查工具，顺序和组件映射登记在 `.chrono-harness/ci/units.json`。本地 `./check.sh` 将参数交给仓内的 Rust 程序，它读取同一登记。各分支、标签和 detached HEAD 使用相同规则。
+首次检出运行 `mise trust` 和 `mise run harness-setup`。普通安装为已选组织命令解析最新公开正式版。[启动脚本](install-tools.sh)运行仓内 Distribution 安装器，使用[请求](installer/request.json)中固定的 Host Release 解析器。安装器核实实际文件，把版本与平台摘要写入 `.chrono-harness/state/tool-selection/versions.toml`。用 `mise which chrono-host-bootstrap` 查看选中路径。Rust 与 Verus 按 [mise 配方](../.config/mise/conf.d/chrono-harness.toml)配对。
 
-独立 CI 安装入口为 `sh .chrono-harness/ci/install.sh`。从其他宿主目录运行时，传入脚本的绝对路径。它在调用方的当前目录安装或更新 15 个链接。启动器从相邻的 `seeds/` 选择固定版本 `v0.1.20-alpha.4` 的 Rust 安装器，可在尚未安装 mise 的宿主上启动。
+在[模板答案](template-answers.yml)中用 `tool_versions` 单独指定版本，并同步安装请求。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`，也可将 `preview` 换成 `stable` 或精确的 `v` 标签。选版在新收据发布前失败时，旧收据继续生效。修正输入后再运行普通安装即可恢复本仓选择。各分支、标签和 detached HEAD 规则相同。
+
+本仓请求设为 `bind_registered: false`。关联树的 setup 为 mise 选择命令。运行 `mise exec -- ./check.sh` 时，入口先用 `sh .chrono-harness/ci/install.sh` 校验相邻的 Host Bootstrap 0.1.26 引导程序，通过 `ci-install-tools-v1` 在调用目录的 `.chrono-harness/bin/` 下建立或更新 15 个链接，再启动 Runner。其他宿主可用安装脚本的绝对路径。本地需要 mise。带参数的 `./check.sh` 由引导程序读取[原生检查配方](ci/native-check.json)。主检出安装维护服务时也会准备链接。
+
+GitHub Actions 用[单独固定的 Host Bootstrap Action](ci/fixed-components/action.yml) 运行 `ci-install-tools-v1`，组件映射和顺序见 [units.json](ci/units.json)。CI 在缺少 mise 时可下载并校验。Dependabot 单独提交 Action 更新。
 
 用 `python3 .chrono-harness/ci/test_install.py -v` 运行原有的两项具名回归。Python 提供 unittest 的选项和展示；两个方法分别把原安装器路径交给相邻的 Rust 测试程序。Rust 源文件是 `crates/host-bootstrap-tests/tests/support/first_install.rs`。在仓库固定的 Rust 工具链上用 `rustc --edition 2024 -C opt-level=s -C strip=symbols -C panic=abort` 编译。macOS arm64 使用本机目标，Linux x86_64 产物使用 `--target x86_64-unknown-linux-musl -C linker=rust-lld`。
 
