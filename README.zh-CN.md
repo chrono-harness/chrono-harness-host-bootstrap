@@ -4,7 +4,7 @@
 
 按配方准备宿主工具。
 
-在仓库根目录运行 `mise exec -- ./check.sh`。本仓的 mise 配置固定 Verus 版本，检查按变更验证工具绑定和 Cargo 模块及其消费者。
+在仓库根目录按[安装说明](.chrono-harness/USAGE.zh-CN.md)运行 `mise run harness-setup`，为已选组织命令选取最新正式版。再运行 `mise exec -- ./check.sh` 建立检查所用链接，按变更验证工具绑定、Cargo 模块及其消费者。Rust 与 Verus 保持登记的版本配对。
 
 ## 迁移到 0.2.0
 
