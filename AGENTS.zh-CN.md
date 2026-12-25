@@ -12,7 +12,7 @@
 
 ## 共享指令
 
-[规则选择](.chrono-harness/rules.json)默认采用全部现有和未来规则。更新中文快照时，用 `mise exec -- env CHRONO_INSTRUCTIONS_LOCALE=zh-CN chrono-instructions rules --host-root .` 获取同批规则。本仓追加内容写在生成块外。见[规则原件](https://github.com/chrono-harness/chrono-harness-instructions/blob/c614b7dd001c307d78724ae830887942d8ea1264/rules.json)、[来源说明](docs/licenses/methodology-attribution.md)和 [Apache-2.0](docs/licenses/trureturing-Apache-2.0.txt)。
+[规则选择](.chrono-harness/rules.json)默认采用全部现有和未来规则。更新中文快照时，用 `mise exec -- env CHRONO_INSTRUCTIONS_LOCALE=zh-CN chrono-instructions rules --host-root .` 获取同批规则。本仓追加内容写在生成块外。见[规则原件](https://github.com/chrono-harness/chrono-harness-instructions/blob/8dcd13aca90e4ec070799c7b94e22cfcf90b0835/rules.json)、[来源说明](docs/licenses/methodology-attribution.md)和 [Apache-2.0](docs/licenses/trureturing-Apache-2.0.txt)。
 
 <!-- chrono-instructions:begin -->
 本文件由登记规则生成。请修改登记源后重新生成，不要单独编辑本文件。生成成功不代表规则已被遵守或检查已执行。
@@ -66,6 +66,14 @@
 保护已有工作，在已授权的隔离区域实施。dev 流程从最新 dev 创建工作分支，按实际影响选择。可独立验收和交付的单项功能、修复或文档默认用 feature/，跨仓任务中能独立交付的部分也一样。涉及稳定性、规则或门控改动，或多项变更必须一起验证时，先在新建的 integration/ 分支验证。仓名或例行检查本身不能决定分支。范围变化时重新判断，若新增集成要求，将相关改动转到新建的 integration/ 分支验证。两类分支都要完成必需检查。固定基线和净改动，不能把持续变化的主检出读数当成固定证据。执行已授权删除前，立即重新核对目标身份、锁和声明的删除条件。
 
 主检出留在登记远端 HEAD 指向的默认分支，开发用独立工作树。宿主在任务开始和收尾时触发同步，确认推送或合并已落到默认分支后也可立即触发。每次都向登记远端核实默认分支和提交。只有主检出干净、空闲，且默认分支未被其他工作树占用时，才可按需切回并快进到该提交。随后回读主检出的分支和提交，核对两者是否与远端一致。遇到本地改动、独有提交可能丢失、历史分叉、占用或证据不足时，保留现场并说明原因。同步时不得强制切换、重置、自动暂存或自动藏起改动，也不得改写任务工作树。
+
+## candidate.cross-repository
+
+跨仓操作前，核实目标仓和实际路径。已有可信目标仓时，从它创建独立工作树。没有时，只能在发起任务的检出根目录同级 clone，保留主检出，再创建工作树。临时产物只放在已登记的任务专属临时目录。严禁在其他位置开展跨仓工作，禁止借链接或临时副本绕过限制。
+
+每个任务独占一棵新工作树，禁止共享。发起仓先记录创建意图，通过目标仓登记的生命周期入口创建，关联发起仓、任务、物理路径和原始创建回执。使用前核实登记、使用保护与自动清理覆盖。发起仓各自追踪、交接并清理自己创建的工作树，不得处置其他任务的树。
+
+需要保存的工作及时提交。即使发起方未收尾，目标仓也可按本仓策略自动回收长期未更新的工作树。提交不保证目录保留。回收前复核身份、占用、保全和期限。目标仓已先回收时，比对原始登记与处置回执，核实目录和 Git 登记均已移除，禁止重复删除或操作替换后的目录。无法核实时保留现场，停止相关操作并说明原因。
 
 ## reuse.search
 

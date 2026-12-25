@@ -1,4 +1,12 @@
 [
+  {"requirement":"host-bootstrap/tool-selection","criterion":"816f77f98ad66a58ef2630101678fbc2c93b50c8","kind":"source","path":"crates/host-bootstrap/src/bindings.rs","owner":"host-bootstrap"},
+  {"requirement":"host-bootstrap/tool-selection","criterion":"816f77f98ad66a58ef2630101678fbc2c93b50c8","kind":"test","path":"crates/host-bootstrap-tests/tests/bindings.rs","owner":"host-bootstrap-tests"},
+  {"requirement":"host-bootstrap/tool-selection","criterion":"73ed3a0163b10df22fea370c689b2f78985ef4c3","kind":"source","path":"crates/host-bootstrap/src/bindings.rs","owner":"host-bootstrap"},
+  {"requirement":"host-bootstrap/tool-selection","criterion":"73ed3a0163b10df22fea370c689b2f78985ef4c3","kind":"source","path":"crates/host-bootstrap/src/construction.rs","owner":"host-bootstrap"},
+  {"requirement":"host-bootstrap/tool-selection","criterion":"73ed3a0163b10df22fea370c689b2f78985ef4c3","kind":"source","path":"crates/host-bootstrap/src/original.rs","owner":"host-bootstrap"},
+  {"requirement":"host-bootstrap/tool-selection","criterion":"73ed3a0163b10df22fea370c689b2f78985ef4c3","kind":"test","path":"crates/host-bootstrap-tests/tests/bindings.rs","owner":"host-bootstrap-tests"},
+  {"requirement":"host-bootstrap/tool-selection","criterion":"73ed3a0163b10df22fea370c689b2f78985ef4c3","kind":"test","path":"crates/host-bootstrap-tests/tests/proof_support/host-bootstrap/original.rs","owner":"host-bootstrap-tests"},
+
   {"requirement":"host-bootstrap/native-scratch","criterion":"8ca09e0c5ab2ebab62e72bf200a0af2c17a1a515","kind":"source","path":"crates/host-bootstrap/src/native_scratch.rs","owner":"host-bootstrap"},
   {"requirement":"host-bootstrap/native-scratch","criterion":"8ca09e0c5ab2ebab62e72bf200a0af2c17a1a515","kind":"source","path":"crates/host-bootstrap/src/native_policy.rs","owner":"host-bootstrap"},
   {"requirement":"host-bootstrap/native-scratch","criterion":"8ca09e0c5ab2ebab62e72bf200a0af2c17a1a515","kind":"test","path":"crates/host-bootstrap-tests/tests/native_scratch.rs","owner":"host-bootstrap-tests"},
@@ -20,7 +28,7 @@
 
   {"requirement":"host-bootstrap/root-inventory","criterion":"ca8a36a87ba42f776274137701e618df4dd2f6fb","kind":"host","path":".chrono-harness/workflow.json","owner":"host"},
   {"requirement":"host-bootstrap/root-inventory","criterion":"ca8a36a87ba42f776274137701e618df4dd2f6fb","kind":"host","path":".chrono-harness/ci/check.json","owner":"host"},
-  {"requirement":"host-bootstrap/root-inventory","criterion":"ca8a36a87ba42f776274137701e618df4dd2f6fb","kind":"rule","rule":"candidate.isolation","repository":"chrono-harness/chrono-harness-instructions","sha256":"f632ce486893b590a310dbff5fa9e3f7e8a9211b6d62b9483540778e14eb511d"},
+  {"requirement":"host-bootstrap/root-inventory","criterion":"ca8a36a87ba42f776274137701e618df4dd2f6fb","kind":"rule","rule":"candidate.isolation","repository":"chrono-harness/chrono-harness-instructions","sha256":"8d3750e74830bccf55446fad6c7b62348fe02a03148619f71f8a2a8e407b1cfc"},
 
   {"requirement":"host-bootstrap/root-inventory","criterion":"af62b352636a2ee011d06715e37ef3e440ab78af","kind":"source","path":"crates/host-bootstrap/src/bindings.rs","owner":"host-bootstrap"},
   {"requirement":"host-bootstrap/root-inventory","criterion":"af62b352636a2ee011d06715e37ef3e440ab78af","kind":"source","path":"crates/host-bootstrap/src/component_check.rs","owner":"host-bootstrap"},
