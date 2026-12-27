@@ -103,6 +103,18 @@
   "deliveries": [
     {
       "requirement": "host-bootstrap/tool-selection",
+      "tag": "v0.2.1",
+      "change": "fixed",
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/pull/327",
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/actions/runs/52094659177/attempts/1",
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/actions/runs/52095468311/attempts/1",
+        "https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/326#issuecomment-8118336301"
+      ]
+    },
+    {
+      "requirement": "host-bootstrap/tool-selection",
       "tag": "v0.2.0",
       "change": "added",
       "state": "planned",
