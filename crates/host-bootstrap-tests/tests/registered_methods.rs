@@ -23,13 +23,99 @@ use std::{
 #[cfg(not(verus_keep_ghost))]
 fn bootstrap_queries_the_supplied_registry_and_keeps_duplicate_methods() {
     let bytes = br#"{"projects":[],"scripts":[]}"#;
-    let result = read_methods(bytes, |program, arg, input| {
+    let result = read_methods(bytes, |program, arg, env, input| {
+        assert_eq!(env.len(), 1);
+        assert!(env.contains_key(chrono_bulk::ENV));
         assert_eq!((program, arg, input), ("chrono-judge-registration", "execution-methods", bytes.as_slice()));
         let method = serde_json::json!({"owner":"script:a","operation":"build","tool":"rustc","argv":["file with spaces"]});
         Ok(Output { status: ExitStatus::from_raw(0), stdout: serde_json::to_vec(&serde_json::json!({"build":[method,method]})).unwrap(), stderr: vec![] })
     }).unwrap();
     assert_eq!(result["build"].len(), 2);
     assert_eq!(result["build"][0].argv, ["file with spaces"]);
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn registration_at_the_project_limit_uses_a_receipt_and_preserves_both_declarations() {
+    let mut registry = br#"{"projects":[],"scripts":[]}"#.to_vec();
+    registry.resize(64 << 20, b' ');
+    let method = serde_json::json!({"owner":"project:a","operation":"compile","tool":"rustc","argv":["lib.rs"]});
+    let reply = serde_json::to_vec(&serde_json::json!({"compile":[method,method]})).unwrap();
+    let started = std::time::Instant::now();
+    let methods = read_methods(&registry, |program, operation, env, stdin| {
+        let receiver =
+            chrono_bulk::Receiver::parse(operation, &env[chrono_bulk::ENV], 64 << 20, 256 << 20)
+                .unwrap();
+        assert_eq!(receiver.read(stdin).unwrap(), registry);
+        assert_eq!(
+            (program, operation),
+            ("chrono-judge-registration", "execution-methods")
+        );
+        assert_eq!(
+            stdin.len(),
+            80,
+            "the full 64 MiB registry must stay off the pipe"
+        );
+        assert!(stdin.starts_with(b"chrono-bulk-v1 "));
+        Ok(Output {
+            status: ExitStatus::from_raw(0),
+            stdout: reply,
+            stderr: vec![],
+        })
+    })
+    .unwrap();
+    eprintln!(
+        "64 MiB registration, 80 pipe bytes, elapsed {:?}",
+        started.elapsed()
+    );
+    assert_eq!(methods["compile"].len(), 2);
+    registry.push(b' ');
+    assert!(
+        read_methods(&registry, |_, _, _, _| panic!(
+            "oversize input reached child"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
+fn registration_checks_large_method_replies_and_recovers_after_bad_receipts() {
+    use chrono_bulk::{ENV, Receiver};
+    let request = br#"{"projects":[],"scripts":[]}"#;
+    let mut reply =
+        br#"{"inspect":[{"owner":"project:a","operation":"inspect","tool":"rustc","argv":[]}]}"#
+            .to_vec();
+    reply.resize((64 << 20) + 1, b' ');
+    for case in ["damaged", "absent", "failure", "ok"] {
+        let mut directory = None;
+        let result = read_methods(request, |_, operation, env, stdin| {
+            let offer: serde_json::Value = serde_json::from_str(&env[ENV]).unwrap();
+            let path = std::path::PathBuf::from(offer["directory"].as_str().unwrap());
+            let receiver = Receiver::parse(operation, &env[ENV], 64 << 20, 256 << 20)?;
+            assert_eq!(receiver.read(stdin)?, request);
+            let mut stdout = Vec::new();
+            receiver.write(&mut stdout, &reply)?;
+            assert_eq!(stdout.len(), 80);
+            match case {
+                "damaged" => stdout[18] ^= 1,
+                "absent" | "failure" => std::fs::remove_file(path.join("response")).unwrap(),
+                _ => {}
+            }
+            directory = Some(path);
+            Ok(Output {
+                status: ExitStatus::from_raw(if case == "failure" { 17 << 8 } else { 0 }),
+                stdout,
+                stderr: b"producer failed\n".to_vec(),
+            })
+        });
+        assert!(!directory.unwrap().exists());
+        match case {
+            "ok" => assert_eq!(result.unwrap()["inspect"][0].owner, "project:a"),
+            "failure" => assert_eq!(result.unwrap_err(), "producer failed"),
+            _ => assert!(result.is_err()),
+        }
+    }
 }
 
 #[test]
@@ -54,7 +140,7 @@ fn startup_reports_missing_tools_rejected_registries_and_broken_responses() {
             "invalid type",
         ),
     ] {
-        let failure = read_methods(b"{}", |_, _, _| response).unwrap_err();
+        let failure = read_methods(b"{}", |_, _, _, _| response).unwrap_err();
         assert!(failure.contains(error), "{failure}");
     }
 }
