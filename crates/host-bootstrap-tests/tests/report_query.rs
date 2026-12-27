@@ -1,7 +1,24 @@
+#![allow(unexpected_cfgs)]
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+verus! {
+fn invalid_offer_keeps_the_original_error(error: String) {
+    let stream = |_:u8| -> (r: Result<(),String>) requires false, { Ok(()) };
+    let bulk = |_:u8, _:u8| -> (r: Result<(),String>) requires false, { Ok(()) };
+    let out = super::policy::report_query::delivery(Err(error), 2, stream, bulk);
+    assert(out == Err::<(),String>(error));
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use chrono_host_bootstrap::{bindings::Environment, report_query};
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::path::Path;
 
+#[cfg(not(verus_keep_ghost))]
 fn query(input: Value) -> Result<Value, String> {
     let bytes = serde_json::to_vec(&input).unwrap();
     report_query::read(Path::new("."), &Environment::new(), bytes.as_slice())

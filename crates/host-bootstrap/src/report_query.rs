@@ -43,7 +43,7 @@ fn dispatch<P,R,S,D,T,C,H,L,O,N>(q:Query<P,R,S,D>,checkout:C,retained:H,streams:
 }
 
 /// Only an absent offer may stream directly. Preserve negotiation failure without a second decode.
-fn delivery<R,T,S,B>(offer:Result<Option<R>,String>,args:T,stream:S,bulk:B)
+pub(crate) fn delivery<R,T,S,B>(offer:Result<Option<R>,String>,args:T,stream:S,bulk:B)
     ->(out:Result<(),String>)
     where S: FnOnce(T)->Result<(),String>, B: FnOnce(R,T)->Result<(),String>,
     requires offer==Ok::<Option<R>,String>(None) ==> stream.requires((args,)),

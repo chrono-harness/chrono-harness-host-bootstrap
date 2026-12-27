@@ -1589,6 +1589,10 @@ fn compiler_proofs_require_a_named_host_directory_and_own_process() {
 mod compiler_query;
 
 #[cfg(verus_keep_ghost)]
+#[path = "report_query.rs"]
+mod report_query;
+
+#[cfg(verus_keep_ghost)]
 #[path = "support/tool.rs"]
 mod compiler_fixture;
 
