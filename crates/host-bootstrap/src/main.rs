@@ -514,7 +514,7 @@ fn bootstrap(host: &str, config: &str, stage_only: bool) -> Result<(), BuildFail
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 813e9564fa6d3066aa2f4d57228f41b664e2dbe60011f67663578f5216525e8d Decode OS values, bind request variants to platform and compiler APIs, and read or write native streams.
+// verus-boundary afd7fcaadedbd66312f631a03326cf5e1f9c06c531afd68ee3866bdf44b01a81 Decode OS values, bind request variants to platform and compiler APIs, and read or write native streams.
 fn run() -> Result<(), BuildFailure> {
     let arguments: Vec<String> = std::env::args_os()
         .skip(1)
@@ -620,16 +620,23 @@ fn run() -> Result<(), BuildFailure> {
                 .write_all(report.as_bytes())
                 .map_err(|e| BuildFailure::from(e.to_string()))
         }
-        Request::Replay => {
-            let archive: chrono_host_bootstrap::cargo_proofs::Replay =
-                serde_json::from_reader(std::io::stdin().lock())
-                    .map_err(|e| BuildFailure::from(e.to_string()))?;
-            let roots = archive
-                .validate(chrono_host_bootstrap::compiler::proof_rows)
-                .map_err(|e| BuildFailure::from(format!("E_VERUS_COVERAGE: {e}")))?;
-            serde_json::to_writer(std::io::stdout().lock(), &roots)
-                .map_err(|e| BuildFailure::from(e.to_string()))
-        }
+        Request::Replay => chrono_host_bootstrap::report_query::serve(
+            chrono_bulk::Receiver::from_env(
+                "validate-cargo-proof-originals",
+                chrono_bulk::MAX_BYTES,
+                chrono_bulk::MAX_BYTES,
+            ),
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+            |input| {
+                let archive: chrono_host_bootstrap::cargo_proofs::Replay =
+                    serde_json::from_reader(input).map_err(|e| e.to_string())?;
+                archive
+                    .validate(chrono_host_bootstrap::compiler::proof_rows)
+                    .map_err(|e| format!("E_VERUS_COVERAGE: {e}"))
+            },
+        )
+        .map_err(BuildFailure::from),
         Request::Prove(directory, operation, verifier, source) => {
             let root = std::env::current_dir().map_err(|e| BuildFailure::from(e.to_string()))?;
             chrono_host_bootstrap::owner_proof::Proof::new(
@@ -739,7 +746,7 @@ fn finish(result: Result<(), BuildFailure>) -> u8 {
     status
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b36f5b735f9103e67d7e09bdd6f90469ad2bd232cbcd43ce0cb63425667b0c3a Supply the metadata observation, child pipes, JSON events and wait status to dispatch_logging, with_log, write_events and diagnostic_exit.
+// verus-boundary fb430de41930b8edd5bd9990842e94914918e3c862722bdbbc4b29242f2a733e Supply the metadata observation, child pipes, JSON events and wait status to dispatch_logging, with_log, write_events and diagnostic_exit.
 fn logged(root: &Path, operation: &str) -> Result<u8, String> {
     use std::{
         io::{BufRead, BufReader, Write},
@@ -755,6 +762,7 @@ fn logged(root: &Path, operation: &str) -> Result<u8, String> {
         || finish(run()),
         || {
             let mut child = Command::new("chrono-diagnostics")
+                .env_remove(chrono_bulk::ENV)
                 .arg("cli-events-v1")
                 .arg(root)
                 .args(["chrono-host-bootstrap", operation])
@@ -807,7 +815,7 @@ fn logged(root: &Path, operation: &str) -> Result<u8, String> {
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3898756f048a71cfb3bffbe0ba6c56c934b36ea489989321e9e1fc748cf93971 Supply OS values to entry, scratch and logging_target, invoke the selected native operation and bind its streams and exit code.
+// verus-boundary 144f56d397e71a9f6f50f327e96e54ea37282ecf47364b260f4311213407d526 Supply OS values to entry, scratch and logging_target, invoke the selected native operation and bind its streams and exit code.
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     use chrono_host_bootstrap::{
@@ -890,14 +898,19 @@ fn main() -> ExitCode {
         Entry::Original => {
             let read = || -> Result<(), String> {
                 let root = std::env::current_dir().map_err(|e| e.to_string())?;
-                let reply = chrono_host_bootstrap::report_query::read(
-                    &root,
-                    &std::env::vars_os().collect(),
+                let mut environment: chrono_host_bootstrap::bindings::Environment =
+                    std::env::vars_os().collect();
+                environment.remove(std::ffi::OsStr::new(chrono_bulk::ENV));
+                chrono_host_bootstrap::report_query::serve(
+                    chrono_bulk::Receiver::from_env(
+                        "original-report-v1",
+                        chrono_bulk::MAX_BYTES,
+                        chrono_bulk::MAX_BYTES,
+                    ),
                     std::io::stdin().lock(),
-                )?;
-                let mut out = std::io::stdout().lock();
-                serde_json::to_writer(&mut out, &reply).map_err(|e| e.to_string())?;
-                out.flush().map_err(|e| e.to_string())
+                    std::io::stdout().lock(),
+                    |input| chrono_host_bootstrap::report_query::read(&root, &environment, input),
+                )
             };
             cli_exit(read().map(|()| 0), 2, |error| {
                 eprintln!("E_BOOTSTRAP_ORIGINAL: {error}")

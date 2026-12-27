@@ -44,6 +44,24 @@ mod template_boundaries;
 #[cfg(verus_keep_ghost)]
 verus! {
 #[cfg(verus_keep_ghost)]
+fn closed_pipes_skip_file_delivery_and_logical_limits_differ() {
+    use policy::compiler::request_limit;
+    use policy::component_check::closure_bytes;
+    let registry = request_limit("execution-methods");
+    let evidence = request_limit("judge-evidence-v1");
+    let graph = request_limit("closure-v1");
+    let compiler = request_limit("compiler-output-v1");
+    assert(registry == Ok::<u64,&str>(67108864));
+    assert(evidence == Ok::<u64,&str>(134217728));
+    assert(graph == Ok::<u64,&str>(268435456) && compiler == graph);
+    let never = |_b: Vec<u8>| -> (out: Result<Vec<u8>,String>) requires false, { Ok(Vec::new()) };
+    let failed = closure_bytes(0,17,true,vec![1u8,2u8],never);
+    let closed = closure_bytes(0,0,false,vec![3u8],never);
+    assert(failed matches Ok(v) && v@ == seq![1u8,2u8]);
+    assert(closed matches Ok(v) && v@ == seq![3u8]);
+}
+
+#[cfg(verus_keep_ghost)]
 fn preserve_read_failure_and_original_bytes<E>(err: E, stored: &[u8], wanted: &[u8]) {
     let failure = policy::shared::original_matches(Err(err), wanted);
     let missing = policy::shared::original_matches::<E>(Ok(None), wanted);
@@ -504,7 +522,7 @@ fn registration_failures_keep_the_first_diagnostic_and_strip_one_lf() {
             "invalid utf-8 sequence of 1 bytes from index 0",
         ),
     ] {
-        let error = read_methods(b"registry", |_, _, _| {
+        let error = read_methods(b"registry", |_, _, _, _| {
             Ok(Output {
                 status: ExitStatus::from_raw(17 << 8),
                 stdout: b"{".to_vec(),
@@ -1569,6 +1587,10 @@ fn compiler_proofs_require_a_named_host_directory_and_own_process() {
 #[cfg(verus_keep_ghost)]
 #[path = "compiler_query.rs"]
 mod compiler_query;
+
+#[cfg(verus_keep_ghost)]
+#[path = "report_query.rs"]
+mod report_query;
 
 #[cfg(verus_keep_ghost)]
 #[path = "support/tool.rs"]

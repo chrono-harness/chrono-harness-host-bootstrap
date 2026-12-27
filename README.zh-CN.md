@@ -20,6 +20,10 @@
 
 启动前先由宿主安装登记的 chrono-judge-registration（最初接入版本为 v0.1.0-alpha.1），并将其置于 PATH。初次构建、原始报告检查和证明构建都从固定或当前项目登记的原始字节调用 execution-methods；随后 bootstrap 选择 Rust 工具链并执行登记操作。
 
+Bootstrap 向登记、FILEMAP 和 Runner 查询方法、闭包、编译器输出和单帧证据时，每次单独创建 [chrono-bulk](https://github.com/chrono-harness/chrono-harness-runner/tree/6987f8bd72036b7e46fa0acec9380b03c667067d/crates/bulk) 交换目录。处理大数据前请安装支持 `CHRONO_BULK_V1` 的接收端。小 JSON 走管道。单向正文达到 64 MiB 或超过该方向管道限额时，改传 80 字节回执。核对进程、通道、原件长度、身份和摘要后再解码。保留 64 MiB 项目原件、含换行的 128 MiB 单帧证据和单份 8 MiB 编译原件限制。其他协商正文上限为 256 MiB，调用方可提供更小上限。
+
+`original-report-v1` 和 `validate-cargo-proof-originals` 可按原命令名协商，或继续直接使用标准输入输出。传输失败时保留原错，释放本次交换目录。请先排除故障，避免切换通道重试。
+
 本仓发行在 Linux x86_64 和 macOS arm64 分别构建。安装或回退时从同一标签读取二进制和 SHA256SUMS，核对对应平台摘要。
 
 启用生命周期所有者升级或原构建复用的宿主需要在 PATH 中安装提供 `adopted-owner-v1` 的 chrono-worktree。工作树程序核对属于它的部署状态。bootstrap 对返回的暂存记录和本仓构建报告、当前选中的可执行文件再做比对。普通首次构建以及独立的 Cargo-Verus 编译沿用各自登记的工具。
