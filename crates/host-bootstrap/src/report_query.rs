@@ -42,6 +42,24 @@ fn dispatch<P,R,S,D,T,C,H,L,O,N>(q:Query<P,R,S,D>,checkout:C,retained:H,streams:
     }
 }
 
+/// Only an absent offer may stream directly. Preserve negotiation failure without a second decode.
+fn delivery<R,T,S,B>(offer:Result<Option<R>,String>,args:T,stream:S,bulk:B)
+    ->(out:Result<(),String>)
+    where S: FnOnce(T)->Result<(),String>, B: FnOnce(R,T)->Result<(),String>,
+    requires offer==Ok::<Option<R>,String>(None) ==> stream.requires((args,)),
+        forall|r:R| offer==Ok::<Option<R>,String>(Some(r)) ==> #[trigger] bulk.requires((r,args)),
+    ensures match offer {
+        Err(e)=>out==Err::<(),String>(e),
+        Ok(None)=>stream.ensures((args,),out),
+        Ok(Some(r))=>bulk.ensures((r,args),out),
+    },
+{
+    match offer? {
+        None => stream(args),
+        Some(r) => bulk(r,args),
+    }
+}
+
 pub fn checkout_report<'a,T,R,V>(path:Option<&'a str>,read:R,validate:V)
     -> (out:Result<(Vec<u8>,T),String>)
     where R:FnOnce(&'a str)->Result<Vec<u8>,String>,V:FnOnce(&[u8])->Result<T,String>,
@@ -125,9 +143,34 @@ use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
 use std::{
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 9f17abee33ec23f57693a313b69d4fad0b47bc50053b108db8523fe7be182113 Supply direct streams or Receiver reads, checked JSON handling and verified writes to delivery.
+pub fn serve<T: serde::Serialize>(
+    offer: Result<Option<chrono_bulk::Receiver>, String>,
+    input: impl Read,
+    out: impl Write,
+    query: impl FnOnce(&mut dyn Read) -> Result<T, String>,
+) -> Result<(), String> {
+    delivery(
+        offer,
+        (input, out, query),
+        |(mut input, mut out, query)| {
+            let reply = query(&mut input)?;
+            serde_json::to_writer(&mut out, &reply).map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())
+        },
+        |receiver, (input, out, query)| {
+            let request = receiver.read(input)?;
+            let reply = query(&mut request.as_slice())?;
+            let bytes = serde_json::to_vec(&reply).map_err(|e| e.to_string())?;
+            receiver.write(out, &bytes)
+        },
+    )
+}
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]

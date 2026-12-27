@@ -65,23 +65,35 @@ pub struct Method {
 
 #[cfg(not(verus_keep_ghost))]
 /// Read the registration response through the supplied command transport.
-// verus-boundary f036a153185256bc7f3c10d0ebdd1f5a50ac809135bf9896d62ec8637160aec2 Adapt a supplied native Output transport to the registration query.
+// verus-boundary de82ec2026cdf606cf5bf150e4d18ac96ce2ec1590df496063ce25686f12449f Adapt a supplied native Output transport to the registration query.
 pub fn read_methods(
     registry: &[u8],
-    invoke: impl FnOnce(&str, &str, &[u8]) -> Result<Output, String>,
+    invoke: impl FnOnce(&str, &str, &BTreeMap<String, String>, &[u8]) -> Result<Output, String>,
 ) -> Result<BTreeMap<String, Vec<Method>>, String> {
-    query_methods(registry, |program, argument, input| {
-        invoke(program, argument, input).map(|output| (output, Ok(())))
+    query_methods(registry, |program, argument, env, input| {
+        invoke(program, argument, env, input).map(|output| (output, Ok(())))
     })
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 58924008264cb9b0843d14c3a288f288b082d90affde69646974e9d64f2c127c Decode OS output and truncate UTF-8 diagnostics at diagnostic_length for query_bytes.
+// verus-boundary 0221c18c8c6dc8398189034429f32ce17de41640e4c29a4ce66ab9fee00d1989 Decode OS output and truncate UTF-8 diagnostics at diagnostic_length for query_bytes.
 fn query_methods(
     registry: &[u8],
-    invoke: impl FnOnce(&str, &str, &[u8]) -> Result<(Output, std::io::Result<()>), String>,
+    invoke: impl FnOnce(
+        &str,
+        &str,
+        &BTreeMap<String, String>,
+        &[u8],
+    ) -> Result<(Output, std::io::Result<()>), String>,
 ) -> Result<BTreeMap<String, Vec<Method>>, String> {
-    let (output, written) = invoke("chrono-judge-registration", "execution-methods", registry)?;
+    let operation = "execution-methods";
+    let (exchange, env) = crate::compiler::exchange(operation, registry)?;
+    let (output, written) = invoke(
+        "chrono-judge-registration",
+        operation,
+        &env,
+        exchange.input(registry),
+    )?;
     let stdout = query_bytes(
         output.status.success(),
         output.stdout,
@@ -97,13 +109,13 @@ fn query_methods(
         },
         |error| error.to_string(),
     )?;
-    crate::codec::decode(&stdout)
+    crate::codec::decode(&exchange.finish(stdout)?)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 60e6f9eb34e9231fca3f0772e83e1a3e5b217b9997f9d152e10875d09c13ee4e Supply PATH to query_environment, spawn the registration child and join the writer for query_result.
+// verus-boundary df011957faa16a16f30c09f0550c3df1afb8ac9e5a9ee032e11601701e5755ee Supply PATH to query_environment, spawn the registration child and join the writer for query_result.
 pub(crate) fn methods(registry: &[u8]) -> Result<BTreeMap<String, Vec<Method>>, String> {
-    query_methods(registry, |program, argument, input| {
+    query_methods(registry, |program, argument, env, input| {
         let (executable, search) = query_environment(
             crate::files::resolve_program(std::path::Path::new("."), program, None),
             || std::env::var_os("PATH"),
@@ -111,6 +123,7 @@ pub(crate) fn methods(registry: &[u8]) -> Result<BTreeMap<String, Vec<Method>>, 
         let mut child = Command::new(executable)
             .env_clear()
             .env("PATH", search)
+            .envs(env)
             .arg(argument)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

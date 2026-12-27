@@ -143,7 +143,11 @@ fn main() -> ExitCode {
                 );
             }
             Some("closure-v1") => {
-                let request: serde_json::Value = serde_json::from_reader(std::io::stdin()).unwrap();
+                let receiver = chrono_bulk::Receiver::from_env("closure-v1", 256 << 20, 256 << 20)
+                    .unwrap()
+                    .unwrap();
+                let request: serde_json::Value =
+                    serde_json::from_slice(&receiver.read(std::io::stdin()).unwrap()).unwrap();
                 assert_eq!(
                     request["seeds"],
                     serde_json::json!([{"id":"one","node":"file:one","reference":"one","reason":"local Cargo package"}])
@@ -153,7 +157,9 @@ fn main() -> ExitCode {
                 assert_eq!(request["reachable_only"], false);
                 let reply = env::var("CLOSURE_REPLY").unwrap();
                 if !reply.is_empty() {
-                    println!("{reply}");
+                    receiver
+                        .write(std::io::stdout(), format!("{reply}\n").as_bytes())
+                        .unwrap();
                 }
             }
             Some("compiler-output-v1") => {
@@ -302,9 +308,13 @@ fn main() -> ExitCode {
             use std::io::{Read, Write};
             let case = env::var("COMPILER_FIXTURE_CASE").unwrap();
             if !case.starts_with("closed-") {
+                let receiver =
+                    chrono_bulk::Receiver::from_env("compiler-output-v1", 256 << 20, 256 << 20)
+                        .unwrap()
+                        .unwrap();
                 let mut request = Vec::new();
                 std::io::stdin().read_to_end(&mut request).unwrap();
-                std::fs::write("request", request).unwrap();
+                std::fs::write("request", receiver.read(&request[..]).unwrap()).unwrap();
             }
             let (status, stdout, stderr): (u8, &[u8], &[u8]) = match case.as_str() {
                 "ok" | "closed-ok" => (0, b"true", b"ignored"),

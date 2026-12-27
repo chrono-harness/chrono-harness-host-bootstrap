@@ -18,6 +18,10 @@ For direct declarations use the same tools object as tool_bindings and retain na
 
 Before starting a build, put the registered `chrono-judge-registration` on PATH. The original integration used v0.1.0-alpha.1. For an initial build, a report inspection or a proof build, bootstrap passes the original bytes of the pinned or current project registration to `execution-methods`, selects the Rust toolchain and runs the registered operation.
 
+When calling Registration, FILEMAP and Runner for methods, closure, compiler output and one evidence frame, Bootstrap uses a private [chrono-bulk](https://github.com/chrono-harness/chrono-harness-runner/tree/6987f8bd72036b7e46fa0acec9380b03c667067d/crates/bulk) exchange per process. Install receivers that understand `CHRONO_BULK_V1` for large transfers. Small JSON stays on the pipe. At 64 MiB or over the offered pipe budget, each direction independently sends an 80-byte receipt. Validate the process, channel, original length, identity and digest before decoding. Keep the 64 MiB project limit, 128 MiB single evidence frame including LF and 8 MiB bound on individual compiler originals. Other negotiated payloads are bounded by 256 MiB and the caller's smaller limit.
+
+For `original-report-v1` and `validate-cargo-proof-originals`, supply an exchange with the same command name or keep using stdin and stdout directly. When a transfer fails, retain the diagnostic, discard the exchange and correct the original failure. Do not retry the same call over a different channel.
+
 Releases are built separately for Linux x86_64 and macOS arm64. To install or roll back, fetch the binary and `SHA256SUMS` from the **same tag** and verify the digest for your platform.
 
 Hosts that upgrade a lifecycle owner or reuse an earlier build also need `chrono-worktree` with `adopted-owner-v1` on PATH. Worktree checks its deployment state. Bootstrap compares the returned staging record with its build report and the selected executable. Ordinary first builds and standalone Cargo-Verus compilations use their own registered tools.

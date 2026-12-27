@@ -19,12 +19,59 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+verus! {
+/// The project byte bound and the single-line evidence bound are independent of pipe capacity.
+pub fn request_limit(operation: &str) -> (out: Result<u64,&'static str>)
+    ensures out == if operation@ == "execution-methods"@ {
+        Ok::<u64,&str>(67108864)
+    } else if operation@ == "judge-evidence-v1"@ {
+        Ok::<u64,&str>(134217728)
+    } else if operation@ == "compiler-output-v1"@ || operation@ == "closure-v1"@ {
+        Ok::<u64,&str>(268435456)
+    } else { Err::<u64,&str>("unknown bulk operation") },
+{
+    if operation == "execution-methods" { return Ok(67_108_864); }
+    if operation == "judge-evidence-v1" { return Ok(134_217_728); }
+    if operation == "compiler-output-v1" || operation == "closure-v1" { return Ok(268_435_456); }
+    Err("unknown bulk operation")
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 98345d6cf09e7c61391655ed166ecc9727cc85b29ad94bf0c1608d3e9d2f7552 Run the child and writer, decode UTF-8 and JSON after runner_result and query_bytes, and truncate at runner_diagnostic_length.
+// verus-boundary 9971527913a22f9ca1d06946f45bcf362b0c251e1511357698ad1475716c4bbf Configure a single child environment with the declared request_limit and the private operation exchange.
+pub(crate) fn exchange(
+    operation: &str,
+    input: &[u8],
+) -> Result<
+    (
+        chrono_bulk::Exchange,
+        std::collections::BTreeMap<String, String>,
+    ),
+    String,
+> {
+    let pipe = 64 << 20;
+    let exchange = chrono_bulk::Exchange::new(
+        operation,
+        input,
+        pipe,
+        pipe,
+        request_limit(operation)?,
+        chrono_bulk::MAX_BYTES,
+    )?;
+    let mut env = std::collections::BTreeMap::new();
+    exchange.configure(&mut env);
+    Ok((exchange, env))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 9f47f479596eb7f7e8ca51afc54e36d7ec94a92701e20d5b2b4a1035f38d5a92 Run the child and writer, decode UTF-8 and JSON after runner_result and query_bytes, and truncate at runner_diagnostic_length.
 pub fn query<T: DeserializeOwned>(operation: &str, input: &impl Serialize) -> Result<T, String> {
     let mut data = serde_json::to_vec(input).map_err(|e| e.to_string())?;
     data.push(b'\n');
+    let (exchange, env) = exchange(operation, &data)?;
+    let input = exchange.input(&data);
     let mut child = Command::new("chrono-harness")
+        .envs(env)
         .arg(operation)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -33,7 +80,7 @@ pub fn query<T: DeserializeOwned>(operation: &str, input: &impl Serialize) -> Re
         .map_err(|e| format!("chrono-harness {operation}: {e}"))?;
     let mut stdin = child.stdin.take().expect("piped runner stdin");
     let (output, written) = thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(&data));
+        let writer = scope.spawn(move || stdin.write_all(input));
         let output = child.wait_with_output();
         (output, writer.join())
     });
@@ -58,7 +105,8 @@ pub fn query<T: DeserializeOwned>(operation: &str, input: &impl Serialize) -> Re
         },
         |error| error,
     )?;
-    serde_json::from_slice(&stdout).map_err(|error| error.to_string())
+    let bytes = exchange.finish(stdout)?;
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
 #[cfg(not(verus_keep_ghost))]

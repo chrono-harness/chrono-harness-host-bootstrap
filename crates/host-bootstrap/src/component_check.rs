@@ -907,6 +907,18 @@ pub fn registration_steps() -> (steps:[RegistrationStep;12])
 #[derive(Debug,PartialEq,Eq)]
 pub enum ClosureError<E> { Exit(u8), Write(E), Missing, Invalid(String) }
 
+/// On command or pipe failure retain the original diagnostic stream for closure_reply,
+/// never attempt to acquire additional files on behalf of a failed operation.
+pub fn closure_bytes<F:FnOnce(Vec<u8>)->Result<Vec<u8>,String>>(
+    metadata:u8,graph:u8,written:bool,stdout:Vec<u8>,finish:F
+) -> (result:Result<Vec<u8>,String>)
+    requires metadata==0 && graph==0 && written ==> finish.requires((stdout,)),
+    ensures if metadata==0 && graph==0 && written {finish.ensures((stdout,),result)}
+        else {result==Ok::<Vec<u8>,String>(stdout)},
+{
+    if metadata==0 && graph==0 && written { finish(stdout) } else { Ok(stdout) }
+}
+
 pub fn closure_reply<E,F:FnOnce()->Option<String>>(
     metadata:u8, graph:u8, write:Result<(),E>, bytes:usize, assess:F,
 ) -> (out:Result<(),ClosureError<E>>)
@@ -2792,7 +2804,7 @@ pub mod command {
                 )
             }
 
-            // verus-boundary 3770ce8f5f684f30b512327b49e99b86d9bb1e8b7419bbaf88d9a118f2f77fc0 Execute metadata and closure commands and format native diagnostics around verified request, reply precedence and error exit mapping.
+            // verus-boundary 8dd2dc564370f9fdd2127f7a8071a84ef656af2ceb936988f5bc1f91386d827f Execute metadata and closure commands and format native diagnostics around verified request, reply precedence and error exit mapping.
             fn closure(&self, plan: &Registration) -> u8 {
                 use io::Write;
                 let output = match self
@@ -2833,8 +2845,13 @@ pub mod command {
                     }
                 };
                 let site = Site(self.entry, plan.closure);
+                let (exchange, env) = match crate::compiler::exchange("closure-v1", &request) {
+                    Ok(setup) => setup,
+                    Err(e) => return site.report(1, e),
+                };
                 let mut graph = match self
                     .child("chrono-judge-filemap")
+                    .envs(env)
                     .arg("closure-v1")
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -2843,19 +2860,30 @@ pub mod command {
                     Ok(child) => child,
                     Err(e) => return site.launch_error(OsStr::new("chrono-judge-filemap"), e),
                 };
-                let write = graph.stdin.take().unwrap().write_all(&request);
+                let write = graph
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(exchange.input(&request));
                 let result = match graph.wait_with_output() {
                     Ok(out) => out,
                     Err(e) => return site.report(1, e),
                 };
 
-                match closure_reply(
+                let status = status_code(result.status);
+                let stdout = match super::super::closure_bytes(
                     metadata,
-                    status_code(result.status),
-                    write,
-                    result.stdout.len(),
-                    || plan.assess(&result.stdout).err(),
+                    status,
+                    write.is_ok(),
+                    result.stdout,
+                    |bytes| exchange.finish(bytes),
                 ) {
+                    Ok(bytes) => bytes,
+                    Err(e) => return site.report(1, e),
+                };
+                match closure_reply(metadata, status, write, stdout.len(), || {
+                    plan.assess(&stdout).err()
+                }) {
                     Ok(()) => 0,
                     Err(error) => super::super::closure_failure(
                         error,
@@ -2864,7 +2892,7 @@ pub mod command {
                         },
                         || eprintln!("missing closure output"),
                         |e| {
-                            let line = result.stdout.split_inclusive(|byte| *byte == b'\n').count();
+                            let line = stdout.split_inclusive(|byte| *byte == b'\n').count();
                             eprintln!("jq: error (at <stdin>:{line}): {e}");
                         },
                     ),
