@@ -460,6 +460,11 @@ fn mock_hosted_setup(root: &Path, program: &str, args: &[&str]) -> ExitCode {
         return 42.into();
     }
     let darwin = env::var("HOSTED_PLATFORM").as_deref() == Ok("macos");
+    if let Some(status) = env::var_os("HOSTED_RUST_ARCHIVE")
+        .and_then(|_| mock_rust_archive(root, program, args, darwin))
+    {
+        return status;
+    }
     match (program, args) {
         ("mktemp", ["-d", template]) => {
             assert_eq!(Path::new(template), root.join("chrono-mise.XXXXXXXX"));
@@ -658,4 +663,112 @@ fn mock_hosted_setup(root: &Path, program: &str, args: &[&str]) -> ExitCode {
         _ => panic!("unexpected external tool {call}"),
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn mock_rust_archive(root: &Path, program: &str, args: &[&str], darwin: bool) -> Option<ExitCode> {
+    use sha2::{Digest, Sha256};
+    use std::{fs, path::PathBuf};
+    const CONTENT: &[u8] = b"synthetic archive payload";
+    const BASE: &str = "https://static.rust-lang.org/dist/";
+    const MANIFEST: &str = "https://static.rust-lang.org/dist/channel-rust-1.2.3.toml";
+    let target = if darwin {
+        "aarch64-apple-darwin"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    let digest_bytes = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    let digest = digest_bytes(CONTENT);
+    let url = format!("{BASE}fixture-{target}.tar.xz");
+    match (program, args) {
+        ("mise", ["ls", "--current", "--json", "rust"]) => {
+            println!(
+                "{}",
+                serde_json::json!([{"requested_version":"1.2.3","version":"1.2.3","source":{"path":root.join("mise.toml")}}])
+            );
+        }
+        ("mise", ["config", "get", "--file", path, "tools.rust.profile"]) => {
+            assert_eq!(Path::new(path), root.join("mise.toml"));
+            println!("minimal");
+        }
+        (
+            "curl",
+            [
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "--max-time",
+                "60",
+                "--max-filesize",
+                "4194304",
+                "--output",
+                output,
+                request,
+            ],
+        ) => {
+            let manifest = format!(
+                "manifest-version = \"2\"\n[profiles]\nminimal = [\"rustc\"]\n\
+                 [pkg.rust.target.{target}]\navailable = true\n\
+                 extensions = [{{ pkg = \"rustc\", target = \"wrong-target\" }}, {{ pkg = \"rustc\", target = \"{target}\" }}]\n\
+                 [pkg.rustc.target.{target}]\navailable = true\nxz_hash = \"{digest}\"\nxz_url = \"{url}\"\n"
+            );
+            if *request == MANIFEST {
+                fs::write(output, manifest).unwrap();
+            } else {
+                assert_eq!(*request, format!("{MANIFEST}.sha256"));
+                let digest = if env::var_os("HOSTED_BAD_RUST_MANIFEST").is_some() {
+                    "0".repeat(64)
+                } else {
+                    digest_bytes(manifest.as_bytes())
+                };
+                fs::write(output, format!("{digest}  channel.toml\n")).unwrap();
+            }
+        }
+        (
+            "curl",
+            [
+                "--fail",
+                "--location",
+                "--silent",
+                "--show-error",
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "--header",
+                "Accept: application/octet-stream",
+                "--dump-header",
+                _,
+                "--output",
+                output,
+                request,
+            ],
+        ) => {
+            assert_eq!(*request, url);
+            fs::write(output, CONTENT).unwrap();
+        }
+        (
+            "mise",
+            [
+                "install",
+                "rust",
+                "http:registered",
+                "http:chrono-diagnostics",
+            ],
+        ) => {
+            let home = PathBuf::from(env::var_os("RUSTUP_HOME").unwrap());
+            let archive = home.join("downloads").join(digest);
+            assert_eq!(fs::read(&archive).unwrap(), CONTENT);
+            fs::remove_file(archive).unwrap();
+        }
+        _ => return None,
+    }
+    Some(ExitCode::SUCCESS)
 }

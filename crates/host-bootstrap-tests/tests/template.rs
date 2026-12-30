@@ -2614,6 +2614,53 @@ impl HostedFixture {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn hosted_rust_archive_cache_rechecks_restores_and_stops_on_bad_metadata() {
+    use std::fs;
+    let host = HostedFixture::new();
+    let root = host.temp.path().canonicalize().unwrap();
+    let home = root.join("private-rustup");
+    let cache = ".chrono-harness/cache/rustup/";
+    let mut cmd = host.bootstrap();
+    cmd.args(["--rustup-archive-cache", cache])
+        .env("HOSTED_RUST_ARCHIVE", "1")
+        .env("HOSTED_PLATFORM", "macos")
+        .env("RUSTUP_HOME", &home);
+
+    let cold = command_result(&mut cmd);
+    assert!(cold.contains("Rust archive rustc for aarch64-apple-darwin: downloaded "));
+    let mut entries = fs::read_dir(root.join(cache)).unwrap();
+    let archive = entries.next().unwrap().unwrap().path();
+    assert!(entries.next().is_none());
+    assert_eq!(fs::read_dir(home.join("downloads")).unwrap().count(), 0);
+    let warm = command_result(&mut cmd);
+    assert!(warm.contains("Rust archive rustc for aarch64-apple-darwin: cache-hit "));
+    assert_eq!(host.calls().matches("--dump-header").count(), 1);
+
+    fs::write(&archive, b"damaged archive").unwrap();
+    let repaired = command_result(&mut cmd);
+    assert!(repaired.contains("Rust archive rustc for aarch64-apple-darwin: downloaded "));
+    assert_eq!(host.calls().matches("--dump-header").count(), 2);
+    assert_eq!(fs::read(archive).unwrap(), b"synthetic archive payload");
+
+    let output = cmd.env("HOSTED_BAD_RUST_MANIFEST", "1").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("official Rust manifest checksum mismatch")
+    );
+    assert_eq!(host.calls().matches("mise install rust ").count(), 3);
+    assert_eq!(host.calls().matches("--dump-header").count(), 2);
+
+    fn command_result(cmd: &mut std::process::Command) -> String {
+        let output = cmd.output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        stderr
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn hosted_setup_installs_the_declared_platform_and_rebinds_tools() {
     use std::fs;
     for (platform, installed, uv) in [

@@ -86,7 +86,7 @@ pub fn logging_target<'a>(args:&[&'a str]) -> (out:(Option<usize>,&'a str))
 pub enum Entry<'a,T> {
     Component(bool,&'a T,&'a T,&'a T,&'a [T]),
     Development(&'a T,&'a T,&'a T,Option<&'a T>),
-    Scratch, Delegate(&'a T), Setup(&'a T), Installation(&'a T),
+    Scratch, Delegate(&'a T), Setup(&'a T,Option<&'a T>), Installation(&'a T),
     Batch(&'a T,&'a [T]), ComponentTools(&'a T,&'a [T]), Tools(&'a [T]), Link(&'a T,&'a [T]),
     Table(bool), Template(Option<&'a str>), Original, Usage(&'static str), Logged,
 }
@@ -107,7 +107,8 @@ pub fn entry<'a,T>(a:&'a [T],name:&str,second:&str,third:Option<&'a str>) -> (r:
             else {r==Entry::Development(&a@[1],&a@[2],&a@[3],if n==5 {Some(&a@[4])} else {None})}
         } else if n>0 && name@=="native-scratch"@ { r is Scratch }
         else if n==2 && name@=="ci-hosted-delegate-v1"@ {r==Entry::Delegate(&a@[1])}
-        else if n==2 && name@=="ci-hosted-setup-v1"@ {r==Entry::Setup(&a@[1])}
+        else if n==2 && name@=="ci-hosted-setup-v1"@ {r==Entry::Setup(&a@[1],None)}
+        else if n==4 && name@=="ci-hosted-setup-v1"@ && third.is_some() && third.unwrap()@=="--rustup-archive-cache"@ {r==Entry::Setup(&a@[1],Some(&a@[3]))}
         else if n==2 && name@=="check-installation-v1"@ {r==Entry::Installation(&a@[1])}
         else if n>=2 && name@=="ci-install-batch-v1"@ {
             match r {Entry::Batch(p,s)=> *p==a@[1] && s@==a@.skip(2), _=>false}
@@ -143,7 +144,8 @@ pub fn entry<'a,T>(a:&'a [T],name:&str,second:&str,third:Option<&'a str>) -> (r:
     }
     if name=="native-scratch" {return Entry::Scratch;}
     if n==2 && name=="ci-hosted-delegate-v1" {return Entry::Delegate(&a[1]);}
-    if n==2 && name=="ci-hosted-setup-v1" {return Entry::Setup(&a[1]);}
+    if n==2 && name=="ci-hosted-setup-v1" {return Entry::Setup(&a[1],None);}
+    if n==4 && name=="ci-hosted-setup-v1" && third==Some("--rustup-archive-cache") {return Entry::Setup(&a[1],Some(&a[3]));}
     if n==2 && name=="check-installation-v1" {return Entry::Installation(&a[1]);}
     if n>=2 && name=="ci-install-batch-v1" {return Entry::Batch(&a[1],slice_subrange(a,2,n));}
     if n>=2 && name=="ci-install-component-v1" {return Entry::ComponentTools(&a[1],slice_subrange(a,2,n));}
@@ -514,7 +516,7 @@ fn bootstrap(host: &str, config: &str, stage_only: bool) -> Result<(), BuildFail
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary afd7fcaadedbd66312f631a03326cf5e1f9c06c531afd68ee3866bdf44b01a81 Decode OS values, bind request variants to platform and compiler APIs, and read or write native streams.
+// verus-boundary 80ebdf8252a8628515d3854aea5cdac29e60388a1719d4263f72cb5590f448fa Decode OS values, bind request variants to platform and compiler APIs, and read or write native streams.
 fn run() -> Result<(), BuildFailure> {
     let arguments: Vec<String> = std::env::args_os()
         .skip(1)
@@ -559,6 +561,7 @@ fn run() -> Result<(), BuildFailure> {
                  chrono-host-bootstrap prepare-template [--template-repository OWNER/REPO]\n\
                  chrono-host-bootstrap original-report-v1\n\
                  chrono-host-bootstrap ci-install-tools-v1 TOOL[=FIXED_ENV] ...\n\
+                 chrono-host-bootstrap ci-hosted-setup-v1 PACKAGE_REQUEST [--rustup-archive-cache CACHE_DIR]\n\
                  chrono-host-bootstrap ci-link-tools-v1 MISE TOOL[=FIXED_ENV] ...\n\
                  chrono-host-bootstrap native-scratch run PROGRAM [ARG ...] | maintain SECONDS\n\
                  chrono-host-bootstrap compile HOST CONFIG\n\
@@ -815,7 +818,7 @@ fn logged(root: &Path, operation: &str) -> Result<u8, String> {
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 144f56d397e71a9f6f50f327e96e54ea37282ecf47364b260f4311213407d526 Supply OS values to entry, scratch and logging_target, invoke the selected native operation and bind its streams and exit code.
+// verus-boundary a3a72c9db2180bd9f39be3983e76fc9f0335907d5888d0aa6a1231e7fe746d45 Supply OS values to entry, scratch and logging_target, invoke the selected native operation and bind its streams and exit code.
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     use chrono_host_bootstrap::{
@@ -863,7 +866,9 @@ fn main() -> ExitCode {
             cli_exit(result, 2, |error| eprintln!("native scratch: {error}"))
         }
         Entry::Delegate(script) => hosted_setup::delegate(Path::new(script)),
-        Entry::Setup(request) => hosted_setup::bootstrap(Path::new(request)),
+        Entry::Setup(request, cache) => {
+            hosted_setup::bootstrap(Path::new(request), cache.map(Path::new))
+        }
         Entry::Installation(request) => hosted_setup::check(Path::new(request)),
         Entry::Batch(request, flags) => {
             cli_exit(ci_batch::install(Path::new(request), flags), 1, print_error)

@@ -7,6 +7,12 @@
   {"requirement":"host-bootstrap/tool-selection","criterion":"73ed3a0163b10df22fea370c689b2f78985ef4c3","kind":"test","path":"crates/host-bootstrap-tests/tests/bindings.rs","owner":"host-bootstrap-tests"},
   {"requirement":"host-bootstrap/tool-selection","criterion":"73ed3a0163b10df22fea370c689b2f78985ef4c3","kind":"test","path":"crates/host-bootstrap-tests/tests/proof_support/host-bootstrap/original.rs","owner":"host-bootstrap-tests"},
 
+  {"requirement":"host-bootstrap/rustup-archive-cache","criterion":"31149e171a0383f0007bf5013ced557233add6ce","kind":"source","path":"crates/host-bootstrap/src/rustup_archives.rs","owner":"host-bootstrap"},
+  {"requirement":"host-bootstrap/rustup-archive-cache","criterion":"31149e171a0383f0007bf5013ced557233add6ce","kind":"test","path":"crates/host-bootstrap-tests/tests/verified_bindings.rs","owner":"host-bootstrap-tests"},
+  {"requirement":"host-bootstrap/rustup-archive-cache","criterion":"2e43eaf75a1a514f5de52aea05c7c0ea6bf42134","kind":"source","path":"crates/host-bootstrap/src/download.rs","owner":"host-bootstrap"},
+  {"requirement":"host-bootstrap/rustup-archive-cache","criterion":"2e43eaf75a1a514f5de52aea05c7c0ea6bf42134","kind":"source","path":"crates/host-bootstrap/src/hosted_setup.rs","owner":"host-bootstrap"},
+  {"requirement":"host-bootstrap/rustup-archive-cache","criterion":"2e43eaf75a1a514f5de52aea05c7c0ea6bf42134","kind":"test","path":"crates/host-bootstrap-tests/tests/template.rs","owner":"host-bootstrap-tests"},
+
   {"requirement":"host-bootstrap/native-scratch","criterion":"8ca09e0c5ab2ebab62e72bf200a0af2c17a1a515","kind":"source","path":"crates/host-bootstrap/src/native_scratch.rs","owner":"host-bootstrap"},
   {"requirement":"host-bootstrap/native-scratch","criterion":"8ca09e0c5ab2ebab62e72bf200a0af2c17a1a515","kind":"source","path":"crates/host-bootstrap/src/native_policy.rs","owner":"host-bootstrap"},
   {"requirement":"host-bootstrap/native-scratch","criterion":"8ca09e0c5ab2ebab62e72bf200a0af2c17a1a515","kind":"test","path":"crates/host-bootstrap-tests/tests/native_scratch.rs","owner":"host-bootstrap-tests"},

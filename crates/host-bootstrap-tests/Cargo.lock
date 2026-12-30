@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "chrono-host-bootstrap"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono-bulk",
  "hex",
@@ -51,6 +51,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2",
  "tempfile",
+ "toml",
  "unicode-general-category",
  "vstd",
 ]

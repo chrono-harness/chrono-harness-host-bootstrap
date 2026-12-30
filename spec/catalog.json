@@ -15,6 +15,17 @@
       "evidence": ["https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/276"]
     },
     {
+      "id": "host-bootstrap/rustup-archive-cache",
+      "title": "Reuse official Rust archives during hosted setup",
+      "behavior": "Hosted setup can prepare a host-owned, content-addressed archive directory for the ordinary mise and Rustup installation. The selected mise recipe supplies the release and profile.",
+      "acceptance": [
+        "Resolve the exact mise Rust release and native minimal profile from the official distribution manifest.",
+        "Use verified archives on a warm install and download replacements for damaged archives before Rustup verifies the installation inputs."
+      ],
+      "requires": [],
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/333"]
+    },
+    {
       "id": "host-bootstrap/native-scratch",
       "title": "Reclaim native check directories by last activity",
       "behavior": "Automatic collection requires the machine-wide root lock, a registered work root, complete ownership data and an exclusive directory lease. The last modification must satisfy both the six-hour floor and the host diagnostic window.",

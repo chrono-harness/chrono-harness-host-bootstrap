@@ -705,6 +705,7 @@ mod native {
     struct Hosted {
         package_request: PathBuf,
         installer: Option<PathBuf>,
+        rustup_archive_cache: Option<PathBuf>,
         stage: PathBuf,
         asset: &'static str,
         config: OsString,
@@ -881,8 +882,29 @@ mod native {
             Ok(())
         }
 
-        // verus-boundary 797569bbf681792d4176bcf1e3c606b4cc2659d99fc0c81fe3b926a912998888 Supply registered OS names to plan_tools and append the ordered install_argument selections.
+        // verus-boundary 0ff55a0f77281d5617e9b47e4179b0c404367568a28ec72e7c8b06d3e5c30718 Supply archive preparation and the native mise install operation to after_success.
         fn install(&self) -> Result<()> {
+            let seeded = self.rustup_archive_cache.as_ref().map_or(Ok(()), |cache| {
+                crate::verified_bindings::rustup_archives::prepare(
+                    &self.stage.join("mise"),
+                    self.asset,
+                    cache,
+                )
+                .map_err(|failure| {
+                    message(
+                        failure
+                            .exit_code
+                            .and_then(|code| u8::try_from(code).ok())
+                            .unwrap_or(1),
+                        failure.message,
+                    )
+                })
+            });
+            super::after_success(seeded, || self.install_tools())
+        }
+
+        // verus-boundary 251cc33a21d517c69abfbab7a216e94765c5c2c493de98daf6ac844467facb43 Supply registered OS names to plan_tools and append the ordered install_argument selections.
+        fn install_tools(&self) -> Result<()> {
             let mut cmd = self.manager(&["install", "rust"]);
             let names: Vec<_> = self
                 .programs
@@ -1085,10 +1107,11 @@ mod native {
         }
     }
 
-    // verus-boundary ba78fdd6efc21d1cc8ea45f12686a2bd287aa3c7a8002a9a799a1706c101869a Initialize the native package path for execute with setup_steps.
-    pub fn bootstrap(package_request: &Path) -> u8 {
+    // verus-boundary 86b576b1e15ba95dcffdf80b97be73b09e2d5f46ffc75e8d37c79a3cc9d9c540 Initialize the native package path for execute with setup_steps.
+    pub fn bootstrap(package_request: &Path, rustup_archive_cache: Option<&Path>) -> u8 {
         let mut setup = Hosted {
             package_request: package_request.to_owned(),
+            rustup_archive_cache: rustup_archive_cache.map(Path::to_owned),
             ..Hosted::default()
         };
         execute(&setup_steps(), &mut setup)

@@ -685,6 +685,29 @@ fn archive_selection_retains_errors_and_rechecks_both_digests() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn official_profile_accepts_only_matching_packages_and_targets() {
+    use policy::rustup_archives::{native_target, pinned_minimal, profile_component};
+    proof {
+        reveal_strlit("linux-x64");
+        reveal_strlit("macos-arm64");
+        reveal_strlit("other");
+        reveal_strlit("rustc");
+        reveal_strlit("rust-std");
+        reveal_strlit("*");
+    }
+    let linux = native_target("linux-x64");
+    let mac = native_target("macos-arm64");
+    let unknown = native_target("other");
+    let same = profile_component("rustc", "linux-x64", "rustc", "linux-x64");
+    let wildcard = profile_component("rustc", "*", "rustc", "linux-x64");
+    let different_target = profile_component("rustc", "macos-arm64", "rustc", "linux-x64");
+    let different_package = profile_component("rustc", "*", "rust-std", "linux-x64");
+    let unpinned = pinned_minimal(&[], "stable", "stable", "minimal");
+    expect(linux.is_some() && mac.is_some() && unknown.is_none());
+    expect(same && wildcard && !different_target && !different_package && !unpinned);
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn archive_reuse_requires_the_complete_declared_digest() {
     broadcast use vstd::array::group_array_axioms;
     let zeros = [48u8; 64];
