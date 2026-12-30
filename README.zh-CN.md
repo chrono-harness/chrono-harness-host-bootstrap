@@ -56,6 +56,16 @@ bootstrap 独立构建。两个 Cargo 项目从本仓和 crates.io 解析源码�
 
 组件的 `sh .chrono-harness/ci/install.sh` 可转发到 `ci-install-component-v1 REQUEST`。宿主 JSON 声明临时目录前缀 `stage_prefix`、相对检出的固定 `recipe`、有序 `tools`（含可选的 `工具=环境变量`）、对应的 `fixed_lines` 和命令诊断行 `lines`。在 GitHub Actions 中先暂存并刷新配方，使用已有 mise 或下载并核验它，再以 `mise -C` 逐项安装和绑定。普通检出使用当前目录。每成功链接一个工具后可向 `GITHUB_PATH` 追加其实际目录。宿主启动器通过 `CHRONO_PUBLIC_SH_ENTRY` 传递原入口名，错误沿用该命令的诊断、退出状态和已完成的文件操作。
 
+### 在托管检查中复用 Rustup 归档
+
+```sh
+chrono-host-bootstrap ci-hosted-setup-v1 PACKAGE_REQUEST --rustup-archive-cache .chrono-harness/cache/rustup/
+```
+
+从检出根目录运行，提供检出内绝对路径 `RUSTUP_HOME`，并在 `.chrono-harness/cache/` 下独占一个归档目录。mise 配方声明完整 Rust 发行版本与 `profile = "minimal"`。该选项使用 Rust 官方分发服务器，支持原生 Linux x86-64 和 macOS arm64。mise 和 Rustup 使用传入的安装目录及本机目标。
+
+安装前恢复归档目录。Bootstrap 读取 mise 选择，依据官方校验值核对发行清单，并按清单核对缓存归档。缺件或坏件重新下载，再交给现有 mise/Rustup 安装。Rustup 校验并消费私有下载目录的文件。归档目录中的文件以摘要命名，由宿主原有下载缓存保存。要绑定 Cargo 缓存身份，可以读取实际编译器及 Cargo 二进制和 `$(rustc --print sysroot)/lib/rustlib/` 内的安装原件 `multirust-channel-manifest.toml`、`multirust-config.toml`。
+
 ## 绑定 GitHub 模板
 
 从 GitHub 模板创建的宿主在仓库根目录运行 `chrono-host-bootstrap prepare-template`。程序从声明的 GitHub origin 识别仓库，通过匹配的 Actions 事件或远端 HEAD 取得默认分支，并更新 `.chrono-harness/template-answers.yml` 的两个身份字段。源模板可以通过 `--template-repository OWNER/REPO` 传入其登记身份。在该源仓运行时，程序以当前检出的工作流目标设置答案和 PR 基线。所有平台注册的目标须相同。首次在派生仓本地设置时，程序遍历 `.chrono-harness/config.json` 直接登记或通过平台配置登记的工作流，将与模板原开发分支相同的 `target_branch` 绑定到派生仓默认分支。它保留宿主自选目标。曾绑定过本仓的检出沿用现有登记。设置在写入前读入全部适用工作流，写入失败时恢复本次已更新的绑定。选装 `chrono-pr` 时，从本仓 `pr-policy.json` 生成 `pr.json`。`required_checks` 登记共用检查。模板可用 `additional_required_checks_by_repository` 将完整仓库名映射到额外检查名称数组，例如 `{"owner/template":["Harness setup"]}`。初始化按 origin 匹配仓库名，保留共用检查的顺序并追加适用检查。选装 `chrono-instructions` 时，调用已安装的 `sync-rules`。在 GitHub Actions 中，初始化只生成当前作业使用的 PR 绑定，直接使用提交中的模板答案与规则。成功打印当前仓库和分支并退出 0，输入或命令出错时从 stderr 输出原因并退出 2。

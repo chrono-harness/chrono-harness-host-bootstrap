@@ -55,6 +55,16 @@ Choose the interface that matches what the host supplies.
 - **Automatic mise selection.** Run `chrono-host-bootstrap ci-install-tools-v1 TOOL[=FIXED_ENV] ...` with the same pinned binary. Tool names and order come from the host arguments. It uses an existing executable mise. If missing locally, it requests installation and exits 1. In GitHub Actions it downloads the pinned version for the registered platform, checks SHA-256 and removes its temporary installation on completion or failure.
 - **Component recipe.** A component's `sh .chrono-harness/ci/install.sh` can delegate to `ci-install-component-v1 REQUEST`. Host JSON supplies temporary `stage_prefix`, pinned checkout-relative `recipe`, ordered `tools` (optionally `TOOL=ENV`), corresponding `fixed_lines` and diagnostic `lines`. GitHub Actions stages and refreshes the recipe, uses or downloads and verifies mise, then installs and binds each tool with `mise -C`. Local checkouts use the current directory. Each linked tool's actual directory can go to `GITHUB_PATH`. The launcher passes its name via `CHRONO_PUBLIC_SH_ENTRY`. Failures preserve command diagnostics, status and completed file operations.
 
+### Reuse Rustup archives in hosted setup
+
+```sh
+chrono-host-bootstrap ci-hosted-setup-v1 PACKAGE_REQUEST --rustup-archive-cache .chrono-harness/cache/rustup/
+```
+
+Use the checkout root, an absolute checkout-owned `RUSTUP_HOME`, and a dedicated directory under `.chrono-harness/cache/`. Use an exact numbered Rust version with `profile = "minimal"` in the mise recipe. The option supports the native Linux x86-64 and macOS arm64 targets on the official Rust distribution server. Let mise and Rustup use the provided home and the native host target.
+
+Restore the archive directory before setup. Bootstrap reads the selected mise recipe, verifies the official channel manifest against its checksum, and rechecks each restored archive against that manifest. It downloads missing or damaged archives and supplies them to the usual mise/Rustup install. Rustup verifies and consumes its private download entries. The digest-named files in the archive directory remain available to the host's existing download cache. For Cargo cache identity use the actual compiler and Cargo executables and the installed Rustup metadata under `$(rustc --print sysroot)/lib/rustlib/` (`multirust-channel-manifest.toml` and `multirust-config.toml`).
+
 ## Bind a GitHub template
 
 Run `chrono-host-bootstrap prepare-template` at the repository root. Bootstrap identifies the declared GitHub origin, obtains the default branch from a matching Actions event or remote HEAD and updates the two identity fields in `.chrono-harness/template-answers.yml`.

@@ -15,6 +15,17 @@
       "evidence": ["https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/276"]
     },
     {
+      "id": "host-bootstrap/rustup-archive-cache",
+      "title": "托管安装复用 Rust 官方归档",
+      "behavior": "托管安装可为现有 mise 和 Rustup 安装准备宿主独占的内容地址归档目录。mise 选中的配方提供发行版本和 profile。",
+      "acceptance": [
+        "使用 mise 精确版本，并从官方发行清单解析原生目标的 minimal profile。",
+        "热装使用已核验归档。遇坏件时重新下载，由 Rustup 校验安装输入。"
+      ],
+      "requires": [],
+      "evidence": ["https://github.com/chrono-harness/chrono-harness-host-bootstrap/issues/333"]
+    },
+    {
       "id": "host-bootstrap/native-scratch",
       "title": "原生检查目录按最后活动回收",
       "behavior": "自动回收使用整机根目录锁、已登记业务根、完整归属和独占目录租约。修改时间须同时满足六小时下限与宿主诊断窗口。",

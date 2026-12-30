@@ -143,7 +143,7 @@ pub struct Archive {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 01987c0517b64d562a480d165289e5961815486827dc78d57dc1d3bb52c83bd1 Decode the checksum line, observe filesystem and command results and supply digest and persistence operations to archive_record, observe_archive, obtain and publish_archive.
+// verus-boundary 93dc6d0af3a0b20abe955d230f955e0341a748319045063465cb9c0568505c0a Decode the checksum line, observe filesystem and command results and supply digest and persistence operations to archive_record, observe_archive, obtain and publish_archive.
 pub fn prepare(
     root: &Path,
     checksum: &str,
@@ -158,6 +158,22 @@ pub fn prepare(
         text.strip_suffix('\n').unwrap_or(text).split_once("  "),
         url.as_bytes(),
     )?;
+    prepare_pinned(root, expected, archive, curl, headers, url, environment)
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[allow(clippy::too_many_arguments)]
+// verus-boundary 4a18a1e1cd00169f8807fb8e45ceda651670c4e8b09aa3df60e58993c719ae50 Supply filesystem and curl observations to the existing cache checksum and publication decisions.
+pub(crate) fn prepare_pinned(
+    root: &Path,
+    expected: &str,
+    archive: &str,
+    curl: &Path,
+    headers: &str,
+    url: &str,
+    environment: &Environment,
+) -> Result<Archive, BuildFailure> {
+    archive_record(Some((expected, archive)), url.as_bytes())?;
     let destination = profile::path(root, archive, b".chrono-harness/cache/")?;
     let header_path = profile::path(root, headers, b".chrono-harness/state/")?;
     let existing = observe_archive(

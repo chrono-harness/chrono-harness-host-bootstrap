@@ -112,6 +112,8 @@ pub mod registered_methods;
 #[cfg(verus_keep_ghost)]
 #[path = "report_query.rs"]
 pub mod report_query;
+#[path = "rustup_archives.rs"]
+pub mod rustup_archives;
 #[cfg(verus_keep_ghost)]
 #[path = "source.rs"]
 pub mod source;
