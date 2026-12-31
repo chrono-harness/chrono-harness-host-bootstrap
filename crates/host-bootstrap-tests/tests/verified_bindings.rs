@@ -216,6 +216,145 @@ fn selection_requires_all_registered_profiles(selected: &Vec<String>, declared: 
         assert(unclassified == Err::<(), u8>(25));
     }
 
+    fn rustup_manifest_and_archive_admission_keep_the_first_rejection() {
+        use policy::rustup_archives::{admit_archive, admit_manifest, ArchiveError, ArchiveMetadata};
+        proof {
+            reveal_strlit("1");
+            reveal_strlit("2");
+        }
+
+        let no_probe = || -> (out: Option<u8>) requires false, { None };
+        let no_target_probe = || -> (out: Option<(bool, u8)>) requires false, { None };
+        let absent_profile = || -> (out: Option<u8>) ensures out.is_none() { None };
+        let profile = || -> (out: Option<u8>) ensures out == Some(7u8) { Some(7) };
+        let unavailable = || -> (out: Option<(bool, u8)>) ensures out == Some((false, 9u8)) {
+            Some((false, 9))
+        };
+        let old = admit_manifest("1", no_probe, no_target_probe);
+        assert(old == Err::<(u8, u8), &str>("unsupported Rust distribution manifest version"));
+        let missing = admit_manifest("2", absent_profile, no_target_probe);
+        assert(missing == Err::<(u8, u8), &str>("missing official minimal profile"));
+        let unavailable_target = admit_manifest("2", profile, unavailable);
+        assert(unavailable_target == Err::<(u8, u8), &str>("missing official native Rust target"));
+
+        let unavailable_archive = admit_archive(Some(ArchiveMetadata {
+            available: false, digest: None, url: None,
+        }));
+        assert(unavailable_archive matches Err(ArchiveError::Package));
+        let missing_checksum = admit_archive(Some(ArchiveMetadata {
+            available: true, digest: None, url: None,
+        }));
+        assert(missing_checksum matches Err(ArchiveError::Checksum));
+        let missing_url = admit_archive(Some(ArchiveMetadata {
+            available: true, digest: Some("malformed"), url: None,
+        }));
+        assert(missing_url matches Err(ArchiveError::Url));
+    }
+
+    fn rustup_profile_retains_matching_rows_in_profile_order() {
+        use policy::rustup_archives::{first_row, profile_prefix, select_components, Component};
+        broadcast use vstd::array::group_array_axioms;
+        proof {
+            reveal_strlit("rustc");
+            reveal_strlit("cargo");
+            reveal_strlit("absent");
+            reveal_strlit("native");
+            reveal_strlit("foreign");
+            reveal_strlit("*");
+        }
+        let profile = ["cargo".to_string(), "absent".to_string(), "rustc".to_string()];
+        let absent = ["absent".to_string()];
+        let components = [
+            Component { pkg: "rustc".to_string(), target: "foreign".to_string() },
+            Component { pkg: "rustc".to_string(), target: "native".to_string() },
+            Component { pkg: "rustc".to_string(), target: "*".to_string() },
+        ];
+        let extensions = [
+            Component { pkg: "rustc".to_string(), target: "*".to_string() },
+            Component { pkg: "cargo".to_string(), target: "*".to_string() },
+        ];
+        proof {
+            reveal_with_fuel(first_row, 5);
+            reveal_with_fuel(profile_prefix, 5);
+            assert(profile_prefix(profile@, components@, extensions@, "native"@, 3)
+                =~= seq![extensions@[1], components@[1]]);
+            assert(profile_prefix(absent@, components@, extensions@, "native"@, 1).len() == 0);
+        }
+        let rows = select_components(&profile, &components, &extensions, "native");
+        assert(rows matches Ok(selected) && selected@.len() == 2
+            && selected@[0].pkg@ == "cargo"@ && selected@[1].target@ == "native"@);
+        let empty = select_components(&absent, &components, &extensions, "native");
+        assert(empty matches Err(reason) && reason@ == "empty official native Rust profile"@);
+    }
+
+    fn rustup_archive_item_stops_before_later_effects() {
+        use policy::rustup_archives::stage_admitted;
+        let no_download = |_: &str, _: &str| -> (out: Result<u8, u8>) requires false, { Ok(0) };
+        let no_seed = |_: u8| -> (out: Result<u8, u8>) requires false, { Ok(0) };
+        let bad_download = |_: &str, _: &str| -> (out: Result<u8, u8>) ensures out == Err(47u8) {
+            Err(47)
+        };
+        let downloaded = |_: &str, _: &str| -> (out: Result<u8, u8>) ensures out == Ok(8u8) {
+            Ok(8)
+        };
+        let bad_seed = |archive: u8| -> (out: Result<u8, u8>)
+            requires archive == 8u8,
+            ensures out == Err(48u8),
+        { Err(48) };
+        let seeded = |archive: u8| -> (out: Result<u8, u8>)
+            requires archive == 8u8,
+            ensures out == Ok(archive),
+        { Ok(archive) };
+        let rejected = stage_admitted(Err(41u8), no_download, no_seed);
+        let failed_download = stage_admitted(Ok(("digest", "url")), bad_download, no_seed);
+        let failed_seed = stage_admitted(Ok(("digest", "url")), downloaded, bad_seed);
+        let published = stage_admitted(Ok(("digest", "url")), downloaded, seeded);
+        assert(rejected == Err::<u8, u8>(41));
+        assert(failed_download == Err::<u8, u8>(47));
+        assert(failed_seed == Err::<u8, u8>(48));
+        assert(published == Ok::<u8, u8>(8));
+    }
+
+    struct RustupArchiveSteps {
+        visited: Vec<usize>,
+    }
+
+    impl policy::construction::ConstructionSteps<u8> for RustupArchiveSteps {
+        open spec fn trace(&self) -> Seq<(usize, Result<(), u8>)> {
+            Seq::new(self.visited@.len(), |i: int|
+                (self.visited@[i], if self.visited@[i] == 1 { Err(47u8) } else { Ok(()) }))
+        }
+
+        fn run(&mut self, index: usize) -> (out: Result<(), u8>) {
+            let ghost before = self.trace();
+            self.visited.push(index);
+            let outcome = if index == 1 { Err(47u8) } else { Ok(()) };
+            assert(self.trace() =~= before.push((index, outcome)));
+            outcome
+        }
+    }
+
+    fn rustup_archive_order_stops_at_the_failed_item() {
+        use policy::construction::{execute_ordered, ConstructionSteps};
+        let mut steps = RustupArchiveSteps { visited: Vec::new() };
+        let result = execute_ordered(3, &mut steps);
+        proof {
+            let trace = steps.trace();
+            if result.is_ok() {
+                assert(trace[1].0 == 1 && trace[1].1.is_ok());
+                assert(trace[1].1 == Err::<(), u8>(47));
+            } else if trace.len() == 1 {
+                assert(trace[0].0 == 0 && trace[0].1 == result);
+                assert(trace[0].1 == Ok::<(), u8>(()));
+            } else if trace.len() == 3 {
+                assert(trace[1].0 == 1 && trace[1].1.is_ok());
+                assert(trace[1].1 == Err::<(), u8>(47));
+            }
+        }
+        assert(result == Err::<(), u8>(47));
+        assert(steps.visited@ =~= seq![0usize, 1usize]);
+    }
+
     fn cargo_root_collection_and_replay_have_distinct_entry_points() {
         use policy::cargo_commands::cargo_command;
         let report = cargo_command("collect-cargo-proof");

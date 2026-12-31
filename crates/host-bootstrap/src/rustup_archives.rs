@@ -1,4 +1,5 @@
 //! Adapt the existing mise selection and Rust distribution manifest to the archive downloader.
+use super::equal_text;
 use vstd::prelude::*;
 
 #[path = "rustup_seed.rs"]
@@ -59,27 +60,235 @@ pub fn profile_component(name: &str, target: &str, package: &str, platform: &str
     str::eq(name, package) && (str::eq(target, platform) || str::eq(target, "*"))
 }
 
-pub fn official_archive(digest: &[u8], url: &[u8]) -> (ok: bool)
-    ensures ok == (super::artifact_identity::digest_format(digest@)
-        && url@.len() >= b"https://static.rust-lang.org/dist/"@.len()
+pub open spec fn official_archive_allowed(digest: Seq<u8>, url: Seq<u8>) -> bool {
+    super::artifact_identity::digest_format(digest)
+        && url.len() >= b"https://static.rust-lang.org/dist/"@.len()
         && forall|i: int| 0 <= i < b"https://static.rust-lang.org/dist/"@.len()
-            ==> url@[i] == b"https://static.rust-lang.org/dist/"@[i]),
+            ==> url[i] == b"https://static.rust-lang.org/dist/"@[i]
+}
+
+pub fn official_archive(digest: &[u8], url: &[u8]) -> (ok: bool)
+    ensures ok == official_archive_allowed(digest@, url@),
 {
     valid_declaration(digest, url, b"https://static.rust-lang.org/dist/")
+}
+
+const BAD_MANIFEST_VERSION: &str = "unsupported Rust distribution manifest version";
+const NO_MINIMAL_PROFILE: &str = "missing official minimal profile";
+const NO_NATIVE_TARGET: &str = "missing official native Rust target";
+const EMPTY_PROFILE: &str = "empty official native Rust profile";
+
+pub(crate) fn admit_manifest<P, T, M, N>(version: &str, minimal: M, native: N)
+    -> (out: Result<(P, T), &'static str>)
+    where M: FnOnce() -> Option<P>, N: FnOnce() -> Option<(bool, T)>,
+    requires
+        version@ == "2"@ ==> minimal.requires(()),
+        forall|profile: P| version@ == "2"@ && #[trigger] minimal.ensures((), Some(profile))
+            ==> native.requires(()),
+    ensures if version@ != "2"@ {
+        out == Err(BAD_MANIFEST_VERSION)
+    } else {
+        (minimal.ensures((), None) && out == Err(NO_MINIMAL_PROFILE))
+            || exists|profile: P| #[trigger] minimal.ensures((), Some(profile))
+                && match out {
+                    Ok((selected, target)) => selected == profile && native.ensures((), Some((true, target))),
+                    Err(reason) => reason == NO_NATIVE_TARGET && (native.ensures((), None)
+                        || exists|row: T| #[trigger] native.ensures((), Some((false, row)))),
+                }
+    },
+{
+    if !equal_text(version, "2") {
+        return Err(BAD_MANIFEST_VERSION);
+    }
+    let profile = minimal().ok_or(NO_MINIMAL_PROFILE)?;
+    match native() {
+        Some((true, row)) => Ok((profile, row)),
+        Some((false, _)) | None => Err(NO_NATIVE_TARGET),
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+pub(crate) struct Component {
+    pub(crate) pkg: String,
+    pub(crate) target: String,
+}
+
+pub(crate) open spec fn first_row(
+    name: Seq<char>, rows: Seq<Component>, target: Seq<char>, from: nat,
+) -> Option<Component>
+    decreases rows.len() - from,
+{
+    if from >= rows.len() {
+        None
+    } else if rows[from as int].pkg@ == name
+        && (rows[from as int].target@ == target || rows[from as int].target@ == "*"@) {
+        Some(rows[from as int])
+    } else {
+        first_row(name, rows, target, from + 1)
+    }
+}
+
+fn first_component<'a>(name: &str, rows: &'a [Component], target: &str)
+    -> (out: Option<&'a Component>)
+    ensures match out {
+        Some(row) => first_row(name@, rows@, target@, 0) == Some(*row),
+        None => first_row(name@, rows@, target@, 0).is_none(),
+    },
+{
+    let mut i = 0;
+    while i < rows.len()
+        invariant i <= rows.len(),
+            first_row(name@, rows@, target@, 0) == first_row(name@, rows@, target@, i as nat),
+        decreases rows.len() - i,
+    {
+        let row = &rows[i];
+        if profile_component(name, row.target.as_str(), row.pkg.as_str(), target) {
+            assert(first_row(name@, rows@, target@, i as nat) == Some(*row));
+            return Some(row);
+        }
+        assert(first_row(name@, rows@, target@, i as nat)
+            == first_row(name@, rows@, target@, (i + 1) as nat));
+        i += 1;
+    }
+    None
+}
+
+pub(crate) open spec fn preferred_row(
+    name: Seq<char>, components: Seq<Component>, extensions: Seq<Component>, target: Seq<char>,
+) -> Option<Component> {
+    match first_row(name, components, target, 0) {
+        Some(row) => Some(row),
+        None => first_row(name, extensions, target, 0),
+    }
+}
+
+pub(crate) open spec fn profile_prefix(
+    minimal: Seq<String>, components: Seq<Component>, extensions: Seq<Component>,
+    target: Seq<char>, n: nat,
+) -> Seq<Component>
+    decreases n,
+{
+    if n == 0 || n > minimal.len() {
+        Seq::empty()
+    } else {
+        let prior = profile_prefix(minimal, components, extensions, target, (n - 1) as nat);
+        match preferred_row(minimal[n - 1]@, components, extensions, target) {
+            Some(row) => prior.push(row),
+            None => prior,
+        }
+    }
+}
+
+pub(crate) open spec fn component_values(rows: Seq<&Component>) -> Seq<Component> {
+    Seq::new(rows.len(), |i: int| *rows[i])
+}
+
+pub(crate) fn select_components<'a>(
+    minimal: &[String], components: &'a [Component], extensions: &'a [Component], target: &str,
+) -> (out: Result<Vec<&'a Component>, &'static str>)
+    ensures
+        match out {
+            Ok(rows) => rows.len() > 0
+                && component_values(rows@) == profile_prefix(minimal@, components@, extensions@, target@, minimal.len() as nat),
+            Err(reason) => reason == EMPTY_PROFILE
+                && profile_prefix(minimal@, components@, extensions@, target@, minimal.len() as nat).len() == 0,
+        },
+{
+    let mut selected = Vec::new();
+    let mut i = 0;
+    while i < minimal.len()
+        invariant i <= minimal.len(),
+            component_values(selected@) == profile_prefix(minimal@, components@, extensions@, target@, i as nat),
+        decreases minimal.len() - i,
+    {
+        let name = minimal[i].as_str();
+        let matched = match first_component(name, components, target) {
+            Some(row) => Some(row),
+            None => first_component(name, extensions, target),
+        };
+        assert(match matched {
+            Some(row) => preferred_row(name@, components@, extensions@, target@) == Some(*row),
+            None => preferred_row(name@, components@, extensions@, target@).is_none(),
+        });
+        if let Some(row) = matched {
+            let ghost prior = selected@;
+            selected.push(row);
+            assert(component_values(selected@) =~= component_values(prior).push(*row));
+        }
+        assert(component_values(selected@)
+            == profile_prefix(minimal@, components@, extensions@, target@, (i + 1) as nat));
+        i += 1;
+    }
+    if selected.len() == 0 { Err(EMPTY_PROFILE) } else { Ok(selected) }
+}
+
+pub(crate) struct ArchiveMetadata<'a> {
+    pub(crate) available: bool,
+    pub(crate) digest: Option<&'a str>,
+    pub(crate) url: Option<&'a str>,
+}
+
+pub(crate) enum ArchiveError { Package, Checksum, Url, Declaration }
+
+pub(crate) fn admit_archive<'a>(metadata: Option<ArchiveMetadata<'a>>)
+    -> (out: Result<(&'a str, &'a str), ArchiveError>)
+    ensures out == match metadata {
+        Some(ArchiveMetadata { available: true, digest: Some(digest), url: Some(url) }) =>
+            if official_archive_allowed(vstd::utf8::encode_utf8(digest@), vstd::utf8::encode_utf8(url@)) {
+                Ok((digest, url))
+            } else { Err(ArchiveError::Declaration) },
+        Some(ArchiveMetadata { available: true, digest: Some(_), .. }) => Err(ArchiveError::Url),
+        Some(ArchiveMetadata { available: true, .. }) => Err(ArchiveError::Checksum),
+        _ => Err(ArchiveError::Package),
+    },
+{
+    let Some(ArchiveMetadata { available: true, digest, url }) = metadata else {
+        return Err(ArchiveError::Package);
+    };
+    let digest = digest.ok_or(ArchiveError::Checksum)?;
+    let url = url.ok_or(ArchiveError::Url)?;
+    if !official_archive(digest.as_bytes(), url.as_bytes()) {
+        return Err(ArchiveError::Declaration);
+    }
+    Ok((digest, url))
+}
+
+pub(crate) fn stage_admitted<'a, E, A, D, S>(
+    admission: Result<(&'a str, &'a str), E>, download: D, seed: S,
+) -> (out: Result<A, E>)
+    where D: FnOnce(&'a str, &'a str) -> Result<A, E>, S: FnOnce(A) -> Result<A, E>,
+    requires match admission {
+        Err(_) => true,
+        Ok((digest, url)) => download.requires((digest, url))
+            && forall|archive: A| #[trigger] download.ensures((digest, url), Ok::<A, E>(archive))
+                ==> seed.requires((archive,)),
+    },
+    ensures match admission {
+        Err(error) => out == Err(error),
+        Ok((digest, url)) => (out.is_err() && download.ensures((digest, url), out))
+            || exists|archive: A| #[trigger] download.ensures((digest, url), Ok::<A, E>(archive))
+                && seed.ensures((archive,), out),
+    },
+{
+    let (digest, url) = admission?;
+    seed(download(digest, url)?)
 }
 }
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::rustup_seed::seed_archive;
-    use super::{native_target, official_archive, pinned_minimal, profile_component};
+    use super::{
+        ArchiveError, ArchiveMetadata, Component, admit_archive, admit_manifest, native_target,
+        pinned_minimal, select_components, stage_admitted,
+    };
     use crate::{
         bindings::{self, Environment},
-        construction::BuildFailure,
+        construction::{BuildFailure, NativeSteps, execute_ordered},
         download::prepare_pinned,
         files::{checked_path, resolve_program, sha256},
         profile,
-        verified_bindings::{archive_matches, equal_text, process_exit},
+        verified_bindings::{archive_matches, process_exit},
     };
     use serde::Deserialize;
     use std::collections::BTreeMap;
@@ -126,12 +335,6 @@ mod native {
         extensions: Vec<Component>,
         xz_hash: Option<String>,
         xz_url: Option<String>,
-    }
-
-    #[derive(Deserialize)]
-    struct Component {
-        pkg: String,
-        target: String,
     }
 
     // verus-boundary 97a486313f26c74d5c57d64d321e4c3426f4e1c1621ebbcac8e8d6b1f2465763 Read native process output and preserve the observed child status.
@@ -202,7 +405,7 @@ mod native {
         Ok(())
     }
 
-    // verus-boundary 2fdfd4ef7c49014e2e51150336122075d9e6b781289d70a8c344737e7265bacb Decode native observations for target selection, manifest admission, profile matching and digest-checked archive staging.
+    // verus-boundary e2803501567a29709c3159dc477af56ee4cd481b401d4794e85fbee44847416c Supply native observations to manifest and archive admission, component selection, and ordered download and seeding.
     pub(crate) fn prepare(mise: &Path, asset: &str, cache: &Path) -> Result<(), BuildFailure> {
         let root = env::current_dir().map_err(|error| error.to_string())?;
         let environment: Environment = env::vars_os().collect();
@@ -242,75 +445,76 @@ mod native {
             return Err("official Rust manifest checksum mismatch".into());
         }
         let manifest: Manifest = toml::from_str(&manifest).map_err(|error| error.to_string())?;
-        if !equal_text(&manifest.version, "2") {
-            return Err("unsupported Rust distribution manifest version".into());
-        }
-        let profile = manifest
-            .profiles
-            .get("minimal")
-            .ok_or("missing official minimal profile")?;
-        let native = manifest
-            .pkg
-            .get("rust")
-            .and_then(|pkg| pkg.target.get(target))
-            .filter(|row| row.available)
-            .ok_or("missing official native Rust target")?;
-        let components: Vec<_> = profile
-            .iter()
-            .filter_map(|name| {
-                native
-                    .components
-                    .iter()
-                    .chain(&native.extensions)
-                    .find(|row| profile_component(name, &row.target, &row.pkg, target))
-            })
-            .collect();
-        if components.is_empty() {
-            return Err("empty official native Rust profile".into());
-        }
+        let (profile, native) = admit_manifest(
+            &manifest.version,
+            || manifest.profiles.get("minimal"),
+            || {
+                manifest
+                    .pkg
+                    .get("rust")
+                    .and_then(|pkg| pkg.target.get(target))
+                    .map(|row| (row.available, row))
+            },
+        )?;
+        let components =
+            select_components(profile, &native.components, &native.extensions, target)?;
         let downloads = checked_path(&home, "downloads")?;
         fs::create_dir_all(&downloads).map_err(|error| error.to_string())?;
-        for component in components {
-            let name = &component.pkg;
-            let package = manifest
-                .pkg
-                .get(name)
-                .and_then(|pkg| pkg.target.get(&component.target))
-                .filter(|row| row.available)
-                .ok_or_else(|| format!("missing official Rust package {name}"))?;
-            let digest = package
-                .xz_hash
-                .as_deref()
-                .ok_or("missing Rust archive checksum")?;
-            let url = package
-                .xz_url
-                .as_deref()
-                .ok_or("missing Rust archive URL")?;
-            if !official_archive(digest.as_bytes(), url.as_bytes()) {
-                return Err(format!("invalid official Rust archive for {name}").into());
-            }
-            let archive = prepare_pinned(
-                &root,
-                digest,
-                &format!("{cache}/{digest}"),
-                &curl,
-                &format!(".chrono-harness/state/rustup-archives/{name}.headers"),
-                url,
-                &environment,
-            )?;
-            seed_archive(
-                &root.join(&archive.path),
-                &downloads,
-                &archive.sha256,
-                |source, stage| fs::hard_link(source, stage),
-            )
-            .map_err(|error| error.to_string())?;
-            eprintln!(
-                "Rust archive {name} for {target}: {} {}",
-                archive.status, archive.sha256
-            );
-        }
-        Ok(())
+        execute_ordered(
+            components.len(),
+            &mut NativeSteps(|i: usize| {
+                let component = components[i];
+                let name = &component.pkg;
+                let package = manifest
+                    .pkg
+                    .get(name)
+                    .and_then(|pkg| pkg.target.get(&component.target))
+                    .map(|row| ArchiveMetadata {
+                        available: row.available,
+                        digest: row.xz_hash.as_deref(),
+                        url: row.xz_url.as_deref(),
+                    });
+                let admission = admit_archive(package).map_err(|error| match error {
+                    ArchiveError::Package => {
+                        BuildFailure::from(format!("missing official Rust package {name}"))
+                    }
+                    ArchiveError::Checksum => "missing Rust archive checksum".into(),
+                    ArchiveError::Url => "missing Rust archive URL".into(),
+                    ArchiveError::Declaration => {
+                        format!("invalid official Rust archive for {name}").into()
+                    }
+                });
+                let archive = stage_admitted(
+                    admission,
+                    |digest, url| {
+                        prepare_pinned(
+                            &root,
+                            digest,
+                            &format!("{cache}/{digest}"),
+                            &curl,
+                            &format!(".chrono-harness/state/rustup-archives/{name}.headers"),
+                            url,
+                            &environment,
+                        )
+                    },
+                    |archive| {
+                        seed_archive(
+                            &root.join(&archive.path),
+                            &downloads,
+                            &archive.sha256,
+                            |source, stage| fs::hard_link(source, stage),
+                        )
+                        .map_err(|error| error.to_string())?;
+                        Ok(archive)
+                    },
+                )?;
+                eprintln!(
+                    "Rust archive {name} for {target}: {} {}",
+                    archive.status, archive.sha256
+                );
+                Ok(())
+            }),
+        )
     }
 }
 

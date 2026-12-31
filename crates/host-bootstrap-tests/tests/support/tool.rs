@@ -670,6 +670,8 @@ fn mock_rust_archive(root: &Path, program: &str, args: &[&str], darwin: bool) ->
     use sha2::{Digest, Sha256};
     use std::{fs, path::PathBuf};
     const CONTENT: &[u8] = b"synthetic archive payload";
+    const STD_CONTENT: &[u8] = b"synthetic standard library archive";
+    const CARGO_CONTENT: &[u8] = b"synthetic Cargo archive";
     const BASE: &str = "https://static.rust-lang.org/dist/";
     const MANIFEST: &str = "https://static.rust-lang.org/dist/channel-rust-1.2.3.toml";
     let target = if darwin {
@@ -685,6 +687,9 @@ fn mock_rust_archive(root: &Path, program: &str, args: &[&str], darwin: bool) ->
     };
     let digest = digest_bytes(CONTENT);
     let url = format!("{BASE}fixture-{target}.tar.xz");
+    let three = env::var("HOSTED_RUST_ARCHIVE").as_deref() == Ok("three");
+    let std_url = format!("{BASE}fixture-std-{target}.tar.xz");
+    let cargo_url = format!("{BASE}fixture-cargo-{target}.tar.xz");
     match (program, args) {
         ("mise", ["ls", "--current", "--json", "rust"]) => {
             println!(
@@ -714,12 +719,26 @@ fn mock_rust_archive(root: &Path, program: &str, args: &[&str], darwin: bool) ->
                 request,
             ],
         ) => {
-            let manifest = format!(
-                "manifest-version = \"2\"\n[profiles]\nminimal = [\"rustc\"]\n\
-                 [pkg.rust.target.{target}]\navailable = true\n\
-                 extensions = [{{ pkg = \"rustc\", target = \"wrong-target\" }}, {{ pkg = \"rustc\", target = \"{target}\" }}]\n\
-                 [pkg.rustc.target.{target}]\navailable = true\nxz_hash = \"{digest}\"\nxz_url = \"{url}\"\n"
-            );
+            let manifest = if three {
+                let std_digest = digest_bytes(STD_CONTENT);
+                let cargo_digest = digest_bytes(CARGO_CONTENT);
+                format!(
+                    "manifest-version = \"2\"\n[profiles]\nminimal = [\"rustc\", \"absent\", \"rust-std\", \"cargo\"]\n\
+                     [pkg.rust.target.{target}]\navailable = true\n\
+                     components = [{{ pkg = \"cargo\", target = \"{target}\" }}, {{ pkg = \"rust-std\", target = \"{target}\" }}, {{ pkg = \"rustc\", target = \"{target}\" }}]\n\
+                     extensions = [{{ pkg = \"rustc\", target = \"*\" }}]\n\
+                     [pkg.rustc.target.{target}]\navailable = true\nxz_hash = \"{digest}\"\nxz_url = \"{url}\"\n\
+                     [pkg.rust-std.target.{target}]\navailable = true\nxz_hash = \"{std_digest}\"\nxz_url = \"{std_url}\"\n\
+                     [pkg.cargo.target.{target}]\navailable = true\nxz_hash = \"{cargo_digest}\"\nxz_url = \"{cargo_url}\"\n"
+                )
+            } else {
+                format!(
+                    "manifest-version = \"2\"\n[profiles]\nminimal = [\"rustc\"]\n\
+                     [pkg.rust.target.{target}]\navailable = true\n\
+                     extensions = [{{ pkg = \"rustc\", target = \"wrong-target\" }}, {{ pkg = \"rustc\", target = \"{target}\" }}]\n\
+                     [pkg.rustc.target.{target}]\navailable = true\nxz_hash = \"{digest}\"\nxz_url = \"{url}\"\n"
+                )
+            };
             if *request == MANIFEST {
                 fs::write(output, manifest).unwrap();
             } else {
@@ -751,8 +770,17 @@ fn mock_rust_archive(root: &Path, program: &str, args: &[&str], darwin: bool) ->
                 request,
             ],
         ) => {
-            assert_eq!(*request, url);
-            fs::write(output, CONTENT).unwrap();
+            if three && *request == std_url {
+                eprintln!("fixture could not download the standard library archive");
+                return Some(47.into());
+            }
+            let contents = if three && *request == cargo_url {
+                CARGO_CONTENT
+            } else {
+                assert_eq!(*request, url);
+                CONTENT
+            };
+            fs::write(output, contents).unwrap();
         }
         (
             "mise",
@@ -763,6 +791,10 @@ fn mock_rust_archive(root: &Path, program: &str, args: &[&str], darwin: bool) ->
                 "http:chrono-diagnostics",
             ],
         ) => {
+            assert!(
+                !three,
+                "mise install ran after the fixture's archive failure"
+            );
             let home = PathBuf::from(env::var_os("RUSTUP_HOME").unwrap());
             let archive = home.join("downloads").join(digest);
             assert_eq!(fs::read(&archive).unwrap(), CONTENT);
