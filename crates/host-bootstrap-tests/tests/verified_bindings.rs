@@ -186,6 +186,32 @@ fn selection_requires_all_registered_profiles(selected: &Vec<String>, declared: 
         assert(failed==Err::<u8,u8>(2));
     }
 
+    fn rustup_seed_preserves_copy_and_publication_outcomes() {
+        use policy::rustup_archives::publish_seed;
+
+        let cross_device = 18i32;
+        let forbidden = || -> (r: Result<(), u8>) requires false, { Ok(()) };
+        let success = || -> (r: Result<(), u8>) ensures r == Ok(()) { Ok(()) };
+        let copy_failure = || -> (r: Result<(), u8>) ensures r == Err(21u8) { Err(21) };
+        let rename_failure = || -> (r: Result<(), u8>) ensures r == Err(22u8) { Err(22) };
+
+        let linked = publish_seed(Ok(()), cross_device, forbidden, success);
+        assert(linked == Ok::<(), u8>(()));
+
+        let cross_device_failure = Err((Some(cross_device), 23u8));
+        let copied = publish_seed(cross_device_failure, cross_device, success, success);
+        assert(copied == Ok::<(), u8>(()));
+        let failed_copy = publish_seed(cross_device_failure, cross_device, copy_failure, forbidden);
+        assert(failed_copy == Err::<(), u8>(21));
+        let failed_rename = publish_seed(cross_device_failure, cross_device, success, rename_failure);
+        assert(failed_rename == Err::<(), u8>(22));
+
+        let denied = publish_seed(Err((Some(13i32), 24u8)), cross_device, forbidden, forbidden);
+        assert(denied == Err::<(), u8>(24));
+        let unclassified = publish_seed(Err((None, 25u8)), cross_device, forbidden, forbidden);
+        assert(unclassified == Err::<(), u8>(25));
+    }
+
     fn cargo_root_collection_and_replay_have_distinct_entry_points() {
         use policy::cargo_commands::cargo_command;
         let report = cargo_command("collect-cargo-proof");
@@ -705,6 +731,77 @@ fn official_profile_accepts_only_matching_packages_and_targets() {
     let unpinned = pinned_minimal(&[], "stable", "stable", "minimal");
     expect(linux.is_some() && mac.is_some() && unknown.is_none());
     expect(same && wildcard && !different_target && !different_package && !unpinned);
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn rustup_seed_links_or_copies_and_preserves_the_old_target_on_failure() {
+    use policy::rustup_archives::seed_archive;
+    use std::{fs, io, os::unix::fs::MetadataExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("cached-archive");
+    let downloads = root.path().join("downloads");
+    let target = downloads.join("digest");
+    fs::write(&source, b"verified archive").unwrap();
+    fs::create_dir(&downloads).unwrap();
+    fs::write(&target, b"old archive").unwrap();
+    let source_inode = fs::metadata(&source).unwrap().ino();
+
+    seed_archive(&source, &downloads, "digest", |source, stage| {
+        assert_eq!(stage.parent().unwrap().parent(), Some(downloads.as_path()));
+        fs::hard_link(source, stage)
+    })
+    .unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"verified archive");
+    assert_eq!(fs::metadata(&target).unwrap().ino(), source_inode);
+    assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
+
+    seed_archive(&source, &downloads, "digest", |_, _| {
+        Err(io::Error::from_raw_os_error(libc::EXDEV))
+    })
+    .unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"verified archive");
+    assert_ne!(fs::metadata(&target).unwrap().ino(), source_inode);
+    assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
+    fs::write(&target, b"old archive").unwrap();
+
+    let denied = seed_archive(&source, &downloads, "digest", |_, _| {
+        Err(io::Error::from_raw_os_error(libc::EACCES))
+    })
+    .unwrap_err();
+    assert_eq!(
+        denied.message,
+        io::Error::from_raw_os_error(libc::EACCES).to_string()
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"old archive");
+    assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
+
+    let missing = root.path().join("missing-archive");
+    let copy = seed_archive(&missing, &downloads, "digest", |_, _| {
+        Err(io::Error::from_raw_os_error(libc::EXDEV))
+    })
+    .unwrap_err();
+    assert_eq!(
+        copy.message,
+        io::Error::from_raw_os_error(libc::ENOENT).to_string()
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"old archive");
+    assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
+
+    fs::remove_file(&target).unwrap();
+    fs::create_dir(&target).unwrap();
+    let marker = target.join("existing");
+    fs::write(&marker, b"old archive").unwrap();
+    let rename_error = fs::rename(&source, &target).unwrap_err();
+    let publish = seed_archive(&source, &downloads, "digest", |_, _| {
+        Err(io::Error::from_raw_os_error(libc::EXDEV))
+    })
+    .unwrap_err();
+    assert_eq!(publish.message, rename_error.to_string());
+    assert_eq!(fs::read(&marker).unwrap(), b"old archive");
+    assert_eq!(fs::read(&source).unwrap(), b"verified archive");
+    assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
