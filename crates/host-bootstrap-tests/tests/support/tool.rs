@@ -687,7 +687,8 @@ fn mock_rust_archive(root: &Path, program: &str, args: &[&str], darwin: bool) ->
     };
     let digest = digest_bytes(CONTENT);
     let url = format!("{BASE}fixture-{target}.tar.xz");
-    let three = env::var("HOSTED_RUST_ARCHIVE").as_deref() == Ok("three");
+    let mode = env::var("HOSTED_RUST_ARCHIVE");
+    let three = matches!(mode.as_deref(), Ok("three" | "three-missing-checksum"));
     let std_url = format!("{BASE}fixture-std-{target}.tar.xz");
     let cargo_url = format!("{BASE}fixture-cargo-{target}.tar.xz");
     match (program, args) {
@@ -720,7 +721,11 @@ fn mock_rust_archive(root: &Path, program: &str, args: &[&str], darwin: bool) ->
             ],
         ) => {
             let manifest = if three {
-                let std_digest = digest_bytes(STD_CONTENT);
+                let std_checksum = if mode.as_deref() == Ok("three-missing-checksum") {
+                    String::new()
+                } else {
+                    format!("xz_hash = \"{}\"\n", digest_bytes(STD_CONTENT))
+                };
                 let cargo_digest = digest_bytes(CARGO_CONTENT);
                 format!(
                     "manifest-version = \"2\"\n[profiles]\nminimal = [\"rustc\", \"absent\", \"rust-std\", \"cargo\"]\n\
@@ -728,7 +733,7 @@ fn mock_rust_archive(root: &Path, program: &str, args: &[&str], darwin: bool) ->
                      components = [{{ pkg = \"cargo\", target = \"{target}\" }}, {{ pkg = \"rust-std\", target = \"{target}\" }}, {{ pkg = \"rustc\", target = \"{target}\" }}]\n\
                      extensions = [{{ pkg = \"rustc\", target = \"*\" }}]\n\
                      [pkg.rustc.target.{target}]\navailable = true\nxz_hash = \"{digest}\"\nxz_url = \"{url}\"\n\
-                     [pkg.rust-std.target.{target}]\navailable = true\nxz_hash = \"{std_digest}\"\nxz_url = \"{std_url}\"\n\
+                     [pkg.rust-std.target.{target}]\navailable = true\n{std_checksum}xz_url = \"{std_url}\"\n\
                      [pkg.cargo.target.{target}]\navailable = true\nxz_hash = \"{cargo_digest}\"\nxz_url = \"{cargo_url}\"\n"
                 )
             } else {

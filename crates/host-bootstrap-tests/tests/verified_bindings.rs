@@ -950,6 +950,25 @@ fn rustup_seed_links_or_copies_and_preserves_the_old_target_on_failure() {
     assert_eq!(fs::read(&target).unwrap(), b"old archive");
     assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
 
+    let directory_source = root.path().join("archive-directory");
+    fs::create_dir(&directory_source).unwrap();
+    let (copy_error, missing_stage_error) = {
+        let probe = tempfile::tempdir_in(&downloads).unwrap();
+        let stage = probe.path().join("archive");
+        let copy_error = fs::copy(&directory_source, &stage).unwrap_err();
+        assert!(!stage.exists());
+        let missing_stage_error = fs::rename(&stage, &target).unwrap_err();
+        (copy_error, missing_stage_error)
+    };
+    assert_ne!(copy_error.to_string(), missing_stage_error.to_string());
+    let copy = seed_archive(&directory_source, &downloads, "digest", |_, _| {
+        Err(io::Error::from_raw_os_error(libc::EXDEV))
+    })
+    .unwrap_err();
+    assert_eq!(copy.to_string(), copy_error.to_string());
+    assert_eq!(fs::read(&target).unwrap(), b"old archive");
+    assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
+
     fs::remove_file(&target).unwrap();
     fs::create_dir(&target).unwrap();
     let marker = target.join("existing");
