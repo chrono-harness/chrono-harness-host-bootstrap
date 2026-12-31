@@ -2661,6 +2661,74 @@ fn hosted_rust_archive_cache_rechecks_restores_and_stops_on_bad_metadata() {
 
 #[test]
 #[cfg(not(verus_keep_ghost))]
+fn hosted_rust_archive_failure_keeps_only_the_successful_prefix() {
+    use sha2::{Digest, Sha256};
+    use std::{fs, os::unix::fs::MetadataExt};
+
+    const FIRST: &[u8] = b"synthetic archive payload";
+    let digest = hex::encode(Sha256::digest(FIRST));
+    let requests = [
+        "https://static.rust-lang.org/dist/fixture-aarch64-apple-darwin.tar.xz",
+        "https://static.rust-lang.org/dist/fixture-std-aarch64-apple-darwin.tar.xz",
+    ];
+    for (mode, status, diagnostic, expected_requests) in [
+        (
+            "three",
+            47,
+            "archive download failed: exit status: 47",
+            &requests[..],
+        ),
+        (
+            "three-missing-checksum",
+            1,
+            "missing Rust archive checksum",
+            &requests[..1],
+        ),
+    ] {
+        let host = HostedFixture::new();
+        let root = host.temp.path().canonicalize().unwrap();
+        let home = root.join("private-rustup");
+        let cache = ".chrono-harness/cache/rustup/";
+        let output = host
+            .bootstrap()
+            .args(["--rustup-archive-cache", cache])
+            .env("HOSTED_RUST_ARCHIVE", mode)
+            .env("HOSTED_PLATFORM", "macos")
+            .env("RUSTUP_HOME", &home)
+            .output()
+            .unwrap();
+
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(status), "{mode}: {stderr}");
+        assert!(stderr.contains(diagnostic), "{mode}: {stderr}");
+        if mode == "three" {
+            assert!(stderr.contains("fixture could not download the standard library archive"));
+        }
+        assert!(stderr.contains("Rust archive rustc for aarch64-apple-darwin: downloaded "));
+
+        let cache = root.join(cache);
+        let downloads = home.join("downloads");
+        for directory in [&cache, &downloads] {
+            assert_eq!(fs::read(directory.join(&digest)).unwrap(), FIRST);
+            assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+        }
+        let cached = fs::metadata(cache.join(&digest)).unwrap();
+        let seeded = fs::metadata(downloads.join(&digest)).unwrap();
+        assert_eq!((seeded.dev(), seeded.ino()), (cached.dev(), cached.ino()));
+
+        let calls = host.calls();
+        let archives: Vec<_> = calls
+            .lines()
+            .filter(|line| line.starts_with("curl ") && line.contains("--dump-header"))
+            .map(|line| line.split_whitespace().last().unwrap())
+            .collect();
+        assert_eq!(archives.as_slice(), expected_requests, "{mode}");
+        assert!(!calls.lines().any(|line| line.starts_with("mise install ")));
+    }
+}
+
+#[test]
+#[cfg(not(verus_keep_ghost))]
 fn hosted_setup_installs_the_declared_platform_and_rebinds_tools() {
     use std::fs;
     for (platform, installed, uv) in [

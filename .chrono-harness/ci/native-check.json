@@ -34,6 +34,7 @@
     "src/registered_methods.rs",
     "src/report_query.rs",
     "src/rustup_archives.rs",
+    "src/rustup_seed.rs",
     "src/source.rs",
     "src/template.rs"
   ],
@@ -95,6 +96,7 @@
             "crates/host-bootstrap/src/registered_methods.rs",
             "crates/host-bootstrap/src/report_query.rs",
             "crates/host-bootstrap/src/rustup_archives.rs",
+            "crates/host-bootstrap/src/rustup_seed.rs",
             "crates/host-bootstrap/src/source.rs",
             "crates/host-bootstrap/src/template.rs"
           ]
@@ -135,6 +137,7 @@
             "crates/host-bootstrap-tests/tests/../../host-bootstrap/src/registered_methods.rs",
             "crates/host-bootstrap-tests/tests/../../host-bootstrap/src/report_query.rs",
             "crates/host-bootstrap-tests/tests/../../host-bootstrap/src/rustup_archives.rs",
+            "crates/host-bootstrap-tests/tests/../../host-bootstrap/src/rustup_seed.rs",
             "crates/host-bootstrap-tests/tests/../../host-bootstrap/src/source.rs",
             "crates/host-bootstrap-tests/tests/../../host-bootstrap/src/template.rs",
             "crates/host-bootstrap-tests/tests/support/expect.rs",

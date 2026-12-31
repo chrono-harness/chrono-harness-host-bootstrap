@@ -11,6 +11,7 @@
   {"requirement":"host-bootstrap/rustup-archive-cache","criterion":"31149e171a0383f0007bf5013ced557233add6ce","kind":"test","path":"crates/host-bootstrap-tests/tests/verified_bindings.rs","owner":"host-bootstrap-tests"},
   {"requirement":"host-bootstrap/rustup-archive-cache","criterion":"2e43eaf75a1a514f5de52aea05c7c0ea6bf42134","kind":"source","path":"crates/host-bootstrap/src/download.rs","owner":"host-bootstrap"},
   {"requirement":"host-bootstrap/rustup-archive-cache","criterion":"2e43eaf75a1a514f5de52aea05c7c0ea6bf42134","kind":"source","path":"crates/host-bootstrap/src/hosted_setup.rs","owner":"host-bootstrap"},
+  {"requirement":"host-bootstrap/rustup-archive-cache","criterion":"2e43eaf75a1a514f5de52aea05c7c0ea6bf42134","kind":"source","path":"crates/host-bootstrap/src/rustup_seed.rs","owner":"host-bootstrap"},
   {"requirement":"host-bootstrap/rustup-archive-cache","criterion":"2e43eaf75a1a514f5de52aea05c7c0ea6bf42134","kind":"test","path":"crates/host-bootstrap-tests/tests/template.rs","owner":"host-bootstrap-tests"},
 
   {"requirement":"host-bootstrap/native-scratch","criterion":"8ca09e0c5ab2ebab62e72bf200a0af2c17a1a515","kind":"source","path":"crates/host-bootstrap/src/native_scratch.rs","owner":"host-bootstrap"},
