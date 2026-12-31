@@ -1,6 +1,9 @@
 //! Adapt the existing mise selection and Rust distribution manifest to the archive downloader.
 use vstd::prelude::*;
 
+#[path = "rustup_seed.rs"]
+pub(crate) mod rustup_seed;
+
 #[cfg(verus_keep_ghost)]
 use super::download::valid_declaration;
 #[cfg(not(verus_keep_ghost))]
@@ -64,43 +67,12 @@ pub fn official_archive(digest: &[u8], url: &[u8]) -> (ok: bool)
 {
     valid_declaration(digest, url, b"https://static.rust-lang.org/dist/")
 }
-
-pub(crate) fn publish_seed<E, C, P>(
-    linked: Result<(), (Option<i32>, E)>,
-    cross_device: i32,
-    copy: C,
-    publish: P,
-) -> (out: Result<(), E>)
-    where C: FnOnce() -> Result<(), E>, P: FnOnce() -> Result<(), E>,
-    requires match linked {
-        Ok(()) => publish.requires(()),
-        Err((errno, _)) => errno == Some(cross_device) ==> (
-            copy.requires(()) && (copy.ensures((), Ok::<(), E>(())) ==> publish.requires(()))
-        ),
-    },
-    ensures match linked {
-        Ok(()) => publish.ensures((), out),
-        Err((errno, error)) => if errno != Some(cross_device) {
-            out == Err(error)
-        } else {
-            (out.is_err() && copy.ensures((), out))
-                || (copy.ensures((), Ok::<(), E>(())) && publish.ensures((), out))
-        },
-    },
-{
-    if let Err((errno, error)) = linked {
-        if errno != Some(cross_device) {
-            return Err(error);
-        }
-        copy()?;
-    }
-    publish()
-}
 }
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{native_target, official_archive, pinned_minimal, profile_component, publish_seed};
+    use super::rustup_seed::seed_archive;
+    use super::{native_target, official_archive, pinned_minimal, profile_component};
     use crate::{
         bindings::{self, Environment},
         construction::BuildFailure,
@@ -112,7 +84,7 @@ mod native {
     use serde::Deserialize;
     use std::collections::BTreeMap;
     use std::{
-        env, fs, io,
+        env, fs,
         os::unix::process::ExitStatusExt,
         path::{Path, PathBuf},
         process::Command,
@@ -230,26 +202,7 @@ mod native {
         Ok(())
     }
 
-    // verus-boundary b052845d0e731f20c6dc15589928cb6e481346af8e595c805786f4073baff49b Stage on the destination filesystem and supply the link observation, copy and rename to publish_seed.
-    pub fn seed_archive(
-        source: &Path,
-        downloads: &Path,
-        digest: &str,
-        link: impl FnOnce(&Path, &Path) -> io::Result<()>,
-    ) -> Result<(), BuildFailure> {
-        let temporary = tempfile::tempdir_in(downloads).map_err(|error| error.to_string())?;
-        let stage = temporary.path().join("archive");
-        let linked = link(source, &stage).map_err(|error| (error.raw_os_error(), error));
-        publish_seed(
-            linked,
-            libc::EXDEV,
-            || fs::copy(source, &stage).map(|_| ()),
-            || fs::rename(&stage, downloads.join(digest)),
-        )
-        .map_err(|error| error.to_string().into())
-    }
-
-    // verus-boundary 26647aee3c4c3ed06306c44361b18bc8d25ee3c3c1ddbec9af92cc174037b46f Decode native observations for target selection, manifest admission, profile matching and digest-checked archive staging.
+    // verus-boundary 2fdfd4ef7c49014e2e51150336122075d9e6b781289d70a8c344737e7265bacb Decode native observations for target selection, manifest admission, profile matching and digest-checked archive staging.
     pub(crate) fn prepare(mise: &Path, asset: &str, cache: &Path) -> Result<(), BuildFailure> {
         let root = env::current_dir().map_err(|error| error.to_string())?;
         let environment: Environment = env::vars_os().collect();
@@ -350,7 +303,8 @@ mod native {
                 &downloads,
                 &archive.sha256,
                 |source, stage| fs::hard_link(source, stage),
-            )?;
+            )
+            .map_err(|error| error.to_string())?;
             eprintln!(
                 "Rust archive {name} for {target}: {} {}",
                 archive.status, archive.sha256
@@ -362,6 +316,3 @@ mod native {
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::prepare;
-#[cfg(not(verus_keep_ghost))]
-#[doc(hidden)]
-pub use native::seed_archive;

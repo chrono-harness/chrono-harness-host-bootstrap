@@ -5,6 +5,10 @@ use chrono_host_bootstrap::verified_bindings as policy;
 #[path = "../../host-bootstrap/src/verified_bindings.rs"]
 mod policy;
 
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[path = "../../host-bootstrap/src/rustup_seed.rs"]
+mod rustup_seed;
+
 #[cfg(not(verus_keep_ghost))]
 use chrono_host_bootstrap::bindings::native_platform_names;
 #[cfg(not(verus_keep_ghost))]
@@ -187,7 +191,7 @@ fn selection_requires_all_registered_profiles(selected: &Vec<String>, declared: 
     }
 
     fn rustup_seed_preserves_copy_and_publication_outcomes() {
-        use policy::rustup_archives::publish_seed;
+        use policy::rustup_archives::rustup_seed::publish_seed;
 
         let cross_device = 18i32;
         let forbidden = || -> (r: Result<(), u8>) requires false, { Ok(()) };
@@ -736,7 +740,7 @@ fn official_profile_accepts_only_matching_packages_and_targets() {
 #[cfg(all(test, not(verus_keep_ghost)))]
 #[test]
 fn rustup_seed_links_or_copies_and_preserves_the_old_target_on_failure() {
-    use policy::rustup_archives::seed_archive;
+    use rustup_seed::seed_archive;
     use std::{fs, io, os::unix::fs::MetadataExt};
 
     let root = tempfile::tempdir().unwrap();
@@ -771,7 +775,7 @@ fn rustup_seed_links_or_copies_and_preserves_the_old_target_on_failure() {
     })
     .unwrap_err();
     assert_eq!(
-        denied.message,
+        denied.to_string(),
         io::Error::from_raw_os_error(libc::EACCES).to_string()
     );
     assert_eq!(fs::read(&target).unwrap(), b"old archive");
@@ -783,7 +787,7 @@ fn rustup_seed_links_or_copies_and_preserves_the_old_target_on_failure() {
     })
     .unwrap_err();
     assert_eq!(
-        copy.message,
+        copy.to_string(),
         io::Error::from_raw_os_error(libc::ENOENT).to_string()
     );
     assert_eq!(fs::read(&target).unwrap(), b"old archive");
@@ -798,7 +802,7 @@ fn rustup_seed_links_or_copies_and_preserves_the_old_target_on_failure() {
         Err(io::Error::from_raw_os_error(libc::EXDEV))
     })
     .unwrap_err();
-    assert_eq!(publish.message, rename_error.to_string());
+    assert_eq!(publish.to_string(), rename_error.to_string());
     assert_eq!(fs::read(&marker).unwrap(), b"old archive");
     assert_eq!(fs::read(&source).unwrap(), b"verified archive");
     assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
