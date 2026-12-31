@@ -320,7 +320,7 @@ fn selection_requires_all_registered_profiles(selected: &Vec<String>, declared: 
     }
 
     impl policy::construction::ConstructionSteps<u8> for RustupArchiveSteps {
-        open spec fn trace(&self) -> Seq<(usize, Result<(), u8>)> {
+        closed spec fn trace(&self) -> Seq<(usize, Result<(), u8>)> {
             Seq::new(self.visited@.len(), |i: int|
                 (self.visited@[i], if self.visited@[i] == 1 { Err(47u8) } else { Ok(()) }))
         }
@@ -335,21 +335,39 @@ fn selection_requires_all_registered_profiles(selected: &Vec<String>, declared: 
     }
 
     fn rustup_archive_order_stops_at_the_failed_item() {
-        use policy::construction::{execute_ordered, ConstructionSteps};
+        use policy::construction::{completed_prefix, execute_ordered, ConstructionSteps};
         let mut steps = RustupArchiveSteps { visited: Vec::new() };
+        let ghost before = steps.trace();
         let result = execute_ordered(3, &mut steps);
         proof {
             let trace = steps.trace();
+            assert(before.len() == 0);
+            assert(trace.len() == steps.visited@.len());
+            let first = before.len() as int;
+            let second = first + 1;
             if result.is_ok() {
-                assert(trace[1].0 == 1 && trace[1].1.is_ok());
+                assert(trace.len() == 3 && completed_prefix(before, trace, 3));
+                assert(trace[second].0 == 1 && trace[second].1.is_ok());
                 assert(trace[1].1 == Err::<(), u8>(47));
-            } else if trace.len() == 1 {
-                assert(trace[0].0 == 0 && trace[0].1 == result);
-                assert(trace[0].1 == Ok::<(), u8>(()));
-            } else if trace.len() == 3 {
-                assert(trace[1].0 == 1 && trace[1].1.is_ok());
-                assert(trace[1].1 == Err::<(), u8>(47));
+            } else {
+                assert(0 < trace.len() <= 3);
+                if trace.len() == 1 {
+                    assert(trace[0].0 == 0 && trace[0].1 == result);
+                    assert(trace[0].1 == Ok::<(), u8>(()));
+                } else if trace.len() == 3 {
+                    assert(completed_prefix(before, trace, 2));
+                    assert(trace[second].0 == 1 && trace[second].1.is_ok());
+                    assert(trace[1].1 == Err::<(), u8>(47));
+                }
             }
+            assert(trace.len() == 2 && completed_prefix(before, trace, 1));
+            assert(completed_prefix(before, trace, 1) ==> trace[first].0 == 0) by {
+                assert(0 <= (first - before.len() as int) < 1);
+                assert(trace[before.len() as int + 0int].0 == 0);
+            }
+            assert(trace[first].0 == 0);
+            assert(trace.last().0 == 1);
+            assert(steps.visited@[0] == 0 && steps.visited@[1] == 1);
         }
         assert(result == Err::<(), u8>(47));
         assert(steps.visited@ =~= seq![0usize, 1usize]);

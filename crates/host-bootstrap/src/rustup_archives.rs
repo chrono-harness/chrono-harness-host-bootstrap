@@ -73,10 +73,10 @@ pub fn official_archive(digest: &[u8], url: &[u8]) -> (ok: bool)
     valid_declaration(digest, url, b"https://static.rust-lang.org/dist/")
 }
 
-const BAD_MANIFEST_VERSION: &str = "unsupported Rust distribution manifest version";
-const NO_MINIMAL_PROFILE: &str = "missing official minimal profile";
-const NO_NATIVE_TARGET: &str = "missing official native Rust target";
-const EMPTY_PROFILE: &str = "empty official native Rust profile";
+pub(crate) const BAD_MANIFEST_VERSION: &str = "unsupported Rust distribution manifest version";
+pub(crate) const NO_MINIMAL_PROFILE: &str = "missing official minimal profile";
+pub(crate) const NO_NATIVE_TARGET: &str = "missing official native Rust target";
+pub(crate) const EMPTY_PROFILE: &str = "empty official native Rust profile";
 
 pub(crate) fn admit_manifest<P, T, M, N>(version: &str, minimal: M, native: N)
     -> (out: Result<(P, T), &'static str>)
