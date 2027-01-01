@@ -22,6 +22,14 @@
   {"requirement":"host-bootstrap/native-scratch","criterion":"40a864789775402862f472a7e9ccdf143b6ee728","kind":"source","path":"crates/host-bootstrap/src/native_scratch.rs","owner":"host-bootstrap"},
   {"requirement":"host-bootstrap/native-scratch","criterion":"40a864789775402862f472a7e9ccdf143b6ee728","kind":"test","path":"crates/host-bootstrap-tests/tests/native_scratch.rs","owner":"host-bootstrap-tests"},
 
+  {"requirement":"host-bootstrap/linked-native-scratch","criterion":"3eba2b00e42d9f38ef4cdb427ec61f1d1bd1b038","kind":"source","path":".chrono-harness/maintain-linked.sh","owner":"linked-scratch"},
+  {"requirement":"host-bootstrap/linked-native-scratch","criterion":"3eba2b00e42d9f38ef4cdb427ec61f1d1bd1b038","kind":"source","path":".chrono-harness/worktree.json","owner":"host"},
+  {"requirement":"host-bootstrap/linked-native-scratch","criterion":"3eba2b00e42d9f38ef4cdb427ec61f1d1bd1b038","kind":"source","path":".config/mise/conf.d/chrono-harness.toml","owner":"host"},
+  {"requirement":"host-bootstrap/linked-native-scratch","criterion":"3eba2b00e42d9f38ef4cdb427ec61f1d1bd1b038","kind":"proof","path":".chrono-harness/ci/host_adapters.rs","owner":"host"},
+  {"requirement":"host-bootstrap/linked-native-scratch","criterion":"3eba2b00e42d9f38ef4cdb427ec61f1d1bd1b038","kind":"test","path":".chrono-harness/ci/host_adapters.rs","owner":"host"},
+  {"requirement":"host-bootstrap/linked-native-scratch","criterion":"3eba2b00e42d9f38ef4cdb427ec61f1d1bd1b038","kind":"test","path":".chrono-harness/ci/tests/maintain-linked.sh","owner":"linked-scratch-tests"},
+  {"requirement":"host-bootstrap/linked-native-scratch","criterion":"3eba2b00e42d9f38ef4cdb427ec61f1d1bd1b038","kind":"document","path":".chrono-harness/USAGE.md","owner":"host"},
+
   {"requirement":"host-bootstrap/first-commit","criterion":"749e98f4d144edb334be3714b0f62c35b902f161","kind":"host","path":".chrono-harness/ci/check.json","owner":"host"},
   {"requirement":"host-bootstrap/first-commit","criterion":"749e98f4d144edb334be3714b0f62c35b902f161","kind":"host","path":"check.sh","owner":"host"},
   {"requirement":"host-bootstrap/first-commit","criterion":"749e98f4d144edb334be3714b0f62c35b902f161","kind":"rule","rule":"evidence.program-state","repository":"chrono-harness/chrono-harness-instructions","sha256":"eefe38e1d01b1a7d216ca2df509a30c2caff30e4d43369db4e5040812c0600f0"},

@@ -54,6 +54,10 @@ uvx --from copier==9.19.1 copier update --vcs-ref :current: --answers-file .chro
 <a id="工作树自动维护"></a>
 ## Automatic worktree maintenance
 
+After setup or a tool upgrade, run `mise run harness-bind-scratch` in the primary checkout. It records the absolute path of the selected Host Bootstrap after checking its platform digest. If one service already manages several repositories, use `CHRONO_WORKTREE_TIMER=off mise run harness-setup` before binding. Refresh that service's registered scope when [worktree.json](worktree.json) changes.
+
+For a handed-off and leased worktree, the [adapter](maintain-linked.sh) checks the executable against the primary checkout's selection again and runs `native-scratch maintain 86400` in the target. Check `linked_scratch_maintenance` in the worker report for the result. A missing or stale binding leaves the scratch in place. Repeat setup and binding in the primary checkout. Preserve failed checks for at least 24 hours after the last write. This operation leaves reports and source alone.
+
 Running `mise run harness-setup` from the main checkout installs a [pinned worker](maintenance-worker.toml) that checks the [registered cleanup policy](cleanup.json) every two hours. After six continuous idle hours in a linked worktree, the worker checks for consumers and preserves source before removal. Protected directories stay in place and the original branch survives. To recover work, use the original commit, index and working tree references in the receipt. Follow the [recovery steps](https://github.com/chrono-harness/chrono-harness-worktree/blob/98d0412d0e592fe695b57eb4891f10f7736e0a91/README.md#determine-when-a-worktree-can-be-removed).
 
 CI and linked checkouts skip installation. To skip it once, run `CHRONO_WORKTREE_TIMER=off mise run harness-setup`. To stop an existing service, run `mise exec -- chrono-worktree host-maintenance-uninstall --host-root . --label-prefix chrono.worktree` from the main checkout.

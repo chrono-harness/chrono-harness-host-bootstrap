@@ -33,7 +33,8 @@
     "units": {
       "bootstrap": {
         "tests": [
-          "test:host-bootstrap-tests"
+          "test:host-bootstrap-tests",
+          "test:linked-scratch-tests"
         ],
         "report_path": ".chrono-harness/state/bootstrap/check.json"
       }
