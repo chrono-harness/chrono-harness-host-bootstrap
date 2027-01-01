@@ -303,6 +303,12 @@
         ]
       },
       {
+        "id": "check-linked-scratch",
+        "consumer": "test:linked-scratch-tests",
+        "kind": "shell-test",
+        "inputs": ["tool:sh"]
+      },
+      {
         "id": "build-and-test-host-bootstrap",
         "consumer": "project:host-bootstrap-tests",
         "kind": "native-build-and-test",
@@ -449,6 +455,12 @@
       ]
     },
     {
+      "id": "sh",
+      "program": "/bin/sh",
+      "resolution": "PATH-once",
+      "version_argv": []
+    },
+    {
       "id": "bash",
       "program": "bash",
       "resolution": "PATH-once",
@@ -546,7 +558,8 @@
     "units": {
       "bootstrap": {
         "tests": [
-          "test:host-bootstrap-tests"
+          "test:host-bootstrap-tests",
+          "test:linked-scratch-tests"
         ],
         "report_path": ".chrono-harness/state/bootstrap/check.json"
       }
